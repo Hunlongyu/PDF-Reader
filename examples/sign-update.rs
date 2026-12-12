@@ -35,7 +35,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Manifest does not describe this release".into());
     }
-    let signature = nsh_updater::sign(fs::read_to_string(key)?.trim(), &bytes)?;
+    // CI invokes this already-built executable directly. Never pass a
+    // signing seed to cargo, build scripts, the command line or a file.
+    let secret = if key == "--from-env" {
+        env::var("NSH_SIGNING_KEY")?
+    } else {
+        fs::read_to_string(key)?
+    };
+    let signature = nsh_updater::sign(secret.trim(), &bytes)?;
     nsh_updater::verify(public, &bytes, signature.as_bytes())?;
     fs::write(dir.join(SIGNATURE), signature)?;
     println!("Verified and signed {MANIFEST} for {}", config.version);

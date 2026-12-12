@@ -1,0 +1,108 @@
+name: Windows
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'Hunlongyu/PDF-Reader' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'push' && github.event.created && !github.event.deleted))
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version and release commit
+        id: meta
+        shell: pwsh
+        run: |
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$'
+          $version = $match.Matches[0].Groups[1].Value
+          if (!$version) { throw 'Missing version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'Tag does not match Cargo.toml'
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Only sign commits from main' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "RELEASE_DIR=dist/$version" >> $env:GITHUB_ENV
+      - name: Prepare Windows toolchain and PDF test fixtures
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup override set 1.100.1
+          python -m venv "$env:RUNNER_TEMP\pdf-test"
+          $python = "$env:RUNNER_TEMP\pdf-test\Scripts\python.exe"
+          & $python -m pip install --only-binary=:all: pypdfium2==5.15.2 reportlab==5.1.3 pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install PDF test dependencies' }
+          $font = "$env:RUNNER_TEMP\NotoSansSC.ttf"
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/google/fonts/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf' -OutFile $font
+          if ((Get-FileHash $font).Hash -ne 'A3041811A78C361B1DE50F953C805E0244951C21C5BD412F7232EF0D899AF0DA') {
+            throw 'Unexpected test font checksum'
+          }
+          "TEST_PYTHON=$python" >> $env:GITHUB_ENV
+          "PDF_READER_TEST_FONT=$font" >> $env:GITHUB_ENV
+      - name: Build and test Windows packages without the signing key
+        run: ./scripts/build-official.ps1 -Phase Prepare -Python $env:TEST_PYTHON
+      - name: Sign and verify the NSH manifest
+        shell: pwsh
+        env:
+          NSH_SIGNING_KEY: ${{ secrets.NSH_SIGNING_KEY }}
+        run: |
+          if (!$env:NSH_SIGNING_KEY) { throw 'Missing repository secret NSH_SIGNING_KEY' }
+          ./target/release/examples/sign-update.exe $env:RELEASE_DIR --from-env
+      - name: Test the signed package with the Windows updater
+        run: ./scripts/build-official.ps1 -Phase Verify -Python $env:TEST_PYTHON -Offline
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: |
+            dist/${{ steps.meta.outputs.version }}/PDF-Reader-*-setup.exe
+            dist/${{ steps.meta.outputs.version }}/PDF-Reader-*-windows-x86_64.zip
+            dist/${{ steps.meta.outputs.version }}/latest.json
+            dist/${{ steps.meta.outputs.version }}/latest.json.sig
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pdf-reader-draft-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: dist
+      - name: Attach Windows packages and signed manifest to the release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          files=("dist/PDF-Reader-${tag#v}-setup.exe" "dist/PDF-Reader-${tag#v}-windows-x86_64.zip" dist/latest.json dist/latest.json.sig)
+          for file in "${files[@]}"; do test -s "$file"; done
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            test "$draft" = true
+            gh release upload "$tag" "${files[@]}"
+          else
+            gh release create "$tag" "${files[@]}" --verify-tag --draft --title "PDF Reader $tag" --notes ""
+          fi

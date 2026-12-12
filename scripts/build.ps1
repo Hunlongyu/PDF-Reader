@@ -12,7 +12,9 @@ param(
     [string] $PublicKey,
     [string] $DownloadPage,
     [string] $BaseUrl,
-    [string] $SigningKeyFile
+    [string] $SigningKeyFile,
+    [ValidateSet('All', 'Prepare', 'Verify')]
+    [string] $SigningPhase = 'All'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\release-common.ps1"
@@ -32,6 +34,9 @@ $app = [ordered]@{ id = 'org.hunlongyu.leafreader'; version = $version; name = '
 if ($GitHub -and $UpdateUrl) { throw 'Choose GitHub or UpdateUrl, not both.' }
 if (!$GitHub -and !$UpdateUrl -and ($PublicKey -or $BaseUrl)) { throw 'PublicKey and BaseUrl need an update source.' }
 if ($UpdateUrl -and (!$PublicKey -or !$DownloadPage)) { throw 'UpdateUrl requires PublicKey and DownloadPage.' }
+if ($SigningPhase -ne 'All' -and ($SigningKeyFile -or !$PublicKey -or !$Test -or !$Installer)) {
+    throw 'Split signing requires -PublicKey -Test -Installer without a private key file.'
+}
 if ($SigningKeyFile) {
     if (!$PublicKey -or !($Zip -or $Installer)) {
         throw 'SigningKeyFile requires PublicKey and a packaged release (-Zip or -Installer).'
@@ -74,6 +79,20 @@ function Invoke-ReaderCargo {
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed with exit code $LASTEXITCODE." }
 }
 
+function Test-ReaderDistribution {
+    # Verify the real Windows payload against the same parser,
+    # trust key and staging code used by the installed reader.
+    $previousTestRelease = $env:LEAF_TEST_RELEASE
+    try {
+        $env:LEAF_TEST_RELEASE = $releaseDir
+        Invoke-ReaderCargo -Arguments (@('test') + $flags + @(
+            '--bin', 'pdf-reader', '--', '--exact',
+            'update::package::tests::signed_distribution_is_installable', '--nocapture'))
+    } finally {
+        $env:LEAF_TEST_RELEASE = $previousTestRelease
+    }
+}
+
 $previousConfig = $env:LEAF_UPDATE_CONFIG
 $previousPage = $env:LEAF_DOWNLOAD_PAGE
 Push-Location -LiteralPath $root
@@ -103,6 +122,10 @@ try {
         $flags += @('--target-dir', (Join-Path $root 'target'))
     }
     if ($Offline) { $flags += '--offline' }
+    if ($SigningPhase -eq 'Verify') {
+        Test-ReaderDistribution
+        return
+    }
     if ($Test) {
         & "$PSScriptRoot\check-nsh.ps1" -Offline:$Offline
         & $Python -B "$PSScriptRoot\make-sample.py"
@@ -134,18 +157,10 @@ try {
                 throw 'Missing NSH update signature.'
             }
             if ($Test) {
-                # Verify the real Windows payload against the same parser,
-                # trust key and staging code used by the installed reader.
-                $previousTestRelease = $env:LEAF_TEST_RELEASE
-                try {
-                    $env:LEAF_TEST_RELEASE = $releaseDir
-                    Invoke-ReaderCargo -Arguments (@('test') + $flags + @(
-                        '--bin', 'pdf-reader', '--', '--exact',
-                        'update::package::tests::signed_distribution_is_installable', '--nocapture'))
-                } finally {
-                    $env:LEAF_TEST_RELEASE = $previousTestRelease
-                }
+                Test-ReaderDistribution
             }
+        } elseif ($SigningPhase -eq 'Prepare') {
+            Invoke-ReaderCargo -Arguments (@('build') + $flags + @('--example', 'sign-update'))
         } elseif ($PublicKey) {
             Write-Warning 'Sign latest.json before distributing this update. Use -SigningKeyFile or the sign-update example.'
         }

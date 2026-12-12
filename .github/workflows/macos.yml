@@ -97,6 +97,9 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: pdf-reader-draft-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -104,7 +107,7 @@ jobs:
         with:
           name: macos-universal
           path: dist
-      - name: Attach macOS only, keeping new releases in draft for Windows signing
+      - name: Attach the macOS package to the shared release draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

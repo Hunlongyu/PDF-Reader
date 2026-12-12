@@ -34,6 +34,11 @@ CHAPTERS = [
 
 
 def register_fonts():
+    # CI has no Windows language packs. This font is only for test PDFs.
+    if font := os.environ.get("PDF_READER_TEST_FONT"):
+        for role in ("Body", "Title"):
+            pdfmetrics.registerFont(TTFont(role, font))
+        return
     folder = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     for family, choices in [
         ("Body", ["Deng.ttf", "msyh.ttc", "simsun.ttc"]),
