@@ -1,0 +1,74 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn checks_are_delayed_a_day_but_recover_from_clock_changes() {
+    assert!(due(None, 10));
+    assert!(!due(Some(12), 11 + DAY));
+    assert!(due(Some(12), 12 + DAY));
+    assert!(due(Some(120), 10));
+}
+
+#[test]
+fn build_config_is_consistent_with_this_binary() {
+    if let Some(raw) = CONFIG {
+        let config = Config::parse(raw.as_bytes()).unwrap();
+        assert_eq!(config.version, VERSION);
+        assert_eq!(config.id, APP_ID);
+        assert!(config.manifest_url().starts_with("https://"));
+        assert!(page().is_some());
+    } else {
+        assert_eq!(check(), Err(Status::Unconfigured));
+    }
+    assert_eq!(PAGE, page());
+}
+
+#[test]
+fn signature_identity_platform_and_version_must_all_match() {
+    // Public RFC 8032 test vector 1. Used only in this offline fixture.
+    const SEED: &str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=";
+    let config = Config::parse(
+        json!({
+            "id": APP_ID, "version": "0.1.30", "url": "https://updates.invalid/latest.json",
+            "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let make = |id, version, platform: &str| {
+        json!({
+            "id": id, "version": version, "platforms": { (platform): {
+                "url": "Glyphly.zip", "size": 4, "sha256": nsh_updater::sha256(b"test")
+            }}
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let signed = |bytes: &[u8]| {
+        let signature = nsh_updater::sign(SEED, bytes).unwrap();
+        offer(&config, bytes, Some(signature.as_bytes()))
+    };
+    let target = "windows-x86_64";
+    let valid = make(APP_ID, "0.1.31", target);
+    assert_eq!(
+        signed(&valid).unwrap().unwrap().url,
+        "https://updates.invalid/Glyphly.zip"
+    );
+    assert_eq!(offer(&config, &valid, None), Err(Status::Failed));
+    assert_eq!(
+        offer(&config, &valid, Some(b"bad signature")),
+        Err(Status::Failed)
+    );
+    assert_eq!(
+        signed(&make("unrelated", "0.1.31", target)),
+        Err(Status::Failed)
+    );
+    assert_eq!(
+        signed(&make(APP_ID, "0.1.31", "windows-aarch64")),
+        Err(Status::Failed)
+    );
+    for older in ["0.1.29", "0.1.30"] {
+        assert_eq!(signed(&make(APP_ID, older, target)), Ok(None));
+    }
+}

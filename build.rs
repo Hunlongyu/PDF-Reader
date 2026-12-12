@@ -1,0 +1,99 @@
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn resource_compiler() -> Option<PathBuf> {
+    // scripts/build.ps1 sets this via vcvars64. A plain cargo build may
+    // instead have only the Windows SDK's versioned installation folders.
+    if let Some(bin) = env::var_os("WindowsSdkVerBinPath") {
+        let rc = PathBuf::from(bin).join("x64/rc.exe");
+        if rc.is_file() {
+            return Some(rc);
+        }
+    }
+    let sdk = match env::var_os("WindowsSdkDir") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10"),
+    };
+    fs::read_dir(sdk.join("bin"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let rc = entry.path().join("x64/rc.exe");
+            let version = entry
+                .file_name()
+                .to_str()?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            rc.is_file().then_some((version, rc))
+        })
+        .max()
+        .map(|(_, rc)| rc)
+}
+
+fn windows_resources() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let [major, minor, patch] = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|part| {
+        part.parse::<u16>()
+            .expect("Windows version component exceeds 65535")
+    });
+
+    // NSH's Windows class loads the application icon by resource ID 1.
+    format!(
+        r#"1 ICON "assets/glyphly.ico"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Glyphly"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "Glyphly"
+            VALUE "OriginalFilename", "Glyphly.exe"
+            VALUE "ProductName", "Glyphly"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    )
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/glyphly.ico");
+    println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
+        return;
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let script = out.join("glyphly.rc");
+    let resource = out.join("glyphly.res");
+    fs::write(&script, windows_resources()).unwrap();
+    let status = Command::new(resource_compiler().unwrap_or_else(|| "rc.exe".into()))
+        .args(["/nologo", "/fo"])
+        .arg(&resource)
+        .arg(&script)
+        .status()
+        .expect("Windows SDK rc.exe is required to embed Glyphly resources");
+    assert!(status.success(), "Failed to compile Glyphly resources");
+    println!("cargo:rustc-link-arg-bin=glyphly={}", resource.display());
+}

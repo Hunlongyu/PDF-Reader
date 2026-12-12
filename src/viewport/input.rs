@@ -1,0 +1,762 @@
+use super::*;
+use serde::Deserialize;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU};
+
+pub(crate) fn alt_pan(alt: bool, ctrl: bool) -> bool {
+    // Windows can report AltGr as Ctrl+Alt.
+    alt && !ctrl
+}
+
+fn alt_still_down() -> bool {
+    // NSH's captured pointer uses the modifiers from the original press.
+    // Query this UI thread's state only during an actual Alt drag.
+    unsafe {
+        alt_pan(
+            GetKeyState(VK_MENU.0 as i32) < 0,
+            GetKeyState(VK_CONTROL.0 as i32) < 0,
+        )
+    }
+}
+
+fn link_at(links: &[PageLink], at: Point, web_links: bool) -> Option<&PageLink> {
+    links
+        .iter()
+        .find(|link| (web_links || link.url.is_none()) && contains(link.bounds, at))
+}
+
+fn page_cursor(links: &[PageLink], at: Point, selecting: bool, web_links: bool) -> Cursor {
+    if !selecting && link_at(links, at, web_links).is_some() {
+        Cursor::Pointer
+    } else {
+        Cursor::Text
+    }
+}
+
+fn wheel_zooms(
+    enabled: bool,
+    ctrl: bool,
+    shift_or_alt: bool,
+    precise: bool,
+    vertical: f32,
+) -> bool {
+    ctrl || (enabled && !shift_or_alt && !precise && vertical != 0.)
+}
+
+impl Drag {
+    fn document(pos: Point, page: Option<(usize, Point)>, hand: bool) -> Self {
+        if !hand && let Some((page, start)) = page {
+            Self::Select {
+                page,
+                start,
+                origin: pos,
+            }
+        } else {
+            Self::Pan {
+                previous: pos,
+                until_alt_up: hand,
+            }
+        }
+    }
+
+    fn pan_to(&mut self, layout: &mut Layout, pos: Point, alt_down: impl FnOnce() -> bool) {
+        let Self::Pan {
+            previous,
+            until_alt_up,
+        } = self
+        else {
+            return;
+        };
+        if *until_alt_up && !alt_down() {
+            *self = Self::None;
+            return;
+        }
+        layout.x += previous.0 - pos.0;
+        layout.y += (previous.1 - pos.1) as f64;
+        layout.clamp();
+        *previous = pos;
+    }
+}
+
+impl Reader {
+    pub(super) fn command(&mut self, name: &str, arg: &Value) {
+        let active = self.tabs.active;
+        let index = arg.as_u64().map(|n| n as usize).unwrap_or(active);
+        let count = self.tabs.slots.len();
+        match name {
+            "zoomWake" => self.zoom_burst.timer_pending = false,
+            "open" => {
+                if let Some(path) = arg.as_str() {
+                    let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                    {
+                        self.open(self.tabs.new_file(path))
+                    }
+                }
+            }
+            "password" => {
+                if let Some(password) = arg.as_str() {
+                    if self.layout.is_some() {
+                        self.request_refresh(Some(password.to_owned()));
+                    } else {
+                        self.load(Load::Password(password.to_owned()))
+                    }
+                }
+            }
+            "cancelPassword" => {
+                if self.layout.is_none() {
+                    self.close(active)
+                }
+            }
+            "home" => self.home(),
+            "closeHome" => {
+                if let Some(i) = self.tabs.home_index() {
+                    self.close(i);
+                }
+            }
+            "tab" => self.activate(index),
+            "moveTab" => {
+                if let Ok([from, to]) = <[usize; 2]>::deserialize(arg)
+                    && self.tabs.move_to(from, to)
+                {
+                    // Republish paths even if only background tabs changed order.
+                    self.last_state = None;
+                }
+            }
+            "close" => self.close(index),
+            "closePath" => {
+                if let Some(path) = arg.as_str().map(Path::new)
+                    && path.is_absolute()
+                    && let Some(i) = self.tabs.index(path)
+                {
+                    self.close(i);
+                }
+            }
+            "nextTab" if count > 1 => self.activate((active + 1) % count),
+            "prevTab" if count > 1 => self.activate((active + count - 1) % count),
+            "reopen" => {
+                if let Some(t) = self.tabs.closed.pop() {
+                    self.open(t)
+                }
+            }
+            _ if self.tabs.current().is_none() => {}
+            "sidebar" => {
+                self.cancel_resize();
+                self.sidebar.open = !self.sidebar.open;
+                self.rail_current = None
+            }
+            "back" | "forward" => self.history(name == "back"),
+            "search" => self.find(arg.as_str().unwrap_or_default()),
+            "prevHit" => self.show_hit(-1),
+            "nextHit" => self.show_hit(1),
+            "selectionMenu" => {
+                // Hit-test the local point, then anchor the overlay in window coordinates.
+                if let Ok([x, y, page_x, page_y]) = <[f32; 4]>::deserialize(arg)
+                    && matches!(self.drag, Drag::None)
+                    && x >= self.rail()
+                    && !splitter_hit(self.rail(), x)
+                    && !self.in_gutter((x, y))
+                    && let Some((page, at)) = self.page_point((x, y))
+                    && self.selection.hit(page, at)
+                {
+                    self.cx.emit("selectionMenu", json!([page_x, page_y]));
+                }
+            }
+            "copy" => self.selection_action(SelectionAction::Copy),
+            "searchSelection" => self.selection_action(SelectionAction::Search),
+            "escape" if matches!(self.drag, Drag::Resize { .. }) => self.cancel_resize(),
+            "escape" => self.clear_selection(),
+            _ => {
+                let Some(l) = self.layout.as_mut() else {
+                    return;
+                };
+                let i = l.current();
+                let last = l.pages.len() - 1;
+                let pivot = (l.view.0 * 0.5, l.view.1 * 0.5);
+                match name {
+                    "first" => self.jump(0),
+                    "last" => {
+                        self.jump(last);
+                        if let Some(l) = self.layout.as_mut() {
+                            l.y = l.max_y()
+                        }
+                    }
+                    "page" => self.jump(index.saturating_sub(1).min(last)),
+                    "scroll" => {
+                        crate::perf::start(self.epoch, "scroll");
+                        l.y += l.view.1 as f64 * arg.as_f64().unwrap_or_default();
+                        l.clamp()
+                    }
+                    "toggleFit" => {
+                        crate::perf::start(self.epoch, "zoom");
+                        self.zoom_burst.wait_until = None;
+                        l.toggle_fit(i)
+                    }
+                    "zoomIn" | "zoomOut" | "zoomReset" => {
+                        crate::perf::start(self.epoch, "zoom");
+                        if matches!(name, "zoomIn" | "zoomOut") {
+                            self.zoom_burst.input(Instant::now());
+                        } else {
+                            self.zoom_burst.wait_until = None;
+                        }
+                        let scale = match name {
+                            "zoomIn" => Scale::Custom(l.factor * 0.75 * 1.2),
+                            "zoomOut" => Scale::Custom(l.factor * 0.75 / 1.2),
+                            _ => Scale::Custom(1.),
+                        };
+                        l.zoom(scale, pivot)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub(super) fn wheel(&mut self, e: &Wheel) {
+        if matches!(self.drag, Drag::Resize { .. }) {
+            return;
+        }
+        let rail = self.rail();
+        if e.x < rail {
+            self.rail_scroll = (self.rail_scroll + e.dy).clamp(0., self.rail_max());
+        } else if let Some(l) = &mut self.layout {
+            if wheel_zooms(
+                self.wheel_zoom,
+                e.ctrl,
+                e.shift || e.alt,
+                e.precise,
+                e.notches_y,
+            ) {
+                crate::perf::start(self.epoch, "zoom");
+                self.zoom_burst.input(Instant::now());
+                let ratio = 1.15f32.powf(-e.notches_y);
+                l.zoom(Scale::Custom(l.factor * 0.75 * ratio), (e.x - rail, e.y))
+            } else {
+                crate::perf::start(self.epoch, "scroll");
+                if e.shift {
+                    l.x += e.dy + e.dx
+                } else {
+                    l.y += e.dy as f64;
+                    l.x += e.dx
+                }
+                l.clamp()
+            }
+        }
+    }
+    pub(super) fn cursor(&self, p: Point) -> Cursor {
+        if self.layout.is_none() {
+            return if self.tabs.current().is_some() && contains(self.open_button(), p) {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            };
+        }
+        if self.splitter_active(p.0) {
+            return Cursor::EwResize;
+        }
+        if let Drag::Pan { until_alt_up, .. } = self.drag {
+            return if until_alt_up {
+                Cursor::Grab
+            } else {
+                Cursor::Grabbing
+            };
+        }
+        if matches!(
+            self.drag,
+            Drag::Scroll(_) | Drag::Horizontal(_) | Drag::Rail(_)
+        ) {
+            return Cursor::Default;
+        }
+        if p.0 < self.rail() {
+            if p.0 >= self.rail() - RAIL_TRACK
+                && self.rail_bar().is_some_and(|bar| contains(bar.track, p))
+            {
+                return Cursor::Default;
+            }
+            return Cursor::Pointer;
+        }
+        if self.in_gutter(p) {
+            return Cursor::Default;
+        }
+        if self.alt_held && !matches!(self.drag, Drag::Select { .. }) {
+            // The native view's reactive cursor supplies the hand.
+            return Cursor::Auto;
+        }
+        if let Some((page, at)) = self.page_point(p) {
+            let selecting = matches!(self.drag, Drag::Select { .. }) && self.selection.started();
+            page_cursor(self.cache.links(page), at, selecting, self.web_links)
+        } else {
+            Cursor::Default
+        }
+    }
+    // Mouse movement uses the synchronous native cursor above. A style
+    // change also makes NSH re-check a stationary pointer when the document
+    // scrolls beneath it or the worker delivers the first image.
+    pub(super) fn sync_link_hover(&mut self) {
+        let hover = self.layout.is_some()
+            && self.mouse.0 >= self.rail()
+            && matches!(self.cursor(self.mouse), Cursor::Pointer);
+        if self.link_hover != hover {
+            self.link_hover = hover;
+            self.cx.emit("linkHover", json!(hover));
+        }
+        let url = if hover
+            && self.show_link_preview
+            && let Some((page, at)) = self.page_point(self.mouse)
+        {
+            link_at(self.cache.links(page), at, self.web_links).and_then(|link| link.url.as_ref())
+        } else {
+            None
+        };
+        if self.hover_url.as_ref() != url {
+            self.hover_url = url.cloned();
+            self.cx.redraw();
+        }
+    }
+    fn page_point(&self, p: Point) -> Option<(usize, Point)> {
+        let l = self.layout.as_ref()?;
+        let page = l.page_at(l.y + p.1 as f64);
+        let local = (p.0 - self.rail(), p.1);
+        contains(l.rect(page), local).then(|| (page, l.at(page, local)))
+    }
+    fn cancel_resize(&mut self) {
+        if matches!(self.drag, Drag::Resize { .. }) {
+            self.drag = Drag::None;
+            self.zoom_burst.wait_until = None;
+        }
+    }
+    fn save_rail_width(&mut self, width: f32) {
+        if self.preferred_rail != width {
+            self.preferred_rail = width;
+            self.cx.emit("sidebarWidth", json!(width as u32));
+        }
+    }
+    pub(super) fn pointer(&mut self, e: &Pointer) -> bool {
+        let pos = (e.x, e.y);
+        let old = self.mouse;
+        self.mouse = pos;
+        let rail = self.rail();
+        match e.kind {
+            PointerKind::Leave => {
+                self.mouse = (-1., -1.);
+                return true;
+            }
+            PointerKind::Cancel => {
+                self.cancel_resize();
+                self.drag = Drag::None;
+                self.mouse = (-1., -1.);
+            }
+            PointerKind::Down => {
+                self.drag = Drag::None;
+                if self.layout.is_none() {
+                    if self.tabs.current().is_some() && contains(self.open_button(), pos) {
+                        self.cx.emit("pick", Value::Null)
+                    }
+                    return true;
+                }
+                if splitter_hit(rail, e.x) {
+                    if e.clicks == 2 {
+                        self.save_rail_width(DEFAULT_RAIL);
+                    } else {
+                        self.drag = Drag::Resize {
+                            grab: e.x - rail,
+                            width: rail,
+                        };
+                    }
+                    return true;
+                }
+                if e.x < rail {
+                    if e.y < HEAD {
+                        self.sidebar.chapters = e.x >= rail * 0.5;
+                        self.rail_scroll = 0.;
+                        self.rail_current = None;
+                    } else if let Some(bar) = self.rail_bar()
+                        && contains(bar.track, pos)
+                    {
+                        self.drag = Drag::Rail(bar.grab(e.y));
+                        self.drag_to(pos);
+                    } else {
+                        let i = ((e.y - HEAD + self.rail_scroll) / self.row_height()) as usize;
+                        if self.sidebar.chapters {
+                            if let Some(&(p, _, _)) = self.outline.get(i) {
+                                self.jump(p)
+                            }
+                        } else {
+                            self.jump(i)
+                        }
+                    }
+                    return true;
+                }
+                if let Some(bar) = self.scroll_bar()
+                    && contains(bar.track, pos)
+                {
+                    self.drag = Drag::Scroll(bar.grab(e.y));
+                    self.drag_to(pos);
+                } else if let Some(bar) = self.horizontal_bar()
+                    && contains(bar.track, pos)
+                {
+                    self.drag = Drag::Horizontal(bar.grab(e.x));
+                    self.drag_to(pos);
+                } else if !self.in_gutter(pos) {
+                    let hand = alt_pan(e.alt, e.ctrl);
+                    if !hand {
+                        self.clear_selection();
+                    }
+                    self.drag = Drag::document(pos, self.page_point(pos), hand);
+                    if let Drag::Select { page, .. } = self.drag {
+                        self.prepare_selection(page);
+                    }
+                }
+            }
+            PointerKind::Move => {
+                if matches!(self.drag, Drag::None) {
+                    return self.layout.is_none()
+                        || (rail > 0.
+                            && (old.0 <= rail + SPLITTER_OUTER || e.x <= rail + SPLITTER_OUTER))
+                        || self.gutter_axes(old) != self.gutter_axes(pos);
+                }
+                if let Drag::Select {
+                    page,
+                    start,
+                    origin,
+                } = self.drag
+                {
+                    if !self.selection.started()
+                        && (origin.0 - e.x).abs() + (origin.1 - e.y).abs() < 3.
+                    {
+                        return false;
+                    }
+                    if let Some(l) = &self.layout {
+                        return self.select_to(start, l.at(page, (e.x - rail, e.y)));
+                    }
+                }
+                self.drag_to(pos);
+                // No redraw while the pointer keeps travelling past a width limit.
+                return !matches!(self.drag, Drag::Resize { .. }) || self.rail() != rail;
+            }
+            PointerKind::Up => {
+                if let Drag::Resize { grab, .. } = self.drag {
+                    let width = rail_width(e.x - grab, self.size.0);
+                    self.cancel_resize();
+                    // Clicking a clamped divider must not replace the saved wider setting.
+                    if width != self.rail() {
+                        self.save_rail_width(width);
+                    }
+                    return true;
+                }
+                if let Drag::Select {
+                    page,
+                    start,
+                    origin,
+                } = self.drag
+                {
+                    if !self.selection.started()
+                        && (origin.0 - e.x).abs() + (origin.1 - e.y).abs() < 3.
+                    {
+                        self.clear_selection();
+                        let links = self.cache.links(page);
+                        if let Some(url) =
+                            link_at(links, start, self.web_links).and_then(|l| l.url.as_ref())
+                        {
+                            if let Some((end_page, end)) = self.page_point(pos)
+                                && page == end_page
+                                && !self.in_gutter(pos)
+                                && link_at(links, end, self.web_links).and_then(|l| l.url.as_ref())
+                                    == Some(url)
+                            {
+                                self.cx.emit("openWebLink", json!(url.as_str()));
+                            }
+                        } else {
+                            self.send(Request::Link { page, at: start })
+                        }
+                    } else if let Some(l) = &self.layout {
+                        self.select_to(start, l.at(page, (e.x - rail, e.y)));
+                    }
+                }
+                self.drag = Drag::None;
+            }
+            _ => {}
+        }
+        true
+    }
+    fn drag_to(&mut self, (x, y): Point) {
+        let rail = self.rail();
+        match self.drag {
+            Drag::Resize { grab, .. } => {
+                let width = rail_width(x - grab, self.size.0);
+                if width != rail {
+                    self.drag = Drag::Resize { grab, width };
+                    // Reuse the scaled preview during a drag and render sharply
+                    // on a pause or immediately on release.
+                    self.zoom_burst.wait_until = Some(Instant::now() + Duration::from_millis(65));
+                }
+            }
+            Drag::Rail(grab) => {
+                if let Some(bar) = self.rail_bar() {
+                    self.rail_scroll = bar.fraction(y, grab) * self.rail_max();
+                }
+            }
+            Drag::Scroll(grab) => {
+                if let Some(bar) = self.scroll_bar()
+                    && let Some(l) = &mut self.layout
+                {
+                    l.y = f64::from(bar.fraction(y, grab)) * l.max_y();
+                }
+            }
+            Drag::Horizontal(grab) => {
+                if let Some(bar) = self.horizontal_bar()
+                    && let Some(l) = &mut self.layout
+                {
+                    l.x = (bar.fraction(x, grab) * 2. - 1.) * l.max_x()
+                }
+            }
+            Drag::Pan { .. } => {
+                if let Some(l) = &mut self.layout {
+                    self.drag.pan_to(l, (x, y), alt_still_down);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_setting_only_changes_plain_vertical_mouse_input() {
+        assert!(wheel_zooms(true, false, false, false, -1.));
+        assert!(wheel_zooms(true, false, false, false, 1.));
+        assert!(!wheel_zooms(false, false, false, false, 1.));
+        assert!(!wheel_zooms(true, false, false, true, 0.2));
+        assert!(!wheel_zooms(true, false, true, false, 1.));
+        assert!(!wheel_zooms(true, false, false, false, 0.));
+        for enabled in [false, true] {
+            assert!(wheel_zooms(enabled, true, false, true, 0.3));
+            assert!(wheel_zooms(enabled, true, false, false, -1.));
+        }
+    }
+
+    #[test]
+    fn disabling_web_links_keeps_internal_links_and_cached_targets() {
+        let links = [
+            PageLink {
+                bounds: (0.1, 0.2, 0.8, 0.04),
+                url: crate::web_url::WebUrl::parse("https://example.org/"),
+            },
+            PageLink {
+                bounds: (0.1, 0.3, 0.8, 0.04),
+                url: None,
+            },
+        ];
+        let web = (0.5, 0.22);
+        let internal = (0.5, 0.32);
+        assert_eq!(web_target(&links, web), Some("https://example.org/"));
+        assert!(link_at(&links, web, false).is_none());
+        assert!(matches!(
+            page_cursor(&links, web, false, false),
+            Cursor::Text
+        ));
+        assert!(matches!(
+            page_cursor(&links, internal, false, false),
+            Cursor::Pointer
+        ));
+        assert_eq!(web_target(&links, web), Some("https://example.org/"));
+    }
+
+    #[test]
+    fn link_hover_leaves_gaps_and_text_selection_alone() {
+        let links = [(0.1, 0.2, 0.8, 0.04), (0.1, 0.25, 0.8, 0.04)]
+            .map(|bounds| PageLink { bounds, url: None });
+        for x in [0.15, 0.5, 0.85] {
+            assert!(matches!(
+                page_cursor(&links, (x, 0.22), false, true),
+                Cursor::Pointer
+            ));
+            assert!(matches!(
+                page_cursor(&links, (x, 0.22), true, true),
+                Cursor::Text
+            ));
+            assert!(matches!(
+                page_cursor(&links, (x, 0.245), false, true),
+                Cursor::Text
+            ));
+        }
+        assert!(matches!(
+            page_cursor(&[], (0.5, 0.22), false, true),
+            Cursor::Text
+        ));
+    }
+
+    fn web_target(links: &[PageLink], at: Point) -> Option<&str> {
+        let url = link_at(links, at, true).and_then(|l| l.url.as_ref());
+        assert_eq!(
+            matches!(page_cursor(links, at, false, true), Cursor::Pointer),
+            url.is_some()
+        );
+        assert!(matches!(page_cursor(links, at, true, true), Cursor::Text));
+        url.map(|u| u.as_str())
+    }
+
+    #[test]
+    #[ignore = "Local PDFium and scripts/make-sample.py"]
+    fn explicit_web_links_take_priority_over_detected_text() {
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let engine = crate::pdfium::Engine::new().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/samples/web-links.pdf");
+        let doc = engine.open(&path, None).unwrap();
+        let mut links = vec![];
+        doc.render_cancellable(
+            0,
+            (612, 792),
+            (0, 0, 612, 792),
+            &AtomicBool::new(false),
+            Some(&mut links),
+        )
+        .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            web_target(&links, (0.22, 0.137)),
+            Some("https://example.com/target?q=leaf&lang=zh#section")
+        );
+        links.extend(doc.text_links(0));
+        assert_eq!(links.len(), 4);
+        assert_eq!(
+            web_target(&links, (0.22, 0.238)),
+            Some("https://example.org/plain")
+        );
+        assert_eq!(
+            web_target(&links, (0.22, 0.339)),
+            Some("http://www.example.net/help")
+        );
+        assert_eq!(
+            web_target(&links, (0.22, 0.541)),
+            Some("https://example.org/guide")
+        );
+        // Blocked annotation, gap between lines, and text after a Chinese comma.
+        for at in [(0.22, 0.440), (0.22, 0.18), (0.51, 0.541)] {
+            assert_eq!(web_target(&links, at), None);
+        }
+        assert_eq!(
+            web_target(&doc.text_links(1), (0.725, 0.212)),
+            Some("https://example.org/rotated")
+        );
+    }
+
+    #[test]
+    #[ignore = "Optional local Santak G7 manual, page 5"]
+    fn santak_manual_uri_works_across_the_entire_line() {
+        let Some(path) = std::env::var_os("LEAF_TEST_SANTAK") else {
+            return;
+        };
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let engine = crate::pdfium::Engine::new().unwrap();
+        let doc = engine.open(Path::new(&path), None).unwrap();
+        let mut links = vec![];
+        doc.render_cancellable(
+            4,
+            (1488, 2112),
+            (200, 250, 400, 200),
+            &AtomicBool::new(false),
+            Some(&mut links),
+        )
+        .unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(doc.text_links(4).is_empty());
+        for x in [0.175, 0.456, 0.738] {
+            assert_eq!(
+                web_target(&links, (x, 0.15)),
+                Some("https://www.santak.com.cn/page/santak-downloads.html")
+            );
+        }
+        for at in [(0.155, 0.15), (0.755, 0.15), (0.456, 0.17)] {
+            assert_eq!(web_target(&links, at), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "Optional local WinpowerG2 manual, page 4"]
+    fn winpower_contents_cursor_matches_pdfium_clicks() {
+        let Some(path) = std::env::var_os("LEAF_TEST_WINPOWER") else {
+            return;
+        };
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let engine = crate::pdfium::Engine::new().unwrap();
+        let doc = engine.open(Path::new(&path), None).unwrap();
+        let mut links = Vec::new();
+        // A partial tile must still provide the entire page in normalized coordinates.
+        doc.render_cancellable(
+            3,
+            (1119, 1583),
+            (30, 600, 400, 256),
+            &AtomicBool::new(false),
+            Some(&mut links),
+        )
+        .unwrap();
+        assert_eq!(links.len(), 29);
+        for link in &links {
+            assert!(link.url.is_none());
+            let (x, y, w, h) = link.bounds;
+            let at = (x + w * 0.5, y + h * 0.5);
+            assert!(matches!(
+                page_cursor(&links, at, false, true),
+                Cursor::Pointer
+            ));
+            assert!(doc.link(3, at).is_some());
+        }
+        // License 管理, its leader dots and the page number all jump to 110.
+        for x in [0.21, 0.31, 0.64, 0.885] {
+            let at = (x, 0.5385);
+            assert!(matches!(
+                page_cursor(&links, at, false, true),
+                Cursor::Pointer
+            ));
+            assert_eq!(doc.link(3, at), Some(109));
+        }
+        for at in [(0.1, 0.5385), (0.31, 0.5513), (0.95, 0.5385)] {
+            assert!(matches!(page_cursor(&links, at, false, true), Cursor::Text));
+            assert_eq!(doc.link(3, at), None);
+        }
+    }
+
+    #[test]
+    fn only_alt_overrides_page_selection() {
+        let page = Some((2, (0.2, 0.3)));
+        for (alt, ctrl) in [(false, false), (false, true), (true, true)] {
+            let drag = Drag::document((60., 50.), page, alt_pan(alt, ctrl));
+            assert!(matches!(drag, Drag::Select { page: 2, .. }));
+        }
+        let drag = Drag::document((60., 50.), page, alt_pan(true, false));
+        assert!(matches!(
+            drag,
+            Drag::Pan {
+                until_alt_up: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn releasing_alt_stops_both_axes_without_starting_a_selection() {
+        let mut layout = Layout::new(2, (600., 800.));
+        layout.view = (400., 400.);
+        let mut drag = Drag::document((180., 100.), Some((0, (0.2, 0.1))), true);
+        drag.pan_to(&mut layout, (120., 60.), || true);
+        drag.pan_to(&mut layout, (130., 40.), || true);
+        assert_eq!((layout.x, layout.y), (50., 60.));
+        drag.pan_to(&mut layout, (100., 10.), || false);
+        assert!(matches!(drag, Drag::None));
+        drag.pan_to(&mut layout, (90., 0.), || true);
+        assert_eq!((layout.x, layout.y), (50., 60.));
+    }
+
+    #[test]
+    fn dragging_the_margin_without_alt_still_pans_and_clamps() {
+        let mut layout = Layout::new(2, (600., 800.));
+        layout.view = (400., 400.);
+        let mut drag = Drag::document((10., 20.), None, false);
+        drag.pan_to(&mut layout, (500., 0.), || panic!("unexpected key query"));
+        assert_eq!((layout.x, layout.y), (-layout.max_x(), 20.));
+    }
+}

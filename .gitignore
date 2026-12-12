@@ -1,0 +1,17 @@
+/target/
+/runtime/
+/dist/
+/.venv/
+*.pdb
+__pycache__/
+
+# Local comparisons, development notes and private signing material
+/bench/*.csv
+/bench/*.json
+/bench/*.md
+/bench/*.zip
+/PDF 阅读器评审与开发方案.md
+*.secret
+*.key
+.env
+.env.*

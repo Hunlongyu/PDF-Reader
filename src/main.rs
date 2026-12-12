@@ -1,0 +1,19 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod i18n;
+mod layout;
+mod paint;
+mod pdfium;
+mod perf;
+mod protocol;
+mod shell;
+mod typography;
+mod update;
+mod viewport;
+mod web_url;
+mod worker;
+
+fn main() -> std::process::ExitCode {
+    perf::init();
+    shell::run()
+}

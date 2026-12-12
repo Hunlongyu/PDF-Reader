@@ -1,0 +1,1293 @@
+//! Single native reading surface. Only this UI thread touches Direct2D
+//! objects. All document and text handles live on the worker thread.
+mod draw;
+mod input;
+mod marks;
+mod scroll;
+mod selection;
+mod thumbnails;
+pub(crate) use input::alt_pan;
+use marks::Marks;
+use scroll::Bar;
+use selection::Selection;
+use thumbnails::ThumbSlot;
+
+use crate::{
+    i18n::TRANSLATIONS,
+    layout::{Layout, Place, Scale},
+    paint::{Cache, Canvas, Dc, TextFormats, contains},
+    protocol::{
+        Event, Outline, PageLink, PdfError, Point, ReadRange, Rect, Reply, Request,
+        SelectionAction, State, Tile,
+    },
+    worker,
+};
+use nsh_core::platform::Locale;
+use nsh_platform_windows::{
+    ComponentContext, Cursor, NativeComponent, Pointer, PointerKind, Wheel,
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+const DEFAULT_RAIL: f32 = 202.;
+const MIN_RAIL: f32 = 160.;
+const MAX_RAIL: f32 = 480.;
+pub(crate) const SCROLL_TRACK: f32 = 14.;
+const SCROLL_INSET: f32 = 3.;
+const RAIL_TRACK: f32 = 5. + 2. * SCROLL_INSET;
+// Keep the eight-point resize target on the document side of the thumb.
+const SPLITTER_OUTER: f32 = 8. - SCROLL_INSET;
+const HEAD: f32 = 45.;
+const ENTRY: f32 = 36.;
+const MAX_MATCHES: usize = 100_000;
+
+// Keep the user's preferred width independent of temporary window constraints.
+fn rail_width(preferred: f32, viewport: f32) -> f32 {
+    preferred
+        .round()
+        .clamp(MIN_RAIL, MAX_RAIL)
+        .min((viewport.max(0.) * 0.4).floor())
+}
+
+fn splitter_hit(rail: f32, x: f32) -> bool {
+    rail > 0. && (rail - SCROLL_INSET..=rail + SPLITTER_OUTER).contains(&x)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sidebar {
+    open: bool,
+    chapters: bool,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self {
+            open: true,
+            chapters: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tab {
+    path: PathBuf,
+    // A password prompt for a previously unlocked, reactivated tab must
+    // not reorder history. Keep an explicit open pending until it succeeds.
+    requested_epoch: Option<u64>,
+    place: Place,
+    scale: Scale,
+    sidebar: Option<Sidebar>,
+    back: Vec<Place>,
+    forward: Vec<Place>,
+}
+
+enum Load {
+    User,
+    Restore,
+    Password(String),
+}
+
+// An empty strip shows the shell's implicit Home. With documents open,
+// one None can occupy a normal, draggable slot without owning a document.
+#[derive(Default)]
+struct Tabs {
+    slots: Vec<Option<Tab>>,
+    active: usize,
+    closed: Vec<Tab>,
+    default_zoom: Option<Scale>,
+    // The opener can move while Home is visible, so remember its path.
+    return_to: Option<PathBuf>,
+}
+
+impl Tabs {
+    fn set_default_zoom(&mut self, mode: &str) {
+        let scale = match mode {
+            "width" => Scale::Width,
+            "page" => Scale::Page,
+            "100" => Scale::Custom(1.),
+            _ => Scale::Default,
+        };
+        // Command-line documents start loading before NSH applies its first
+        // props. Only that initial property may seed already-created tabs.
+        if self.default_zoom.replace(scale).is_none() {
+            for tab in self.slots.iter_mut().flatten() {
+                tab.scale = scale;
+            }
+        }
+    }
+
+    fn new_file(&self, path: PathBuf) -> Tab {
+        Tab {
+            path,
+            scale: self.default_zoom.unwrap_or_default(),
+            ..Tab::default()
+        }
+    }
+
+    fn current(&self) -> Option<&Tab> {
+        self.slots.get(self.active)?.as_ref()
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Tab> {
+        self.slots.get_mut(self.active)?.as_mut()
+    }
+
+    fn paths(&self) -> Vec<Option<PathBuf>> {
+        self.slots
+            .iter()
+            .map(|slot| slot.as_ref().map(|t| t.path.clone()))
+            .collect()
+    }
+
+    fn index(&self, path: &Path) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|t| t.path.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+        })
+    }
+
+    fn home_index(&self) -> Option<usize> {
+        self.slots.iter().position(Option::is_none)
+    }
+
+    fn home(&mut self) -> bool {
+        if self.current().is_none() {
+            return false;
+        }
+        let i = self.home_index().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        self.activate(i)
+    }
+
+    fn activate(&mut self, i: usize) -> bool {
+        if i >= self.slots.len() || i == self.active {
+            return false;
+        }
+        self.return_to = if self.slots[i].is_none() {
+            self.current().map(|t| t.path.clone())
+        } else {
+            None
+        };
+        self.active = i;
+        true
+    }
+
+    fn open(&mut self, tab: Tab) {
+        self.return_to = None;
+        let replace = self.slots.get(self.active).is_some_and(Option::is_none);
+        if let Some(i) = self.index(&tab.path) {
+            // Keep the document's existing position, zoom and navigation history.
+            if replace {
+                self.slots.remove(self.active);
+            }
+            self.active = i - usize::from(replace && self.active < i);
+        } else if replace {
+            self.slots[self.active] = Some(tab);
+        } else {
+            self.active = self.slots.len();
+            self.slots.push(Some(tab));
+        }
+    }
+
+    fn close(&mut self, i: usize) {
+        if let Some(tab) = self.slots.remove(i) {
+            self.closed.push(tab);
+            if self.closed.len() > 12 {
+                self.closed.remove(0);
+            }
+        }
+        if self.slots.len() == 1 && self.slots[0].is_none() {
+            self.slots.clear();
+            self.return_to = None;
+            self.active = 0;
+        } else if i == self.active {
+            self.active = self
+                .return_to
+                .take()
+                .and_then(|p| self.index(&p))
+                .unwrap_or_else(|| i.min(self.slots.len().saturating_sub(1)));
+        } else if i < self.active {
+            self.active -= 1;
+        }
+    }
+
+    /// Move a whole tab to its final index, keeping the same document active.
+    fn move_to(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.slots.len() || to >= self.slots.len() {
+            return false;
+        }
+        if from < to {
+            self.slots[from..=to].rotate_left(1);
+        } else {
+            self.slots[to..=from].rotate_right(1);
+        }
+        self.active = crate::protocol::moved_tab_index(self.active, from, to);
+        true
+    }
+}
+
+impl Tab {
+    fn request(&mut self, epoch: u64, load: Load) -> Request {
+        let (password, recent) = match load {
+            Load::User => (None, true),
+            Load::Restore => (None, false),
+            Load::Password(password) => (Some(password), self.requested_epoch.is_some()),
+        };
+        if recent {
+            self.requested_epoch = Some(epoch);
+        }
+        Request::Open {
+            epoch,
+            path: self.path.clone(),
+            password,
+            page: self.place.page,
+            recent,
+        }
+    }
+}
+
+fn recent_open<'a>(tabs: &mut Tabs, reply: &'a Reply) -> Option<&'a Path> {
+    let Event::Ready {
+        recent: Some(path), ..
+    } = &reply.event
+    else {
+        return None;
+    };
+    if let Some(tab) = tabs
+        .slots
+        .iter_mut()
+        .flatten()
+        .find(|t| t.requested_epoch == Some(reply.epoch))
+    {
+        tab.requested_epoch = None;
+    }
+    Some(path)
+}
+
+#[derive(Default)]
+struct Search {
+    token: u64,
+    query: String,
+    hits: Vec<(usize, Rect)>,
+    marks: Marks,
+    index: usize,
+    preserve_position: bool,
+    done: bool,
+}
+impl Search {
+    // The worker starts at the current page, then wraps once to page zero.
+    // Look up just the visible page without reordering the Find Next sequence.
+    fn page_hits(&self, page: usize) -> std::ops::Range<usize> {
+        let Some(&(start, _)) = self.hits.first() else {
+            return 0..0;
+        };
+        let key = |p| (p < start, p);
+        let from = self.hits.partition_point(|&(p, _)| key(p) < key(page));
+        let count = self.hits[from..].partition_point(|&(p, _)| p == page);
+        from..from + count
+    }
+
+    fn status(&self, locale: Locale) -> String {
+        if self.query.is_empty() {
+            return String::new();
+        }
+        if self.hits.is_empty() {
+            let key = if self.done {
+                "find.none"
+            } else {
+                "find.searching"
+            };
+            return TRANSLATIONS.translate(locale.as_str(), key, &[]);
+        }
+        format!(
+            "{} / {}{}",
+            self.index + 1,
+            self.hits.len(),
+            if !self.done || self.hits.len() >= MAX_MATCHES {
+                "+"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+enum Drag {
+    #[default]
+    None,
+    Scroll(f32),
+    Horizontal(f32),
+    Rail(f32),
+    Resize {
+        grab: f32,
+        width: f32,
+    },
+    Pan {
+        previous: Point,
+        until_alt_up: bool,
+    },
+    Select {
+        page: usize,
+        start: Point,
+        origin: Point,
+    },
+}
+
+pub struct Viewport {
+    reader: RefCell<Reader>,
+    fonts: RefCell<TextFormats>,
+}
+
+#[derive(Default)]
+struct ZoomBurst {
+    last: Option<Instant>,
+    wait_until: Option<Instant>,
+    timer_pending: bool,
+}
+
+impl ZoomBurst {
+    fn input(&mut self, now: Instant) {
+        // A single click renders immediately. Coalesce only a burst, keeping
+        // the viewport transform in sync with every input event.
+        self.wait_until = self
+            .last
+            .replace(now)
+            .filter(|last| now.duration_since(*last) < Duration::from_millis(85))
+            .map(|_| now + Duration::from_millis(42));
+    }
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.wait_until
+            .and_then(|until| until.checked_duration_since(now))
+    }
+}
+
+struct Reader {
+    cx: ComponentContext,
+    worker: Option<(Sender<Request>, Receiver<Reply>)>,
+    zoom_burst: ZoomBurst,
+    trim_after: Option<Instant>,
+    tabs: Tabs,
+    epoch: u64,
+    last_state: Option<State>,
+    layout: Option<Layout>,
+    outline: Outline,
+    search: Search,
+    selection: Selection,
+    cache: Cache,
+    pending: HashMap<Tile, Arc<AtomicBool>>,
+    errors: HashMap<Tile, PdfError>,
+    open_error: Option<PdfError>,
+    locale: Locale,
+    size: Point,
+    mouse: Point,
+    link_hover: bool,
+    hover_url: Option<crate::web_url::WebUrl>,
+    web_links: bool,
+    show_link_preview: bool,
+    wheel_zoom: bool,
+    drag: Drag,
+    dark: bool,
+    alt_held: bool,
+    sidebar: Sidebar,
+    default_sidebar: Sidebar,
+    preferred_rail: f32,
+    rail_scroll: f32,
+    rail_current: Option<usize>,
+    rail_row: f32,
+}
+
+impl Viewport {
+    pub fn new(cx: ComponentContext) -> Self {
+        let mut reader = Reader {
+            cx,
+            worker: None,
+            zoom_burst: ZoomBurst::default(),
+            trim_after: None,
+            tabs: Tabs::default(),
+            epoch: 0,
+            last_state: None,
+            layout: None,
+            outline: vec![],
+            search: Search::default(),
+            selection: Selection::default(),
+            cache: Cache::default(),
+            pending: HashMap::new(),
+            errors: HashMap::new(),
+            open_error: None,
+            locale: Locale::default(),
+            size: (0., 0.),
+            mouse: (-1., -1.),
+            link_hover: false,
+            hover_url: None,
+            web_links: true,
+            show_link_preview: true,
+            wheel_zoom: false,
+            drag: Drag::None,
+            dark: false,
+            alt_held: false,
+            sidebar: Sidebar::default(),
+            default_sidebar: Sidebar::default(),
+            preferred_rail: DEFAULT_RAIL,
+            rail_scroll: 0.,
+            rail_current: None,
+            rail_row: 0.,
+        };
+        // Start file I/O during viewport construction. The worker sends data
+        // through the bounded channel even before the first frame is drawn.
+        for path in std::env::args_os().skip(1) {
+            if let Some(path) = path.to_str() {
+                reader.command("open", &json!(path));
+            }
+        }
+        Self {
+            reader: RefCell::new(reader),
+            fonts: RefCell::default(),
+        }
+    }
+}
+
+impl NativeComponent for Viewport {
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        let s = self.reader.get_mut();
+        if name == "locale" {
+            s.locale = value
+                .and_then(Value::as_str)
+                .and_then(Locale::parse)
+                .unwrap_or_default();
+            s.cx.redraw();
+            return;
+        }
+        if name == "defaultZoom" {
+            s.tabs
+                .set_default_zoom(value.and_then(Value::as_str).unwrap_or("auto"));
+            return;
+        }
+        if name == "sidebarWidth" {
+            if let Some(width) = value.and_then(Value::as_u64) {
+                s.preferred_rail = (width as f32).clamp(MIN_RAIL, MAX_RAIL);
+                s.cx.redraw();
+            }
+            return;
+        }
+        let Some(v) = value.and_then(Value::as_bool) else {
+            return;
+        };
+        match name {
+            "dark" => s.dark = v,
+            "altPan" => {
+                s.alt_held = v;
+                return;
+            }
+            "defaultSidebar" => {
+                s.default_sidebar.open = v;
+                s.sidebar.open = v;
+                s.rail_current = None;
+            }
+            "defaultChapters" => {
+                s.default_sidebar.chapters = v;
+                s.sidebar.chapters = v;
+                s.rail_current = None;
+                s.rail_scroll = 0.;
+                s.rail_row = 0.;
+            }
+            "webLinks" => {
+                s.web_links = v;
+                s.sync_link_hover();
+            }
+            "showLinkPreview" => {
+                s.show_link_preview = v;
+                s.sync_link_hover();
+            }
+            "wheelZoom" => {
+                s.wheel_zoom = v;
+                return;
+            }
+            _ => return,
+        }
+        s.cx.redraw();
+    }
+    fn command(&mut self, name: &str, args: &Value) {
+        let s = self.reader.get_mut();
+        if name == "trimIdle" {
+            s.trim_idle();
+            return;
+        }
+        s.command(name, args);
+        s.cx.redraw();
+    }
+    fn draw(&self, dc: &Dc, size: Point) {
+        if size.0 < 1. || size.1 < 1. {
+            return;
+        }
+        let mut s = self.reader.borrow_mut();
+        if let Ok(mut c) = Canvas::new(dc, &mut self.fonts.borrow_mut()) {
+            s.size = size;
+            s.cache.check(dc);
+            s.draw(&mut c);
+            s.sync_link_hover();
+            s.publish();
+        }
+    }
+    fn hit(&self, _x: f32, _y: f32, _size: Point) -> bool {
+        self.reader.borrow().tabs.current().is_some()
+    }
+    fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        Some(self.reader.borrow().cursor((x, y)))
+    }
+    fn wheel(&mut self, e: &Wheel) -> bool {
+        let s = self.reader.get_mut();
+        s.wheel(e);
+        s.cx.redraw();
+        true
+    }
+    fn pointer(&mut self, e: &Pointer) -> bool {
+        let s = self.reader.get_mut();
+        if s.pointer(e) {
+            s.cx.redraw()
+        }
+        s.sync_link_hover();
+        true
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.cancel_all()
+    }
+}
+impl Reader {
+    fn plan_trim(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        if self.trim_after.replace(deadline).is_none() {
+            self.cx.emit("trimTimer", json!(2500));
+        }
+    }
+
+    fn trim_idle(&mut self) {
+        let Some(until) = self.trim_after else { return };
+        if let Some(delay) = until.checked_duration_since(Instant::now()) {
+            self.cx.emit("trimTimer", json!(delay.as_millis() + 1));
+        } else {
+            self.trim_after = None;
+            if self.pending.is_empty() && matches!(self.drag, Drag::None) {
+                self.cache.release_idle();
+            } else {
+                self.plan_trim();
+            }
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        for (_, flag) in self.pending.drain() {
+            flag.store(true, Ordering::Relaxed)
+        }
+    }
+    fn send(&self, r: Request) {
+        if let Some((tx, _)) = &self.worker {
+            let _ = tx.send(r);
+        }
+    }
+    fn rail(&self) -> f32 {
+        if self.sidebar.open && self.layout.is_some() {
+            let preferred = match self.drag {
+                Drag::Resize { width, .. } => width,
+                _ => self.preferred_rail,
+            };
+            rail_width(preferred, self.size.0)
+        } else {
+            0.
+        }
+    }
+    fn splitter_active(&self, x: f32) -> bool {
+        matches!(self.drag, Drag::Resize { .. })
+            || (matches!(self.drag, Drag::None) && splitter_hit(self.rail(), x))
+    }
+    fn area(&self) -> Point {
+        let outer = ((self.size.0 - self.rail()).max(1.), self.size.1.max(1.));
+        self.layout
+            .as_ref()
+            .map_or(outer, |l| l.reading_area(outer, SCROLL_TRACK))
+    }
+    fn publish(&mut self) {
+        let active = self.tabs.current();
+        let (page, count, zoom, next_fit_page) = self
+            .layout
+            .as_ref()
+            .map(|l| {
+                let current = l.current();
+                (
+                    current + 1,
+                    l.pages.len(),
+                    (l.factor * 75.).round() as u32,
+                    l.next_fit(current) == Scale::Page,
+                )
+            })
+            .unwrap_or((0, 0, 100, false));
+        let mut state = State {
+            tabs: None,
+            active: self.tabs.active,
+            page,
+            count,
+            zoom,
+            next_fit_page,
+            sidebar: self.sidebar.open,
+            search: self.search.status(self.locale),
+            has_matches: !self.search.hits.is_empty(),
+            can_back: active.is_some_and(|t| !t.back.is_empty()),
+            can_forward: active.is_some_and(|t| !t.forward.is_empty()),
+        };
+        if self.last_state.as_ref() == Some(&state) {
+            return;
+        }
+        if self
+            .last_state
+            .as_ref()
+            .is_none_or(|last| last.active != self.tabs.active)
+        {
+            state.tabs = Some(self.tabs.paths());
+        }
+        self.cx.emit("state", json!(&state));
+        state.tabs = None;
+        self.last_state = Some(state);
+    }
+    fn remember(&mut self) {
+        if let (Some(l), Some(tab)) = (&self.layout, self.tabs.current_mut()) {
+            tab.place = l.place();
+            tab.scale = l.scale;
+            tab.sidebar = Some(self.sidebar);
+        }
+    }
+    fn load(&mut self, load: Load) {
+        self.epoch += 1;
+        self.cancel_all();
+        self.zoom_burst = ZoomBurst::default();
+        self.layout = None;
+        self.rail_scroll = 0.;
+        self.rail_current = None;
+        self.rail_row = 0.;
+        self.outline.clear();
+        self.cache = Cache::default();
+        self.errors.clear();
+        self.selection = Selection::default();
+        self.search = Search::default();
+        self.drag = Drag::None;
+        self.open_error = None;
+        if let Some(tab) = self.tabs.current_mut() {
+            self.sidebar = tab.sidebar.unwrap_or(self.default_sidebar);
+            crate::perf::start(self.epoch, "open");
+            self.worker.get_or_insert_with(|| {
+                let notify = self.cx.clone();
+                worker::start(move || notify.redraw())
+            });
+            let request = tab.request(self.epoch, load);
+            self.send(request);
+        } else {
+            self.send(Request::Close);
+            self.plan_trim();
+        }
+    }
+    fn activate(&mut self, i: usize) {
+        self.remember();
+        if self.tabs.activate(i) {
+            self.load(Load::Restore);
+        }
+    }
+    fn home(&mut self) {
+        self.remember();
+        if self.tabs.home() {
+            // Another command can switch back before this frame is drawn.
+            self.last_state = None;
+            self.load(Load::Restore);
+        }
+    }
+    fn open(&mut self, tab: Tab) {
+        if self.layout.is_some()
+            && let Some(current) = self.tabs.current()
+            && current
+                .path
+                .as_os_str()
+                .eq_ignore_ascii_case(tab.path.as_os_str())
+        {
+            self.cx.emit("recentOpen", json!(current.path));
+            return;
+        }
+        self.remember();
+        self.tabs.open(tab);
+        self.last_state = None;
+        self.load(Load::User);
+    }
+    fn close(&mut self, i: usize) {
+        if i >= self.tabs.slots.len() {
+            return;
+        }
+        self.remember();
+        let was_active = i == self.tabs.active;
+        self.tabs.close(i);
+        self.last_state = None;
+        if was_active {
+            self.load(Load::Restore);
+        }
+    }
+    fn jump(&mut self, page: usize) {
+        let Some(l) = self.layout.as_mut() else {
+            return;
+        };
+        if page >= l.pages.len() {
+            return;
+        }
+        crate::perf::start(self.epoch, "jump");
+        self.zoom_burst.wait_until = None;
+        let Some(t) = self.tabs.current_mut() else {
+            return;
+        };
+        t.back.push(l.place());
+        if t.back.len() > 100 {
+            t.back.remove(0);
+        }
+        t.forward.clear();
+        l.restore(Place {
+            page,
+            ..Place::default()
+        });
+        self.rail_current = None;
+    }
+    fn history(&mut self, backwards: bool) {
+        let Some(l) = self.layout.as_mut() else {
+            return;
+        };
+        let Some(t) = self.tabs.current_mut() else {
+            return;
+        };
+        let (from, to) = if backwards {
+            (&mut t.back, &mut t.forward)
+        } else {
+            (&mut t.forward, &mut t.back)
+        };
+        if let Some(place) = from.pop() {
+            crate::perf::start(self.epoch, "jump");
+            self.zoom_burst.wait_until = None;
+            to.push(l.place());
+            l.restore(place)
+        }
+    }
+    fn find(&mut self, query: &str) {
+        let Some(layout) = &self.layout else { return };
+        self.search = Search {
+            token: self.search.token + 1,
+            query: query.to_string(),
+            ..Default::default()
+        };
+        self.send(Request::Find {
+            query: query.to_string(),
+            token: self.search.token,
+            start: layout.current(),
+        });
+    }
+    fn show_hit(&mut self, delta: isize) {
+        let n = self.search.hits.len();
+        if n == 0 {
+            return;
+        }
+        self.search.index = (self.search.index as isize + delta).rem_euclid(n as isize) as usize;
+        let (page, (x, y, w, _)) = self.search.hits[self.search.index];
+        if let Some(l) = self.layout.as_mut() {
+            let (left, top, width, height) = l.rect(page);
+            let u = left + (x + w * 0.5) * width;
+            let v = top + y * height;
+            if v < 65. || v > l.view.1 - 35. {
+                l.y += (v - l.view.1 * 0.35) as f64
+            }
+            if u < 15. || u > l.view.0 - 15. {
+                l.x += u - l.view.0 * 0.5
+            }
+            l.clamp();
+        }
+    }
+    fn request_refresh(&self, password: Option<String>) {
+        if let Some(l) = &self.layout {
+            self.send(Request::Refresh {
+                page: l.place().page,
+                password,
+            });
+        }
+    }
+
+    fn install_layout(&mut self, count: usize, size: Point, scale: Scale, place: Place) {
+        let mut l = Layout::new(count, size);
+        l.scale = scale;
+        self.layout = Some(l);
+        let area = self.area();
+        let l = self.layout.as_mut().unwrap();
+        l.resize(area);
+        l.restore(place);
+        self.open_error = None;
+    }
+
+    fn refreshed(&mut self, count: usize, size: Point) {
+        // Use the live anchor, not the position when the save was first detected.
+        let Some(l) = &self.layout else { return };
+        let (place, scale) = (l.place(), l.scale);
+        self.epoch += 1;
+        self.cancel_all();
+        self.send(Request::Resume { epoch: self.epoch });
+        self.cache.invalidate();
+        self.errors.clear();
+        self.outline.clear();
+        self.rail_current = None;
+        self.selection = Selection::default();
+        self.drag = Drag::None;
+        self.zoom_burst = ZoomBurst::default();
+        self.install_layout(count, size, scale, place);
+        self.cx.emit("refreshed", Value::Null);
+        let query = std::mem::take(&mut self.search.query);
+        if !query.is_empty() {
+            self.find(&query);
+            self.search.preserve_position = true;
+        }
+    }
+
+    fn receive(&mut self, event: Event, c: &Canvas) {
+        match event {
+            Event::SourceChanged => self.request_refresh(None),
+            Event::Refreshed { count, size } => self.refreshed(count, size),
+            Event::Ready {
+                count, page, size, ..
+            } => {
+                let Some(tab) = self.tabs.current() else {
+                    return;
+                };
+                self.install_layout(count, size, tab.scale, Place { page, ..tab.place });
+            }
+            Event::Failed(error) => {
+                if error.is_password() {
+                    self.cx.emit("password", json!(error.key()))
+                }
+                self.open_error = Some(error);
+            }
+            Event::Sizes(sizes) => {
+                if let Some(l) = &mut self.layout {
+                    self.search.marks = Marks::default();
+                    l.update(sizes)
+                }
+            }
+            Event::Outline(o) => self.outline = o,
+            Event::Image {
+                tile,
+                cancel,
+                pixels,
+                links,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.trim_after.is_some() {
+                    self.plan_trim();
+                }
+                self.pending.remove(&tile);
+                match pixels.and_then(|data| {
+                    c.upload(tile, &data)
+                        .ok_or_else(|| PdfError::new("reader.bitmap_error"))
+                }) {
+                    Ok(img) => {
+                        if links.is_some() && self.cache.needs_links(&tile) {
+                            self.send(Request::TextLinks(tile.page));
+                        }
+                        self.cache.store(tile, img, links);
+                    }
+                    Err(error) => {
+                        self.errors.insert(tile, error);
+                    }
+                }
+            }
+            Event::TextLinks { page, links } => self.cache.append_text_links(page, links),
+            Event::Found { token, page, rects } if token == self.search.token => {
+                let first = self.search.hits.is_empty();
+                let left = MAX_MATCHES - self.search.hits.len();
+                self.search
+                    .hits
+                    .extend(rects.into_iter().take(left).map(|r| (page, r)));
+                if first && !self.search.preserve_position {
+                    self.show_hit(0)
+                }
+                if left > 0 && self.search.hits.len() == MAX_MATCHES {
+                    self.send(Request::Find {
+                        token,
+                        query: String::new(),
+                        start: 0,
+                    })
+                }
+            }
+            Event::SearchDone(token) if token == self.search.token => self.search.done = true,
+            Event::SelectionBoxes { page, result } => self.selection_boxes(page, result),
+            Event::Selection {
+                token,
+                page,
+                result,
+            } => self.selection_reply(token, page, result),
+            Event::RangeText {
+                token,
+                action,
+                result: Ok(text),
+            } if self.selection.token == token && !text.is_empty() => {
+                self.cx.emit(action.event(), json!(text));
+            }
+            Event::Jump(page) => self.jump(page),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_tabs_take_the_first_zoom_setting_but_keep_their_own_view_afterwards() {
+        let mut tabs = Tabs::default();
+        tabs.open(tabs.new_file("first.pdf".into()));
+        tabs.open(tabs.new_file("second.pdf".into()));
+        tabs.set_default_zoom("page");
+        assert!(tabs.slots.iter().flatten().all(|t| t.scale == Scale::Page));
+        let second = tabs.current_mut().unwrap();
+        second.scale = Scale::Custom(1.6);
+        second.place.page = 4;
+        second.sidebar = Some(Sidebar {
+            open: false,
+            chapters: true,
+        });
+        tabs.set_default_zoom("width");
+        tabs.open(tabs.new_file("third.pdf".into()));
+        assert_eq!(tabs.current().unwrap().scale, Scale::Width);
+        assert!(tabs.current().unwrap().sidebar.is_none());
+        tabs.open(tabs.new_file("second.pdf".into()));
+        let second = tabs.current().unwrap();
+        assert_eq!(second.scale, Scale::Custom(1.6));
+        assert_eq!(second.place.page, 4);
+        assert_eq!(
+            second.sidebar,
+            Some(Sidebar {
+                open: false,
+                chapters: true
+            })
+        );
+        assert!(tabs.activate(0));
+        assert_eq!(tabs.current().unwrap().scale, Scale::Page);
+    }
+
+    #[test]
+    fn automatic_zoom_differs_from_fixed_hundred_on_narrow_windows() {
+        for (key, expected) in [
+            ("100", Scale::Custom(1.)),
+            ("auto", Scale::Default),
+            ("unknown", Scale::Default),
+        ] {
+            let mut tabs = Tabs::default();
+            tabs.set_default_zoom(key);
+            let mut layout = Layout::new(5, (600., 800.));
+            layout.scale = tabs.new_file("file.pdf".into()).scale;
+            assert_eq!(layout.scale, expected);
+            layout.resize((400., 700.));
+            assert_eq!(layout.factor >= 1., key == "100");
+        }
+    }
+
+    #[test]
+    fn sidebar_respects_absolute_and_window_limits_without_losing_preference() {
+        assert_eq!(rail_width(DEFAULT_RAIL, 1200.), 202.);
+        assert_eq!(rail_width(-300., 1200.), 160.);
+        assert_eq!(rail_width(1000., 2000.), 480.);
+        assert_eq!(rail_width(362.3, 820.), 328.);
+        assert_eq!(rail_width(362.3, 1200.), 362.);
+        assert_eq!(rail_width(480., 580.), 232.);
+        for w in [0., 100., 381., 579.5, 600., 1300.] {
+            assert!(rail_width(480., w) <= 0.4 * w);
+        }
+    }
+
+    #[test]
+    fn sidebar_divider_does_not_steal_scrollbar_or_hidden_sidebar_clicks() {
+        assert!(!splitter_hit(0., 0.));
+        for w in [MIN_RAIL, DEFAULT_RAIL, MAX_RAIL] {
+            assert!(splitter_hit(w, w - 3.));
+            assert!(splitter_hit(w, w + 5.));
+            assert!(!splitter_hit(w, w + 6.));
+            assert!(!splitter_hit(w, w - 4.));
+            assert!(!splitter_hit(w, w - 7.));
+        }
+    }
+
+    #[test]
+    fn visible_hits_keep_the_search_order_across_page_zero() {
+        let search = Search {
+            hits: [4, 4, 6, 0, 1, 1, 1, 3]
+                .map(|p| (p, Rect::default()))
+                .to_vec(),
+            ..Search::default()
+        };
+        for page in 0..=7 {
+            let expected = search
+                .hits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(p, _))| (p == page).then_some(i))
+                .collect::<Vec<_>>();
+            assert_eq!(search.page_hits(page).collect::<Vec<_>>(), expected);
+        }
+        assert!(Search::default().page_hits(0).is_empty());
+    }
+
+    #[test]
+    fn sidebar_resize_preserves_anchor_in_fit_width_and_fixed_zoom() {
+        for scale in [Scale::Width, Scale::Page, Scale::Custom(1.2)] {
+            let mut l = Layout::new(139, (595., 842.));
+            l.scale = scale;
+            l.resize((1200. - DEFAULT_RAIL, 710.));
+            l.restore(Place {
+                page: 73,
+                fraction: 0.22,
+                x: 0.,
+            });
+            let factor = l.factor;
+            for width in [274., 335., MAX_RAIL, 412., MIN_RAIL, DEFAULT_RAIL] {
+                l.resize((1200. - width, 710.));
+                let p = l.place();
+                assert_eq!(p.page, 73);
+                assert!((p.fraction - 0.22).abs() < 1e-8);
+                if let Scale::Custom(_) = scale {
+                    assert_eq!(l.factor, factor);
+                }
+            }
+            assert_eq!(l.factor, factor);
+        }
+    }
+
+    #[test]
+    fn moving_tabs_keeps_the_document_and_its_reading_state_together() {
+        for (from, to, order) in [
+            (0, 3, [1, 2, 3, 0]),
+            (3, 1, [0, 3, 1, 2]),
+            (1, 2, [0, 2, 1, 3]),
+        ] {
+            for active in 0..4 {
+                let mut tabs = Tabs::default();
+                for page in 0..4 {
+                    tabs.open(Tab {
+                        path: PathBuf::from(format!("{page}.pdf")),
+                        place: Place {
+                            page,
+                            ..Place::default()
+                        },
+                        scale: Scale::Custom(1. + page as f32),
+                        ..Tab::default()
+                    });
+                }
+                tabs.activate(active);
+                assert!(tabs.move_to(from, to));
+                assert!(tabs.slots.iter().flatten().map(|t| t.place.page).eq(order));
+                let current = tabs.current().unwrap();
+                assert_eq!(current.path, PathBuf::from(format!("{active}.pdf")));
+                assert_eq!(current.scale, Scale::Custom(1. + active as f32));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_unchanged_tab_moves_are_ignored() {
+        let mut tabs = Tabs::default();
+        tabs.open(file("first.pdf"));
+        tabs.home();
+        for (from, to) in [(0, 0), (2, 1), (0, usize::MAX)] {
+            assert!(!tabs.move_to(from, to));
+            assert_eq!(tabs.index(Path::new("first.pdf")), Some(0));
+        }
+        assert!(!Tabs::default().move_to(0, 1));
+    }
+
+    fn file(path: &str) -> Tab {
+        Tab {
+            path: PathBuf::from(path),
+            ..Tab::default()
+        }
+    }
+
+    #[test]
+    fn home_is_unique_and_closing_it_returns_to_the_opener_after_reordering() {
+        let mut tabs = Tabs::default();
+        assert!(!tabs.home());
+        assert!(tabs.slots.is_empty());
+        tabs.open(file("a.pdf"));
+        tabs.open(file("b.pdf"));
+        assert!(tabs.home());
+        assert!(!tabs.home());
+        assert!(tabs.activate(0));
+        assert!(tabs.home());
+        assert!(tabs.current().is_none());
+        assert_eq!(json!(tabs.paths()), json!(["a.pdf", "b.pdf", null]));
+        assert!(tabs.move_to(0, 1));
+        assert!(tabs.move_to(2, 0));
+        tabs.close(tabs.active);
+        assert_eq!(tabs.current().unwrap().path, Path::new("a.pdf"));
+        assert!(tabs.closed.is_empty());
+    }
+
+    #[test]
+    fn opening_from_home_replaces_its_slot_or_reuses_a_document() {
+        let mut tabs = Tabs::default();
+        tabs.open(file("a.pdf"));
+        tabs.open(file("b.pdf"));
+        let doc = tabs.current_mut().unwrap();
+        doc.place.page = 41;
+        doc.scale = Scale::Custom(1.2);
+        tabs.home();
+        tabs.move_to(2, 1);
+        tabs.open(file("c.pdf"));
+        assert_eq!(tabs.active, 1);
+        assert_eq!(json!(tabs.paths()), json!(["a.pdf", "c.pdf", "b.pdf"]));
+        for i in [0, 3] {
+            tabs.home();
+            tabs.move_to(3, i);
+            tabs.open(file("B.PDF"));
+            assert_eq!(tabs.active, 2);
+            assert_eq!(tabs.slots.len(), 3);
+            let doc = tabs.current().unwrap();
+            assert_eq!(doc.place.page, 41);
+            assert_eq!(doc.scale, Scale::Custom(1.2));
+        }
+        assert!(tabs.closed.is_empty());
+    }
+
+    #[test]
+    fn closing_last_document_keeps_implicit_home_and_reopens_only_the_pdf() {
+        for active in [0, 1] {
+            let mut tabs = Tabs::default();
+            tabs.open(file("a.pdf"));
+            tabs.home();
+            tabs.activate(active);
+            tabs.close(0);
+            assert!(tabs.slots.is_empty());
+            assert_eq!(tabs.active, 0);
+            let document = tabs.closed.pop().unwrap();
+            tabs.open(document);
+            assert_eq!(tabs.current().unwrap().path, Path::new("a.pdf"));
+            assert!(tabs.closed.is_empty());
+        }
+    }
+
+    #[test]
+    fn tab_paths_disambiguate_equal_names_and_are_omitted_on_scroll() {
+        let paths = [
+            PathBuf::from(r"C:\a\手册.pdf"),
+            PathBuf::from(r"C:\b\手册.pdf"),
+        ];
+        let mut tabs = Tabs::default();
+        for path in paths.clone() {
+            tabs.open(Tab {
+                path,
+                ..Tab::default()
+            });
+        }
+        assert_eq!(tabs.index(Path::new(r"c:\B\手册.PDF")), Some(1));
+        assert_eq!(tabs.index(Path::new(r"C:\missing\手册.pdf")), None);
+        let mut state = State::default();
+        assert!(json!(state).get("tabs").is_none());
+        state.tabs = Some(tabs.paths());
+        assert_eq!(json!(state)["tabs"], json!(paths));
+    }
+
+    #[test]
+    fn success_reports_the_requested_path_even_if_another_tab_is_active() {
+        let mut tabs = Tabs::default();
+        let ready = |epoch, path| Reply {
+            epoch,
+            event: Event::Ready {
+                count: 1,
+                page: 0,
+                size: (100., 100.),
+                recent: Some(path),
+            },
+        };
+        tabs.open(file(r"C:\a.pdf"));
+        let _ = tabs.current_mut().unwrap().request(1, Load::User);
+        let a = ready(1, tabs.current().unwrap().path.clone());
+        tabs.open(file(r"C:\b.pdf"));
+        let _ = tabs.current_mut().unwrap().request(2, Load::User);
+        let b = ready(2, tabs.current().unwrap().path.clone());
+        tabs.home();
+        assert_eq!(recent_open(&mut tabs, &a), Some(Path::new(r"C:\a.pdf")));
+        assert_eq!(tabs.slots[1].as_ref().unwrap().requested_epoch, Some(2));
+        assert_eq!(recent_open(&mut tabs, &b), Some(Path::new(r"C:\b.pdf")));
+        assert!(
+            tabs.slots
+                .iter()
+                .flatten()
+                .all(|tab| tab.requested_epoch.is_none())
+        );
+    }
+
+    #[test]
+    fn only_password_retries_for_unconfirmed_user_opens_update_history() {
+        let mut tabs = Tabs::default();
+        tabs.open(file("file.pdf"));
+        let tab = tabs.current_mut().unwrap();
+        let mut wants_history =
+            |epoch, load| matches!(tab.request(epoch, load), Request::Open { recent: true, .. });
+        assert!(wants_history(1, Load::User));
+        assert!(!wants_history(2, Load::Restore));
+        assert!(wants_history(3, Load::Password("retry".into())));
+        let failure = Reply {
+            epoch: 3,
+            event: Event::Failed(PdfError::new(PdfError::PASSWORD)),
+        };
+        assert!(recent_open(&mut tabs, &failure).is_none());
+        assert!(matches!(
+            tabs.current_mut()
+                .unwrap()
+                .request(4, Load::Password("ok".into())),
+            Request::Open { recent: true, .. }
+        ));
+        let success = Reply {
+            epoch: 4,
+            event: Event::Ready {
+                count: 1,
+                page: 0,
+                size: (100., 100.),
+                recent: Some(PathBuf::from("file.pdf")),
+            },
+        };
+        assert!(recent_open(&mut tabs, &success).is_some());
+        for (epoch, load) in [(5, Load::Restore), (6, Load::Password("ok".into()))] {
+            assert!(matches!(
+                tabs.current_mut().unwrap().request(epoch, load),
+                Request::Open { recent: false, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn only_rapid_zoom_events_defer_sharp_rendering() {
+        let mut burst = ZoomBurst::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        burst.input(start);
+        assert_eq!(burst.remaining(at(0)), None);
+        burst.input(at(18));
+        burst.input(at(42));
+        assert_eq!(burst.remaining(at(60)), Some(Duration::from_millis(24)));
+        assert_eq!(burst.remaining(at(85)), None);
+        burst.input(at(240));
+        assert_eq!(burst.remaining(at(240)), None);
+    }
+}

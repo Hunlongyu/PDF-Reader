@@ -1,0 +1,201 @@
+//! Home reads only the local list of paths. Even a disconnected drive must
+//! not delay displaying the page or cause a PDF to be opened in the background.
+use super::*;
+use nsh_core::EllipsizeMode;
+
+const ROW_HOVER: AdaptiveColor = AdaptiveColor::rgb(0xe5eaf2, 0x252931);
+const RULE: AdaptiveColor = AdaptiveColor::rgb(0xdce1ea, 0x30343e);
+const GUTTER: f32 = 12.;
+
+fn header(ui: Ui) -> View {
+    row()
+        .flex_none()
+        .px(px(GUTTER))
+        .justify_between()
+        .child(
+            view()
+                .gap(px(6.))
+                .child(
+                    row().gap(px(10.)).child(logo().size(px(32.))).child(
+                        text(TITLE)
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
+                    ),
+                )
+                .child(
+                    text(|| t!("home.drop_hint"))
+                        .text_size(px(CONTROL))
+                        .text_color(SUBTLE),
+                ),
+        )
+        .child(
+            action(|| t!("common.open_pdf_hint"), move || ui.pick())
+                .flex_row()
+                .w(px(132.))
+                .h(px(40.))
+                .gap(px(9.))
+                .bg(rgb(0x4056c5))
+                .hover(|s| s.bg(rgb(0x344ab5)))
+                .active(|s| s.bg(rgb(0x2d3e99)))
+                .child(icon(Icon::Open, 18., rgb(0xffffff)))
+                .child(
+                    text(|| t!("common.open_pdf"))
+                        .text_size(px(BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xffffff)),
+                ),
+        )
+}
+
+fn file_row(ui: Ui, path: &Path, opened: bool, narrow: bool) -> View {
+    let name = file_label(path);
+    let full = path.to_string_lossy().into_owned();
+    let folder = path.parent().unwrap_or(path).to_string_lossy().into_owned();
+    let open = path.to_owned();
+    let remove = path.to_owned();
+    let dismiss = action(
+        || t!("recent.remove"),
+        move || {
+            ui.update_recent(|files| files.remove(&remove));
+        },
+    )
+    .label(t!("recent.remove_file", name = name))
+    .size(px(30.))
+    .opacity(0.)
+    .group_hover(|s| s.opacity(1.))
+    .group_focus_within(|s| s.opacity(1.))
+    .hover(|s| s.bg(PRESSED))
+    .child(icon(Icon::Close, 16., SUBTLE));
+
+    let title = row()
+        .min_w(px(0.))
+        .gap(px(10.))
+        .child(
+            text(name)
+                .min_w(px(0.))
+                .flex_shrink(1.)
+                .number_of_lines(1u32)
+                .text_overflow(EllipsizeMode::Middle)
+                .text_size(px(BODY))
+                .text_color(INK),
+        )
+        .when(opened, |title| {
+            title.child(
+                text(|| t!("home.open"))
+                    .flex_none()
+                    .text_size(px(CONTROL))
+                    .text_color(ACCENT),
+            )
+        });
+    let location = caption(folder)
+        .number_of_lines(1u32)
+        .text_overflow(EllipsizeMode::Middle)
+        .text_color(SUBTLE)
+        .tooltip(tabs::tab_hint(full.clone()));
+    let details = if narrow {
+        view().gap(px(3.)).child(title).child(location)
+    } else {
+        row()
+            .gap(px(20.))
+            .child(title.flex_1())
+            .child(location.max_w(px(218.)).text_right())
+    };
+    let file = row()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.))
+        .px(px(GUTTER))
+        .gap(px(12.))
+        .cursor_pointer()
+        .rounded(px(8.))
+        .role(AccessibilityRole::Button)
+        .label(full)
+        .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
+        .on_press(move || ui.open(&open))
+        .child(icon(
+            Icon::Document,
+            20.,
+            if opened { ACCENT } else { SUBTLE },
+        ))
+        .child(details.flex_1().min_w(px(0.)));
+    // Keep the remove button in the tab order without shifting the filename.
+    row()
+        .group()
+        .h(px(if narrow { 58. } else { 48. }))
+        .flex_none()
+        .pr(px(GUTTER))
+        .rounded(px(8.))
+        .hover(|s| s.bg(ROW_HOVER))
+        .child(file)
+        .child(dismiss)
+}
+
+fn history(ui: Ui, narrow: bool) -> View {
+    ui.recent.with(|files| {
+        if files.paths().is_empty() {
+            let msg = if ui.remember_recent.get() {
+                t!("home.empty")
+            } else {
+                t!("home.disabled")
+            };
+            return row()
+                .h(px(58.))
+                .pl(px(GUTTER))
+                .child(text(msg).text_size(px(CONTROL)).text_color(SUBTLE));
+        }
+        ui.tabs.with(|(tabs, _)| {
+            view().children(files.paths().iter().map(|path| {
+                let opened = tabs.iter().flatten().any(|p| recent::same_path(p, path));
+                file_row(ui, path, opened, narrow)
+            }))
+        })
+    })
+}
+
+pub(super) fn page(ui: Ui) -> View {
+    let narrow = computed(|| window().width.0 < 760.);
+    let list = scroll()
+        .flex_1()
+        .min_h(px(0.))
+        .child(dynamic(move || history(ui, narrow.get())));
+    view()
+        .absolute()
+        .inset(px(0.))
+        .bg(AdaptiveColor::rgb(0xf3f5f9, 0x17191e))
+        .items_center()
+        .px(px(24.))
+        .pt(|| px(((window().height.0 - 340.) * 0.20).clamp(14., 112.)))
+        .pb(px(16.))
+        .child(
+            view()
+                .w_full()
+                .max_w(px(744.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(header(ui))
+                .child(
+                    row()
+                        .flex_none()
+                        .mt(|| px(if window().height.0 < 500. { 10. } else { 30. }))
+                        .ml(px(GUTTER))
+                        .mr(px(GUTTER))
+                        .mb(px(4.))
+                        .h(px(38.))
+                        .border_b_1()
+                        .border_color(RULE)
+                        .justify_between()
+                        .child(
+                            text(|| t!("home.recent"))
+                                .text_size(px(BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(INK),
+                        )
+                        .child(when(
+                            move || ui.recent.with(|files| !files.paths().is_empty()),
+                            move || tab_menu::clear_recent(ui),
+                        )),
+                )
+                .child(list),
+        )
+}

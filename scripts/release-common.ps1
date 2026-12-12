@@ -1,0 +1,36 @@
+# Shared by build.ps1 and release.ps1. Never inventory a user's install for packaging.
+function Get-ReaderPackageFiles {
+    param([switch] $WithUpdater)
+    $runtime = Join-Path (Split-Path $PSScriptRoot) 'runtime\win-x64'
+    $files = @('Glyphly.exe', 'pdfium.dll', 'nsh/app.json')
+    if ($WithUpdater) { $files += 'nsh/assets/nsh-updater.json' }
+    $files += Get-ChildItem -LiteralPath "$runtime\licenses" -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($runtime.Length + 1).Replace('\', '/')
+    }
+    if ($files -notcontains 'licenses/BUILD_LICENSES/pdfium.txt') { throw 'Missing PDFium licenses.' }
+    $files | Sort-Object
+}
+
+function Get-ReaderHttpsUrl {
+    param([string] $Value, [string] $ParameterName)
+    $uri = [Uri] $Value
+    if (!$uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or !$uri.Host -or
+        !$uri.IsWellFormedOriginalString() -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
+        throw "$ParameterName must be HTTPS without credentials, query or fragment."
+    }
+    $uri.AbsoluteUri
+}
+
+function Get-ReaderAssetUrl {
+    param([string] $GitHub, [string] $BaseUrl, [string] $Version)
+    if ($GitHub -and $GitHub -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*/(?!\.{1,2}$)[a-zA-Z0-9_.-]+$') {
+        throw 'GitHub must be owner/repo.'
+    }
+    $zipName = "Glyphly-$Version-windows-x86_64.zip"
+    if ($BaseUrl) {
+        return (Get-ReaderHttpsUrl $BaseUrl 'BaseUrl').TrimEnd('/') + '/' + $zipName
+    }
+    # Pin the download to the checked version, even if latest changes.
+    if ($GitHub) { return "https://github.com/$GitHub/releases/download/v$Version/$zipName" }
+    $zipName
+}

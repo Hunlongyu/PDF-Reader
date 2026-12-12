@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1248 1248">
+  <title>Glyphly</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".1" y2="1">
+      <stop stop-color="#cc0f08"/>
+      <stop offset=".55" stop-color="#e01b12"/>
+      <stop offset="1" stop-color="#ff4841"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="409" y1="702" x2="463" y2="843">
+      <stop stop-color="#ef6d62"/>
+      <stop offset=".51" stop-color="#ffa7a1"/>
+      <stop offset="1" stop-color="#ffcac5"/>
+    </linearGradient>
+    <linearGradient id="curl" gradientUnits="userSpaceOnUse" x1="534" y1="394" x2="464" y2="481">
+      <stop stop-color="#ee8174"/>
+      <stop offset="1" stop-color="#fff6f3"/>
+    </linearGradient>
+  </defs>
+  <rect width="1248" height="1248" rx="224" fill="url(#tile)"/>
+  <g fill="#fff" transform="translate(52 0) skewX(-4)">
+    <path d="M364 1052V883Q385 758 560 758V852C560 938 506 992 432 1019Q384 1036 364 1052Z"/>
+    <path fill="url(#fold)" d="M364 883V839C364 750 421 688 502 688H560V758C518 802 413 798 364 883Z"/>
+    <path fill="url(#curl)" d="M431 338H638L593 397H555V484H477Z"/>
+    <path d="M259 225C310 259 358 272 442 272H730C868 272 974 367 974 487C974 607 873 708 736 708H502C421 708 364 765 364 839V700C364 613 421 550 511 550H711C757 550 792 516 792 474C792 432 757 398 711 398H555C514 398 480 434 477 484C351 484 259 367 259 225Z"/>
+  </g>
+</svg>

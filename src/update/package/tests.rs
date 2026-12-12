@@ -1,0 +1,100 @@
+use super::*;
+use serde_json::json;
+use std::io::Cursor;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const OLD: &str = concat!(
+    r#"{"id":"org.hunlongyu.leafreader","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#"","github":"test/reader"}"#
+);
+const NEW: &str = "9.0.1";
+const LICENSE: &str = "licenses/BUILD_LICENSES/pdfium.txt";
+
+fn metadata(version: &str) -> String {
+    json!({"id":APP_ID, "version":version, "files":[EXE,DLL,APP,FEED,LICENSE]}).to_string()
+}
+
+// Real NSH ZIP extraction and Windows swaps, confined to a newly created
+// disposable directory. The fake executables are text and are never run.
+#[test]
+fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
+    let temp = std::env::temp_dir().join(format!(
+        "leaf-update-test-{}-{}",
+        std::process::id(),
+        crate::update::now()
+    ));
+    fs::create_dir(&temp).unwrap();
+    let root = temp.join("Glyphly");
+    fs::create_dir_all(root.join("nsh/assets")).unwrap();
+    fs::create_dir_all(root.join("licenses/BUILD_LICENSES")).unwrap();
+    let install = || Installation::at(&root.join(EXE), OLD);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (file, content) in [
+        (EXE, "new exe".to_string()),
+        (DLL, "new dll".into()),
+        (APP, metadata(NEW)),
+        (LICENSE, "license".into()),
+        (FEED, OLD.replace(VERSION, NEW)),
+    ] {
+        zip.start_file(format!("Glyphly/{file}"), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let mut asset = Available::default();
+    asset.version = NEW.into();
+    asset.size = Some(archive.len() as u64);
+    asset.sha256 = Some(nsh_updater::sha256(&archive));
+    let prepare = || {
+        install().unwrap().download_from(&asset, |sink| {
+            for part in archive.chunks(128) {
+                sink(part)?;
+            }
+            Ok(())
+        })
+    };
+    for installed in [false, true] {
+        fs::write(root.join(APP), metadata(VERSION)).unwrap();
+        fs::write(root.join(FEED), OLD).unwrap();
+        fs::write(root.join(EXE), "old exe").unwrap();
+        fs::write(root.join(DLL), "old dll").unwrap();
+        fs::write(root.join(LICENSE), "license").unwrap();
+        // Windows can preserve the spelling used to launch the program.
+        assert!(Installation::at(&root.join("glyphly.exe"), OLD).is_ok());
+        assert!(matches!(
+            Installation::at(&root.join("other.exe"), OLD),
+            Err(Status::Manual)
+        ));
+        if installed {
+            fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
+            fs::write(root.join("unins000.dat"), "state").unwrap();
+        }
+        let invalid = install()
+            .unwrap()
+            .download_from(&asset, |sink| sink(&vec![0; archive.len()]));
+        assert!(matches!(invalid, Err(Status::Failed)));
+        let staged = prepare().unwrap();
+        assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "old exe");
+        let document = root.join("licenses/notes.pdf");
+        fs::write(&document, "my notes").unwrap();
+        assert!(matches!(install(), Err(Status::Manual)));
+        assert_eq!(staged.finish(), Err(Status::Manual));
+        assert_eq!(fs::read_to_string(&document).unwrap(), "my notes");
+        fs::remove_file(&document).unwrap();
+        prepare().unwrap().finish().unwrap();
+        assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "new exe");
+        assert_eq!(fs::read_to_string(root.join(DLL)).unwrap(), "new dll");
+        if installed {
+            assert_eq!(
+                fs::read_to_string(root.join("unins000.exe")).unwrap(),
+                "uninstaller"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("unins000.dat")).unwrap(),
+                "state"
+            );
+        }
+    }
+    fs::remove_dir_all(temp).unwrap();
+}

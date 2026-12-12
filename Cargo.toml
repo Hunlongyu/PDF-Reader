@@ -1,0 +1,45 @@
+[package]
+name = "glyphly"
+version = "0.1.33"
+edition = "2024"
+publish = false
+
+[features]
+# Isolated profiling executable only. Not enabled by the release build.
+bench-stages = []
+
+[dependencies]
+# Reuse the PNG decoder already built for NSH. No runtime SVG renderer.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Only OS fonts and native file paths are used. PDFium owns PDF fonts/images.
+# NSH need not install its WOFF decoder, image sniffers or JS FS/audio registry.
+nsh-core = { version = "=0.9.0", default-features = false, features = [
+    "woff-gate", "imagesize-gate", "fs-gate", "audio-gate",
+] }
+nsh-platform-windows = { version = "=0.9.0", default-features = false }
+nsh-updater = "=0.9.0"
+# Reuse NSH's ZIP reader to validate the incoming Glyphly package layout.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
