@@ -32,7 +32,7 @@ jobs:
       - name: Install GTK and headless test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 desktop-file-utils dpkg-dev fonts-noto-cjk python3-venv xdotool imagemagick
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 desktop-file-utils dpkg-dev rpm rpm2cpio cpio fonts-noto-cjk python3-venv xdotool imagemagick
       - name: Select native Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
@@ -60,10 +60,42 @@ jobs:
           python3 scripts/prepare-pdfium-linux.py
           # Only skip the five regressions that require private manuals.
           cargo test --locked --release --target "$TARGET" --bin pdf-reader -- --include-ignored --skip winpower --skip santak
-      - name: Build the reader and render a PDF from both packages
+      - name: Build the reader and render a PDF from all three packages
         run: |
           cargo build --locked --release --target "$TARGET" --bin pdf-reader
           bash scripts/package-linux.sh --ui
+      - name: Install the DEB and open a PDF on Debian 13
+        timeout-minutes: 10
+        run: |
+          files=("$PWD"/dist/*/PDF-Reader-*-linux-amd64.deb)
+          test "${#files[@]}" = 1
+          test -s "${files[0]}"
+          docker run --rm -i -v "${files[0]}:/tmp/reader.deb:ro" -v "$PWD/scripts:/scripts:ro" debian:13-slim bash -seu <<'DEBIAN_TEST'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends /tmp/reader.deb python3 dbus-daemon xvfb xauth fonts-dejavu-core desktop-file-utils
+          dpkg-query -W pdf-reader libgtk-4-1 libc6
+          desktop-file-validate /usr/share/applications/org.hunlongyu.leafreader.desktop
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GTK_A11Y=none
+          xvfb-run -a dbus-run-session -- python3 /scripts/smoke-reader.py /usr/bin/pdf-reader --handoff
+          DEBIAN_TEST
+      - name: Install the RPM and open a PDF on Fedora 44
+        timeout-minutes: 10
+        env:
+          FEDORA: registry.fedoraproject.org/fedora:44@sha256:b08ebb1314a1e7e7b5bd967eacba8d2958497a757d4ced79578ae78436d220ab
+        run: |
+          docker pull "$FEDORA" || { sleep 5; docker pull "$FEDORA"; } || { sleep 15; docker pull "$FEDORA"; }
+          files=("$PWD"/dist/*/PDF-Reader-*-linux-x86_64.rpm)
+          test "${#files[@]}" = 1
+          test -s "${files[0]}"
+          docker run --rm --pull=never -i -v "${files[0]}:/tmp/reader.rpm:ro" -v "$PWD/scripts:/scripts:ro" "$FEDORA" bash -seu <<'FEDORA_TEST'
+          dnf -y --setopt=install_weak_deps=False install /tmp/reader.rpm python3 dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth dejavu-sans-fonts desktop-file-utils
+          rpm -q pdf-reader gtk4 glibc
+          rpm -V pdf-reader
+          desktop-file-validate /usr/share/applications/org.hunlongyu.leafreader.desktop
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GTK_A11Y=none
+          xvfb-run -a dbus-run-session -- python3 /scripts/smoke-reader.py /usr/bin/pdf-reader --handoff
+          FEDORA_TEST
       - name: Keep isolated desktop screenshots for inspection
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,7 +134,7 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          files=("dist/${tag#v}/PDF-Reader-${tag#v}-linux-amd64.deb" "dist/${tag#v}/PDF-Reader-${tag#v}-linux-x86_64.tar.gz")
+          files=("dist/${tag#v}/PDF-Reader-${tag#v}-linux-amd64.deb" "dist/${tag#v}/PDF-Reader-${tag#v}-linux-x86_64.rpm" "dist/${tag#v}/PDF-Reader-${tag#v}-linux-x86_64.tar.gz")
           for file in "${files[@]}"; do test -s "$file"; done
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the x86-64 GNU/Linux binary, then render a PDF from both extracted packages.
+# Package the x86-64 GNU/Linux binary, then render a PDF from each extracted package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 022
@@ -14,6 +14,7 @@ id=org.hunlongyu.leafreader
 name="PDF-Reader-$version-linux-x86_64"
 archive="$name.tar.gz"
 deb="PDF-Reader-$version-linux-amd64.deb"
+rpm_file="$name.rpm"
 runtime=runtime/linux-x86_64
 app="$stage/$name"
 install -Dm755 target/x86_64-unknown-linux-gnu/release/pdf-reader "$app/pdf-reader"
@@ -59,6 +60,20 @@ Description: Lightweight tabbed PDF viewer
 EOF
 dpkg-deb --root-owner-group --build "$root" "$stage/$deb"
 
+# Use a private RPM tree and preserve the exact files shipped in the DEB.
+READER_ROOT="$root" rpmbuild -bb --define "_topdir $stage/rpmbuild" \
+    --define "reader_version $version" scripts/pdf-reader.spec
+mv "$stage/rpmbuild/RPMS/x86_64/pdf-reader-$version-1.x86_64.rpm" "$stage/$rpm_file"
+rpm -K "$stage/$rpm_file"
+test "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$stage/$rpm_file")" = "pdf-reader-$version-1.x86_64"
+rpm -qp --requires "$stage/$rpm_file" > "$stage/requires"
+for dep in 'gtk4 >= 4.14' 'glibc >= 2.39' xdg-utils; do
+    grep -Fx "$dep" "$stage/requires"
+done
+mkdir "$stage/rpm"
+(cd "$stage/rpm" && rpm2cpio "$stage/$rpm_file" | cpio -idm --no-absolute-filenames)
+diff -r --no-dereference "$root/usr" "$stage/rpm/usr"
+
 # Run GTK on its own display and session bus. Avoid reading or changing the
 # developer's preferences, recent documents or desktop file associations.
 smoke() (
@@ -74,5 +89,6 @@ tar -xzf "$stage/$archive" -C "$stage/unpacked"
 smoke tar "$stage/unpacked/$name/pdf-reader"
 dpkg-deb --extract "$stage/$deb" "$stage/installed"
 smoke deb "$stage/installed/usr/bin/pdf-reader" --handoff "$@"
-mv "$stage/$archive" "$stage/$deb" "$out/"
-sha256sum "$out/$archive" "$out/$deb"
+smoke rpm "$stage/rpm/usr/bin/pdf-reader" --handoff
+mv "$stage/$archive" "$stage/$deb" "$stage/$rpm_file" "$out/"
+sha256sum "$out/$archive" "$out/$deb" "$out/$rpm_file"
