@@ -1,6 +1,7 @@
 //! NSH replaces every entry of a Windows app except Inno Setup's
 //! uninstaller. A portable copy may share a folder with personal documents.
 use super::{APP_ID, Available, Config, Status, Transfer, VERSION, http};
+mod portable;
 #[cfg(test)]
 mod tests;
 use nsh_updater::{
@@ -27,7 +28,7 @@ const FEED: &str = "nsh/assets/nsh-updater.json";
 const EXE: &str = "pdf-reader.exe";
 const DLL: &str = "pdfium.dll";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Package {
     id: String,
     version: String,
@@ -61,6 +62,7 @@ impl Package {
         Some(app)
     }
 
+    // The installed build still uses NSH's whole-directory swap.
     fn clean(&self, root: &Path, remove_old: bool) -> bool {
         fn visit(
             dir: &Path,
@@ -127,9 +129,17 @@ pub(super) struct Installation {
     nsh: NshInstallation,
     package: Package,
     config: &'static str,
+    portable: bool,
 }
 
 impl Installation {
+    pub(super) fn is_portable() -> bool {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| portable::detect(p.parent()?, true).ok())
+            .unwrap_or(false)
+    }
+
     pub fn current(raw: &'static str) -> Result<Self, Status> {
         Self::at(&std::env::current_exe().map_err(|_| Status::Manual)?, raw)
     }
@@ -141,11 +151,15 @@ impl Installation {
             .ok()
             .and_then(|bytes| Package::parse(&bytes, VERSION))
             .ok_or(Status::Manual)?;
+        let portable = portable::detect(&root, false).map_err(|_| Status::Manual)?;
         if !exe
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(EXE))
-            || !nsh.can_install()
-            || !package.clean(&root, true)
+            || if portable {
+                !portable::writable(&root)
+            } else {
+                !nsh.can_install() || !package.clean(&root, true)
+            }
         {
             return Err(Status::Manual);
         }
@@ -154,6 +168,7 @@ impl Installation {
             nsh,
             package,
             config: raw,
+            portable,
         })
     }
 
@@ -209,14 +224,14 @@ impl Installation {
             return Err(Status::Idle);
         }
         verify.finish().map_err(|_| Status::Invalid)?;
-        self.stage(&path, &asset.version)
-    }
-
-    fn stage(self, path: &Path, version: &str) -> Result<Pending, Status> {
-        if !valid_archive(path, version).unwrap_or(false) {
-            return Err(Status::Invalid);
-        }
-        let staged = self.nsh.stage(path).map_err(|_| Status::Manual)?;
+        let next = valid_archive(&path, &asset.version).ok_or(Status::Invalid)?;
+        let staged = if self.portable {
+            // Keep the verified ZIP locked against writes and deletion until
+            // exit. Never leave an unpacked executable editable for hours.
+            Payload::Portable { file, next }
+        } else {
+            Payload::Installed(self.nsh.stage(&path).map_err(|_| Status::Manual)?)
+        };
         Ok(Pending {
             current: self,
             staged,
@@ -226,7 +241,7 @@ impl Installation {
 
 // NSH permits application ID and executable renames. Check our narrower
 // contract, including the bundled PDF engine, before allowing a replacement.
-fn valid_archive(path: &Path, version: &str) -> Option<bool> {
+fn valid_archive(path: &Path, version: &str) -> Option<Package> {
     let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
     if zip.len() > 1024 {
         return None;
@@ -246,31 +261,52 @@ fn valid_archive(path: &Path, version: &str) -> Option<bool> {
         return None;
     }
     let mut remaining = 512 * 1024 * 1024_u64;
-    for name in package.files {
+    for name in &package.files {
         let entry = zip.by_name(&format!("{ARCHIVE_ROOT}/{name}")).ok()?;
         if !entry.is_file() || entry.is_symlink() || entry.size() == 0 {
             return None;
         }
         remaining = remaining.checked_sub(entry.size())?;
     }
-    Some(true)
+    Some(package)
+}
+
+enum Payload {
+    Portable { file: File, next: Package },
+    Installed(Staged),
 }
 
 pub(super) struct Pending {
     current: Installation,
-    staged: Staged,
+    staged: Payload,
 }
 
 impl Pending {
+    pub(super) fn portable(&self) -> bool {
+        matches!(self.staged, Payload::Portable { .. })
+    }
+
     pub fn finish(self) -> Result<(), Status> {
-        // The app can stay open for hours after a download. Recheck the
-        // directory immediately before swapping, in case a PDF was added.
+        // The user may have moved or updated the app since the download.
         let old = self.current;
-        if !old.package.clean(&old.root, false)
-            || NshInstallation::of(&old.root.join(EXE), APP_ID, old.config.as_bytes()).is_none()
+        if NshInstallation::of(&old.root.join(EXE), APP_ID, old.config.as_bytes()).is_none()
+            || fs::read(old.root.join(APP))
+                .ok()
+                .and_then(|v| Package::parse(&v, VERSION))
+                .as_ref()
+                != Some(&old.package)
+            || portable::detect(&old.root, false).ok() != Some(old.portable)
         {
             return Err(Status::Manual);
         }
-        self.staged.finish().map(|_| ()).map_err(|_| Status::Manual)
+        match self.staged {
+            Payload::Portable { file, next } => {
+                portable::install(&old.root, file, &old.package, &next)
+            }
+            Payload::Installed(staged) if old.package.clean(&old.root, false) => {
+                staged.finish().map(|_| ()).map_err(|_| Status::Manual)
+            }
+            Payload::Installed(_) => Err(Status::Manual),
+        }
     }
 }

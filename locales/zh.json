@@ -241,7 +241,9 @@
   "update.downloading": "正在下载更新",
   "update.cancel": "取消",
   "update.ready": "版本 %{version} 已通过校验",
+  "update.ready_on_quit": "退出时将安装版本 %{version}",
   "update.restart": "安装并重启",
+  "update.restart_now": "立即安装并重启",
   "update.manual": "当前版本需要手动更新。",
   "update.download_page": "前往下载页",
   "update.failed": "更新失败",
@@ -249,5 +251,6 @@
   "update.invalid": "更新校验失败，已停止安装",
   "update.retry": "重试",
   "update.automatic": "自动更新",
-  "update.automatic_detail": "每天在后台检查并下载，确认后再安装。"
+  "update.automatic_detail": "每天在后台检查并下载，确认后再安装。",
+  "update.portable_automatic_detail": "每天在后台检查、下载并校验更新，退出时自动安装。"
 }

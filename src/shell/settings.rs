@@ -812,6 +812,10 @@ fn update_row(update: Updater) -> View {
             Some("update.download"),
         ),
         Status::Downloading => (t!("update.downloading"), Some("update.cancel")),
+        Status::Ready(version) if update.install_on_quit() => (
+            t!("update.ready_on_quit", version = version),
+            Some("update.restart_now"),
+        ),
         Status::Ready(version) => (
             t!("update.ready", version = version),
             Some("update.restart"),
@@ -912,7 +916,11 @@ fn about(update: Updater) -> View {
                 view()
                     .child(switch_with(
                         "update.automatic",
-                        "update.automatic_detail",
+                        if update.portable_automatic() {
+                            "update.portable_automatic_detail"
+                        } else {
+                            "update.automatic_detail"
+                        },
                         update.automatic,
                         move |value| update.set_automatic(value),
                     ))

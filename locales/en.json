@@ -241,7 +241,9 @@
   "update.downloading": "Downloading update",
   "update.cancel": "Cancel",
   "update.ready": "Version %{version} is verified",
+  "update.ready_on_quit": "Version %{version} will install on exit",
   "update.restart": "Install and restart",
+  "update.restart_now": "Install and restart now",
   "update.manual": "This build requires manual updates.",
   "update.download_page": "Download page",
   "update.failed": "Update failed",
@@ -249,5 +251,6 @@
   "update.invalid": "Update verification failed",
   "update.retry": "Retry",
   "update.automatic": "Automatic updates",
-  "update.automatic_detail": "Check and download daily. Ask before installing."
+  "update.automatic_detail": "Check and download daily. Ask before installing.",
+  "update.portable_automatic_detail": "Check daily. Download and verify updates in the background. Install on exit."
 }

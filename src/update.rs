@@ -1,5 +1,5 @@
-//! The NSH Rust updater owns version checks, signatures, download integrity,
-//! staging and replacement. The reader provides HTTPS and a bilingual UI.
+//! NSH verifies the feed and payload. Portable builds exchange only their
+//! own files, after the reader has closed or on an explicit restart.
 mod http;
 mod package;
 #[cfg(test)]
@@ -25,6 +25,20 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ENABLED: &str = "reader.auto_update";
 const LAST_CHECK: &str = "reader.update_last_check";
 const DAY: u64 = 86_400;
+
+// The portable and installed copies share reading preferences. Checking one
+// must not suppress the check for a different executable for the whole day.
+fn check_key() -> String {
+    std::env::current_exe().map_or_else(
+        |_| LAST_CHECK.to_owned(),
+        |path| {
+            format!(
+                "{LAST_CHECK}.{}",
+                nsh_updater::sha256(path.as_os_str().as_encoded_bytes())
+            )
+        },
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -165,6 +179,7 @@ pub struct Updater {
     offer: Stored<Option<Available>>,
     staged: Stored<Option<Pending>>,
     auto_job: Stored<bool>,
+    signed_portable: bool,
 }
 
 impl Updater {
@@ -185,15 +200,19 @@ impl Updater {
             offer: stored(None),
             staged: stored(None),
             auto_job: stored(false),
+            signed_portable: CONFIG
+                .and_then(|raw| Config::parse(raw.as_bytes()).ok())
+                .is_some_and(|config| config.public_key.is_some() && Installation::is_portable()),
         };
         if CONFIG.is_some() {
             // This owner outlives the About pane and the main window.
             desktop::on_app_quit(move || {
-                // Downloading an update never authorizes installation.
                 if let Some(job) = this.running.replace(None) {
                     job.cancel();
                 }
-                this.staged.replace(None);
+                // On Windows run_app terminates the process. Finish here,
+                // before returning a future subject to NSH's quit timeout.
+                this.finish_automatic();
                 async {}
             });
             if !crate::perf::isolated() && !cfg!(feature = "bench-stages") {
@@ -204,7 +223,13 @@ impl Updater {
     }
 
     fn scheduled_check(self) {
-        let last = Storage::get_item(LAST_CHECK).and_then(|s| s.parse().ok());
+        self.check_if_due();
+        // A failed transfer can recover without waiting another full day.
+        set_timeout(Duration::from_secs(3600), move || self.scheduled_check());
+    }
+
+    fn check_if_due(self) {
+        let last = Storage::get_item(&check_key()).and_then(|s| s.parse().ok());
         if self.automatic.get_untracked()
             && due(last, now())
             && self
@@ -213,15 +238,42 @@ impl Updater {
         {
             self.check(true);
         }
-        // A failed transfer can recover without waiting another full day.
-        set_timeout(Duration::from_secs(3600), move || self.scheduled_check());
     }
 
     pub fn set_automatic(self, enabled: bool) {
         self.automatic.set(enabled);
         let _ = Storage::set_item(ENABLED, enabled.to_string());
         if !enabled && self.auto_job.get() {
+            // Let a paused automatic transfer restart on re-enable. An
+            // explicit Cancel instead leaves the offer for manual download.
+            self.offer.replace(None);
             self.cancel();
+        } else if enabled && CONFIG.is_some() {
+            self.check_if_due();
+        }
+    }
+
+    pub fn portable_automatic(self) -> bool {
+        self.signed_portable
+    }
+
+    pub fn install_on_quit(self) -> bool {
+        self.automatic.get()
+            && self.auto_job.get()
+            && self.signed_portable
+            && self
+                .staged
+                .with(|staged| staged.as_ref().is_some_and(Pending::portable))
+    }
+
+    fn finish_automatic(self) {
+        let install = self.install_on_quit();
+        if let Some(pending) = self.staged.replace(None)
+            && install
+        {
+            // Do not reopen the app. A failed swap rolls back and can be
+            // retried at next launch, even after a short reading session.
+            let _ = pending.finish();
         }
     }
 
@@ -268,10 +320,14 @@ impl Updater {
             {
                 self.check(false)
             }
-            Status::Checking | Status::Downloading => self.cancel(),
+            Status::Checking | Status::Downloading => {
+                self.auto_job.replace(false);
+                self.cancel();
+            }
             Status::Available(_) => self.download(false),
             Status::Ready(_) => {
                 if let Some(pending) = self.staged.replace(None) {
+                    nsh_core::restart::remember_program();
                     match pending.finish() {
                         Ok(()) => desktop::restart(),
                         Err(status) => self.status.set(status),
@@ -299,12 +355,15 @@ impl Updater {
                     return;
                 }
                 self.running.replace(None);
-                if result.is_ok() {
-                    let _ = Storage::set_item(LAST_CHECK, now().to_string());
-                }
                 match result {
-                    Ok(None) => self.status.set(Status::Current),
+                    Ok(None) => {
+                        let _ = Storage::set_item(&check_key(), now().to_string());
+                        self.status.set(Status::Current);
+                    }
                     Ok(Some(asset)) => {
+                        // Do not wait a day to retry an interrupted download or
+                        // a portable update which could not be applied at exit.
+                        Storage::remove_item(&check_key());
                         let version = asset.version.clone();
                         self.offer.replace(Some(asset));
                         if automatic && self.automatic.get_untracked() {
@@ -350,7 +409,6 @@ impl Updater {
                         self.status.set(Status::Ready(version));
                     }
                     Err(status) => {
-                        Storage::remove_item(LAST_CHECK);
                         self.status.set(status);
                     }
                 }
