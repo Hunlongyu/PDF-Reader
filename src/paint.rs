@@ -3,6 +3,11 @@ use crate::{
     protocol::{PageLink, Point, Rect, Tile},
 };
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+#[path = "paint_linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{Canvas, Dc, Image, TextFormats};
 #[cfg(target_os = "macos")]
 #[path = "paint_macos.rs"]
 mod macos;
@@ -282,6 +287,15 @@ impl<'a> Canvas<'a> {
     }
 }
 
+// Cairo takes ownership of the worker buffer. D2D and Core Graphics copy
+// its contents into their own image storage during upload.
+#[cfg(any(windows, target_os = "macos"))]
+impl Canvas<'_> {
+    pub fn upload_owned(&self, tile: Tile, bytes: Vec<u8>) -> Option<Image> {
+        self.upload(tile, &bytes)
+    }
+}
+
 #[derive(Default)]
 pub struct Cache {
     #[cfg(windows)]
@@ -321,12 +335,12 @@ impl Cache {
         }
         self.stamp += 1;
     }
-    // CGImage owns its pixels independently of the current NSView context.
-    #[cfg(target_os = "macos")]
+    // Both CGImage and Cairo image surfaces own their pixels across frames.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn check(&mut self, _dc: &Dc) {
         self.stamp += 1;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn release_idle(&self) {}
     pub fn store(&mut self, t: Tile, bmp: Image, links: Option<Vec<PageLink>>) {
         self.items.insert(t, (self.stamp, bmp));

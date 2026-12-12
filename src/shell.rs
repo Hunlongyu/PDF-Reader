@@ -28,6 +28,8 @@ use nsh_core::{
     prelude::*,
     storage::Storage,
 };
+#[cfg(target_os = "linux")]
+use nsh_platform_linux::{self as platform, Appearance};
 #[cfg(target_os = "macos")]
 use nsh_platform_macos::{self as platform, Appearance};
 #[cfg(windows)]
@@ -62,13 +64,13 @@ const REMEMBER_KEY: &str = "reader.remember_recent";
 
 type Tabs = Signal<(Vec<Option<PathBuf>>, usize)>;
 
-// The signed manifest and installer are Windows-only. On macOS the
+// The signed manifest and installer are Windows-only. On Linux and macOS the
 // About panel links to the release page without starting an update job.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct Updater;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Updater {
     fn needs_attention(self) -> bool {
         false
@@ -121,13 +123,15 @@ pub fn run() -> std::process::ExitCode {
     let options = platform::AppOptions {
         app_id: APP_ID.into(),
         title: TITLE.into(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         single_instance: !cfg!(feature = "bench-stages") && !crate::perf::isolated(),
         size: window::FALLBACK,
         ..Default::default()
     };
     #[cfg(windows)]
     use crate::viewport::Viewport as Component;
+    #[cfg(target_os = "linux")]
+    use crate::viewport::linux::Component;
     #[cfg(target_os = "macos")]
     use crate::viewport::macos::Component;
     options
@@ -138,7 +142,10 @@ pub fn run() -> std::process::ExitCode {
         .translations(i18n::TRANSLATIONS.clone());
     #[cfg(target_os = "macos")]
     let root = root.url_schemes([nsh_core::file_type::FILE_SCHEME]);
-    platform::run_app(platform::AppSource::Rust(root), options)
+    let status = platform::run_app(platform::AppSource::Rust(root), options);
+    #[cfg(target_os = "linux")]
+    let status = status.into();
+    status
 }
 
 #[derive(Clone, Copy)]
@@ -752,7 +759,7 @@ fn Reader() -> impl IntoElement {
     let tabs = signal((Vec::<Option<PathBuf>>::new(), 0usize));
     #[cfg(windows)]
     let update = Updater::new();
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let update = Updater;
     desktop::window()
         .id("main")
@@ -962,11 +969,11 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         ui.fullscreen.set(mode == WindowMode::FullScreen);
         ui.reveal.set(false);
     });
-    // NSH on Windows sends Reopen before queueing SecondInstance. Keep a
+    // NSH queues any second launch until a listener is ready. Keep a
     // single receiver, and start it only upon the first additional launch.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let listening = std::cell::Cell::new(false);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     desktop::on_reopen(move || {
         if !listening.replace(true) {
             spawn(async move {

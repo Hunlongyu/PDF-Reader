@@ -58,7 +58,7 @@ fn correction(scale: f32) -> f32 {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn caption(name: String) -> Text {
     text(name).text_size(px(CONTROL))
 }

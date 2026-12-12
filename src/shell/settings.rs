@@ -607,7 +607,7 @@ fn general(ui: Ui) -> View {
         .child(association())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn association() -> View {
     view()
 }
@@ -822,7 +822,7 @@ fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
         .active(|s| s.bg(PRESSED))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn updates(_: Updater) -> View {
     view()
         .child(entry(
@@ -936,6 +936,8 @@ fn about(update: Updater) -> View {
             .child(text(move || t!(title)).text_size(px(BODY)).text_color(INK))
             .child(value.text_size(px(BODY)).text_color(MUTED))
     };
+    #[cfg(target_os = "linux")]
+    let (platform, framework) = ("Linux x86_64", "NSH  ·  GTK 4  ·  Cairo");
     #[cfg(target_os = "macos")]
     let (platform, framework) = ("macOS Universal", "NSH  ·  Core Graphics");
     #[cfg(windows)]

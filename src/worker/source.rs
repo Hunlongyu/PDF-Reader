@@ -14,7 +14,7 @@ struct Stamp {
     file: u64,
     #[cfg(windows)]
     written: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     written: std::time::SystemTime,
     bytes: u64,
 }
@@ -48,7 +48,7 @@ impl Stamp {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn read(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         // Device and inode also detect a replacement with identical size and mtime.

@@ -4,7 +4,7 @@ use std::{
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
 };
 
-// Provided by libSystem on both Intel and Apple Silicon.
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(path: *const c_char, flags: i32) -> Handle;
     fn dlsym(module: Handle, name: *const c_char) -> Handle;
@@ -49,20 +49,27 @@ impl Source {
 impl Module {
     pub(super) fn load() -> Result<Self, PdfError> {
         #[cfg(not(test))]
-        let path = std::env::current_exe()
-            .map_err(|e| PdfError::with_detail("pdf.app_path", e.to_string()))?
+        let exe = std::env::current_exe()
+            .map_err(|e| PdfError::with_detail("pdf.app_path", e.to_string()))?;
+        #[cfg(all(not(test), target_os = "linux"))]
+        let path = exe.with_file_name("libpdfium.so");
+        #[cfg(all(not(test), target_os = "macos"))]
+        let path = exe
             .parent()
             .and_then(Path::parent)
             .ok_or("pdf.app_dir")?
             .join("Frameworks/libpdfium.dylib");
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/linux-x86_64/libpdfium.so");
+        #[cfg(all(test, target_os = "macos"))]
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/macos/libpdfium.dylib");
         if !path.is_absolute() {
             return Err("pdf.app_dir".into());
         }
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "pdf.app_path")?;
         const RTLD_NOW: i32 = 0x2;
-        const RTLD_LOCAL: i32 = 0x4;
+        // macOS uses 0x4 for LOCAL, which would mean NOLOAD on Linux.
+        const RTLD_LOCAL: i32 = if cfg!(target_os = "macos") { 0x4 } else { 0 };
         let raw = unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if raw.is_null() {
             let err = unsafe { dlerror() };

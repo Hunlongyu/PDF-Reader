@@ -51,6 +51,35 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
     (start <= offset && base + end >= hit.end).then_some(base + start..base + end)
 }
 
+#[cfg(target_os = "linux")]
+fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
+    use nsh_platform_linux::gtk4::{self, TextBuffer, TextTagTable, prelude::*};
+    if !gtk4::is_initialized_main_thread() {
+        return None;
+    }
+    // GTK indexes Unicode scalar values. Translate its boundaries to PDF UTF-16.
+    let mut end = 0;
+    let hit = run.chars().position(|c| {
+        end += c.len_utf16();
+        end > offset
+    })?;
+    let buffer = TextBuffer::new(None::<&TextTagTable>);
+    buffer.set_text(run);
+    let mut left = buffer.iter_at_offset(hit.try_into().ok()?);
+    let mut right = left;
+    if !left.starts_word() {
+        left.backward_word_start();
+    }
+    right.forward_word_end();
+    if !left.starts_word() || !right.ends_word() {
+        return None;
+    }
+    let start = buffer.start_iter().text(&left).encode_utf16().count();
+    let len = left.text(&right).encode_utf16().count();
+    // Some locales classify an entire Han run as one word.
+    (len <= 8).then_some((start, start + len))
+}
+
 #[cfg(target_os = "macos")]
 fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
     use nsh_platform_macos::{

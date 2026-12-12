@@ -669,6 +669,8 @@ impl Reader {
             }
             Drag::Pan { .. } => {
                 if let Some(l) = &mut self.layout {
+                    #[cfg(target_os = "linux")]
+                    let alt_still_down = || self.alt_held;
                     self.drag.pan_to(l, (x, y), alt_still_down);
                 }
             }

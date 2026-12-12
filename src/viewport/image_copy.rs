@@ -116,6 +116,31 @@ fn valid_bitmap(width: u32, height: u32, len: usize) -> Option<()> {
     Some(())
 }
 
+#[cfg(target_os = "linux")]
+fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
+    use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
+    if valid_bitmap(width, height, pixels.len()).is_none() {
+        return false;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return false;
+    };
+    let stride = width as usize * 4;
+    let mut data = Vec::with_capacity(pixels.len());
+    for row in pixels.chunks_exact(stride).rev() {
+        data.extend_from_slice(row);
+    }
+    let texture = gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::B8g8r8a8,
+        &glib::Bytes::from_owned(data),
+        stride,
+    );
+    display.clipboard().set_texture(&texture);
+    true
+}
+
 #[cfg(target_os = "macos")]
 fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -126,7 +151,7 @@ fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
     if valid_bitmap(width, height, pixels.len()).is_none() {
         return false;
     }
-    // The renderer sends a bottom-up BGRA DIB on both platforms.
+    // The renderer sends a bottom-up BGRA DIB on all platforms.
     let mut rgba = Vec::with_capacity(pixels.len());
     for row in pixels.chunks_exact(width as usize * 4).rev() {
         for &[b, g, r, a] in row.as_chunks::<4>().0 {

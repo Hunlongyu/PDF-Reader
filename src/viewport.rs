@@ -3,6 +3,8 @@
 mod draw;
 mod image_copy;
 mod input;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod marks;
@@ -28,6 +30,8 @@ use crate::{
     },
     renderer,
 };
+#[cfg(target_os = "linux")]
+use linux::{ComponentContext, Pointer, PointerKind, Wheel};
 #[cfg(target_os = "macos")]
 use macos::{ComponentContext, Pointer, PointerKind, Wheel};
 use nsh_core::{Cursor, platform::Locale};
@@ -671,9 +675,9 @@ impl Viewport {
     }
     fn handle_pointer(&self, e: &Pointer) {
         let mut s = self.reader.borrow_mut();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            // AppKit sends movement directly to the hosted NSView.
+            // AppKit and GTK deliver current modifiers with each move.
             s.alt_held = alt_pan(e.alt, e.ctrl);
         }
         if s.pointer(e) {
@@ -1163,7 +1167,7 @@ impl Reader {
                 }
                 self.pending.remove(&tile);
                 match pixels.and_then(|data| {
-                    c.upload(tile, &data)
+                    c.upload_owned(tile, data)
                         .ok_or_else(|| PdfError::new("reader.bitmap_error"))
                 }) {
                     Ok(img) => {

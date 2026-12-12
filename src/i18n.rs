@@ -22,7 +22,11 @@ pub static TRANSLATIONS: LazyLock<Translations> = LazyLock::new(|| {
         .replace("Ctrl", "Cmd")
         .replace("Alt+", "Option+")
         .replace("Alt +", "Option +");
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
+    let catalog = DICTIONARY
+        .replace("资源管理器", "文件管理器")
+        .replace("File Explorer", "File Manager");
+    #[cfg(unix)]
     let dictionary = catalog.as_str();
     #[cfg(windows)]
     let dictionary = DICTIONARY;
