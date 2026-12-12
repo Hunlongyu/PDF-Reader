@@ -21,7 +21,7 @@ pub(crate) fn word_range(text: &str, utf16_index: usize) -> Option<Range<usize>>
                 return None;
             }
             // Unicode word boundaries keep a single Han character intact but
-            // do not group Chinese words. Ask the OS to expand them.
+            // do not group Chinese words. Expand them with the local dictionary.
             if is_han(first)
                 && let Some(span) = chinese_word(text, byte, start..end)
             {
@@ -41,7 +41,7 @@ fn is_han(c: char) -> bool {
 }
 
 fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usize>> {
-    // Send only this run of Han characters to the local OS dictionary. An
+    // Send only this run of Han characters to the local dictionary. An
     // adjacent URL, number or punctuation mark cannot enter the selection.
     let left = text[..byte].trim_end_matches(is_han).len();
     let right = text.len() - text[byte..].trim_start_matches(is_han).len();
@@ -53,31 +53,18 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
 
 #[cfg(target_os = "linux")]
 fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
-    use nsh_platform_linux::gtk4::{self, TextBuffer, TextTagTable, prelude::*};
-    if !gtk4::is_initialized_main_thread() {
-        return None;
+    // This runs in the PDF worker, which never initializes a GTK display.
+    // Segment only the short Han run around the hit, in the same units as PDFium.
+    let units: Vec<u16> = run.encode_utf16().collect();
+    let words = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    let mut start = 0;
+    for end in words.segment_utf16(&units) {
+        if end > offset {
+            return Some((start, end));
+        }
+        start = end;
     }
-    // GTK indexes Unicode scalar values. Translate its boundaries to PDF UTF-16.
-    let mut end = 0;
-    let hit = run.chars().position(|c| {
-        end += c.len_utf16();
-        end > offset
-    })?;
-    let buffer = TextBuffer::new(None::<&TextTagTable>);
-    buffer.set_text(run);
-    let mut left = buffer.iter_at_offset(hit.try_into().ok()?);
-    let mut right = left;
-    if !left.starts_word() {
-        left.backward_word_start();
-    }
-    right.forward_word_end();
-    if !left.starts_word() || !right.ends_word() {
-        return None;
-    }
-    let start = buffer.start_iter().text(&left).encode_utf16().count();
-    let len = left.text(&right).encode_utf16().count();
-    // Some locales classify an entire Han run as one word.
-    (len <= 8).then_some((start, start + len))
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -141,6 +128,13 @@ mod tests {
         }
         assert_eq!(word_range("👍🏽test", 6), Some(4..8));
         assert_eq!(word_range("A𫠜B", 2), Some(1..3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renderer_segments_chinese_without_a_display() {
+        assert_eq!(word_range("自然地理读本", 3), Some(2..4));
+        assert_eq!(word_range("📖PDF我们学习中文分词。", 10), Some(9..11));
     }
 
     #[test]

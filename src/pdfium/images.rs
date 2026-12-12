@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires runtime/win-x64/pdfium.dll"]
+    #[ignore = "Requires the platform PDFium library under runtime/"]
     fn nested_form_image_returns_original_pixels_only_on_copy() {
         use std::fmt::Write;
         let _exclusive = ENGINE_TEST.lock().unwrap();

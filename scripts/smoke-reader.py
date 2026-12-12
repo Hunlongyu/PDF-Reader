@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-def wait_for_open(app, trace, after=0):
+def wait_for_draw(app, trace, after=0, action="open"):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if app.poll() is not None:
@@ -17,7 +17,7 @@ def wait_for_open(app, trace, after=0):
         if trace.exists():
             for row in trace.read_bytes().split(b"\n")[:-1]:
                 data = json.loads(row)
-                if (data["event"] == "complete" and data["action"] == "open" and data["seq"] > after
+                if (data["event"] == "complete" and data["action"] == action and data["seq"] > after
                         and data["page"] == 1 and data["drawn"] == data["visible"] > 0):
                     print(f"Packaged app rendered the test PDF: {data}", flush=True)
                     return data["seq"]
@@ -25,16 +25,41 @@ def wait_for_open(app, trace, after=0):
     sys.exit(f"Timed out waiting for PDF rendering after sequence {after}")
 
 
-def check(executable, handoff):
+def check_ui(app, trace, after):
+    # Only requested on the Linux package's private Xvfb display.
+    out = Path("target/linux-ui").resolve()
+    out.mkdir(exist_ok=True)
+    windows = subprocess.check_output(
+        ["xdotool", "search", "--onlyvisible", "--pid", str(app.pid)], text=True, timeout=10)
+    window = windows.splitlines()[0]
+    subprocess.run(["xdotool", "windowfocus", window, "mousemove", "--window", window, "650", "390",
+                    "keydown", "ctrl", "click", "4", "keyup", "ctrl"], check=True, timeout=10)
+    zoom = wait_for_draw(app, trace, after, "zoom")
+    # Allow GTK a frame to present the finished tiles before capturing the window.
+    time.sleep(0.3)
+    subprocess.run(["import", "-window", window, out / "reading.png"], check=True, timeout=10)
+    subprocess.run(["xdotool", "key", "ctrl+f", "sleep", "0.4", "type", "CONTOUR"],
+                   check=True, timeout=10)
+    time.sleep(0.8)
+    subprocess.run(["import", "-window", window, out / "find.png"], check=True, timeout=10)
+    return zoom
+
+
+def check(executable, handoff, ui):
     with tempfile.TemporaryDirectory() as directory:
         sample = Path(directory) / "阅读 test.pdf"
         trace = sample.with_suffix(".jsonl")
-        generator = Path(__file__).with_name("make-smoke-pdf.py")
-        subprocess.run([sys.executable, generator, sample], check=True)
+        if ui:
+            sample.write_bytes(Path("target/samples/reading.pdf").read_bytes())
+        else:
+            generator = Path(__file__).with_name("make-smoke-pdf.py")
+            subprocess.run([sys.executable, generator, sample], check=True)
         env = dict(os.environ, LEAF_PERF_LOG=str(trace), LEAF_BENCH_ISOLATED="0" if handoff else "1")
         with subprocess.Popen([executable, sample], env=env, cwd=directory) as app:
             try:
-                first = wait_for_open(app, trace)
+                first = wait_for_draw(app, trace)
+                if ui:
+                    first = check_ui(app, trace, first)
                 if handoff:
                     # The second launch must exit, and the original process must
                     # open the relative path using the second process's directory.
@@ -42,7 +67,7 @@ def check(executable, handoff):
                     second.parent.mkdir()
                     second.write_bytes(sample.read_bytes())
                     subprocess.run([executable, second.name], cwd=second.parent, check=True, timeout=20)
-                    wait_for_open(app, trace, after=first)
+                    wait_for_draw(app, trace, after=first)
             finally:
                 if app.poll() is None:
                     app.terminate()
@@ -56,6 +81,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--handoff", action="store_true", help="Check a second launch on a private session bus.")
+    parser.add_argument("--ui", action="store_true", help="Exercise GTK zoom and capture the test window.")
     args = parser.parse_args()
     # Preserve /usr/bin/pdf-reader when testing the Debian package's symlink.
-    check(args.executable.absolute(), args.handoff)
+    check(args.executable.absolute(), args.handoff, args.ui)

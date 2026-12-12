@@ -96,7 +96,7 @@ impl Reader {
                 height,
                 pixels,
             }) => {
-                if write_bitmap(width, height, &pixels) {
+                if write_bitmap(width, height, pixels) {
                     return;
                 }
                 "tabs.copy_failed"
@@ -117,7 +117,20 @@ fn valid_bitmap(width: u32, height: u32, len: usize) -> Option<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
+fn flip_rows(data: &mut [u8], stride: usize) {
+    // Swap whole rows in place. The clipboard can then own the renderer buffer
+    // without a second allocation of up to 48 MiB.
+    let (top, bottom) = data.split_at_mut((data.len() / stride / 2) * stride);
+    for (a, b) in top
+        .chunks_exact_mut(stride)
+        .zip(bottom.rchunks_exact_mut(stride))
+    {
+        a.swap_with_slice(b);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_bitmap(width: u32, height: u32, mut pixels: Vec<u8>) -> bool {
     use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
     if valid_bitmap(width, height, pixels.len()).is_none() {
         return false;
@@ -126,15 +139,12 @@ fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
         return false;
     };
     let stride = width as usize * 4;
-    let mut data = Vec::with_capacity(pixels.len());
-    for row in pixels.chunks_exact(stride).rev() {
-        data.extend_from_slice(row);
-    }
+    flip_rows(&mut pixels, stride);
     let texture = gdk::MemoryTexture::new(
         width as i32,
         height as i32,
         gdk::MemoryFormat::B8g8r8a8,
-        &glib::Bytes::from_owned(data),
+        &glib::Bytes::from_owned(pixels),
         stride,
     );
     display.clipboard().set_texture(&texture);
@@ -142,7 +152,7 @@ fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
+fn write_bitmap(width: u32, height: u32, pixels: Vec<u8>) -> bool {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
     use nsh_platform_macos::{
         objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG},
@@ -189,7 +199,7 @@ fn header(width: u32, height: u32, len: usize) -> Option<BITMAPINFOHEADER> {
 // Use CF_DIB so Paint and older Win32 paste targets can read the image
 // directly without a PNG/base64 round trip on the foreground thread.
 #[cfg(windows)]
-fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
+fn write_bitmap(width: u32, height: u32, pixels: Vec<u8>) -> bool {
     const CF_DIB: u32 = 8;
     let Some(info) = header(width, height, pixels.len()) else {
         return false;
@@ -228,6 +238,16 @@ fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_converts_bottom_up_images_without_mirroring_pixels() {
+        let mut rows = [1, 2, 3, 4, 5, 6];
+        flip_rows(&mut rows, 2);
+        assert_eq!(rows, [5, 6, 3, 4, 1, 2]);
+        flip_rows(&mut rows[..4], 2);
+        assert_eq!(rows, [3, 4, 5, 6, 1, 2]);
+    }
 
     #[cfg(windows)]
     #[test]

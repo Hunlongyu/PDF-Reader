@@ -73,6 +73,6 @@ mkdir "$stage/unpacked"
 tar -xzf "$stage/$archive" -C "$stage/unpacked"
 smoke tar "$stage/unpacked/$name/pdf-reader"
 dpkg-deb --extract "$stage/$deb" "$stage/installed"
-smoke deb "$stage/installed/usr/bin/pdf-reader" --handoff
+smoke deb "$stage/installed/usr/bin/pdf-reader" --handoff "$@"
 mv "$stage/$archive" "$stage/$deb" "$out/"
 sha256sum "$out/$archive" "$out/$deb"
