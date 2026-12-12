@@ -1,7 +1,7 @@
 //! The worker returns geometry once per page. Pointer moves never need PDFium
 //! for ordinary text pages, even when the render worker is busy.
 use super::*;
-use crate::protocol::PdfError;
+use crate::protocol::{Part, PdfError};
 
 #[derive(Clone, Copy)]
 struct Run {
@@ -178,6 +178,80 @@ enum Geometry {
 }
 
 #[derive(Default)]
+struct Edge {
+    // A dense page queues a point query instead of retaining its character map.
+    query: Option<Part>,
+    index: Option<usize>,
+    rects: Vec<Rect>,
+}
+
+impl Edge {
+    fn update(
+        &mut self,
+        geometry: &Geometry,
+        at: Point,
+        first: bool,
+        anchor: bool,
+    ) -> Option<Part> {
+        match geometry {
+            Geometry::Ready(map) => {
+                // A scan has no glyphs. A drag ending there still includes
+                // text on preceding pages. It cannot start there.
+                let index = map
+                    .hit(at, anchor)
+                    .or_else(|| (!anchor && map.boxes.is_empty()).then_some(0));
+                if index != self.index {
+                    self.index = index;
+                    self.rects.clear();
+                    if let Some(hit) = index {
+                        let (start, end) = if first { (hit, usize::MAX) } else { (0, hit) };
+                        map.highlight(start, end, &mut self.rects);
+                    }
+                }
+            }
+            Geometry::Large { .. } => {
+                let part = Part::Edge { at, first, anchor };
+                if self.query != Some(part) {
+                    self.query = Some(part);
+                    self.index = None;
+                    return Some(part);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+struct Span {
+    page: usize,
+    geometry: Geometry,
+    anchor: Edge,
+    end: Edge,
+    // Store only the visible middle pages, never the whole book.
+    middle: HashMap<usize, Vec<Rect>>,
+}
+
+impl Span {
+    fn new(page: usize) -> Self {
+        Self {
+            page,
+            geometry: Geometry::Loading,
+            anchor: Edge::default(),
+            end: Edge::default(),
+            middle: HashMap::new(),
+        }
+    }
+
+    fn bounds(&self, page: usize) -> Option<(usize, usize, usize, usize)> {
+        let a = (page, self.anchor.index?);
+        let b = (self.page, self.end.index?);
+        let (first, last) = if page < self.page { (a, b) } else { (b, a) };
+        Some((first.0, first.1, last.0, last.1))
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Selection {
     pub(super) token: u64,
     pub(super) page: usize,
@@ -186,20 +260,82 @@ pub(super) struct Selection {
     points: Option<(Point, Point)>,
     range: Option<(usize, usize)>,
     when_ready: Option<SelectionAction>,
+    span: Option<Span>,
+    word: Option<String>,
+    word_pending: bool,
+    pub(super) scroll_timer: bool,
 }
 
 impl SelectionAction {
+    // A late extraction may not overwrite edits in a newer search field.
+    pub(super) fn payload(self, text: &str) -> Value {
+        if let Self::Find(id) = self {
+            if text.len() > 16 * 1024 || text.contains('\0') {
+                return Value::Null;
+            }
+            return json!([id, text.split_whitespace().collect::<Vec<_>>().join(" ")]);
+        }
+        json!(text)
+    }
+
     pub(super) fn event(self) -> &'static str {
         match self {
             Self::Copy => "copied",
             Self::Search => "searchSelection",
+            Self::Find(_) => "findSelection",
         }
     }
 }
 
 impl Selection {
     pub(super) fn hit(&self, page: usize, at: Point) -> bool {
-        self.page == page && self.rects.iter().any(|&rect| contains(rect, at))
+        self.highlights(page).iter().any(|&rect| contains(rect, at))
+    }
+
+    pub(super) fn highlights(&self, page: usize) -> &[Rect] {
+        if let Some(span) = &self.span {
+            if span.anchor.index.is_none() && span.anchor.query.is_none() {
+                return &[];
+            }
+            if page == self.page {
+                return &span.anchor.rects;
+            }
+            if page == span.page {
+                return &span.end.rects;
+            }
+            if (self.page.min(span.page)..self.page.max(span.page)).contains(&page) {
+                return span.middle.get(&page).map_or(&[], Vec::as_slice);
+            }
+        } else if self.page == page {
+            return &self.rects;
+        }
+        &[]
+    }
+
+    pub(super) fn visible_middle(&mut self, tiles: &[Tile]) -> Vec<Request> {
+        let Some(span) = &mut self.span else {
+            return vec![];
+        };
+        let lo = self.page.min(span.page);
+        let hi = self.page.max(span.page);
+        span.middle
+            .retain(|p, _| lo < *p && *p < hi && tiles.iter().any(|t| t.page == *p));
+        let mut requests = Vec::new();
+        for tile in tiles {
+            let page = tile.page;
+            if lo < page
+                && page < hi
+                && let std::collections::hash_map::Entry::Vacant(slot) = span.middle.entry(page)
+            {
+                slot.insert(Vec::new());
+                requests.push(Request::Part {
+                    token: self.token,
+                    page,
+                    part: Part::Full,
+                });
+            }
+        }
+        requests
     }
 
     pub(super) fn started(&self) -> bool {
@@ -212,6 +348,9 @@ impl Selection {
         self.rects.clear();
         self.range = None;
         self.when_ready = None;
+        self.span = None;
+        self.word = None;
+        self.word_pending = false;
         if let Geometry::Large { sent, text } = &mut self.geometry {
             *sent = None;
             text.clear();
@@ -261,6 +400,9 @@ impl Selection {
 
 impl Reader {
     pub(super) fn clear_selection(&mut self) {
+        if self.selection.started() || self.selection.word_pending {
+            self.send(Request::CancelSelection);
+        }
         self.selection.clear();
         if matches!(self.drag, Drag::Select { .. }) {
             self.drag = Drag::None;
@@ -273,13 +415,140 @@ impl Reader {
         }
     }
 
-    pub(super) fn select_to(&mut self, from: Point, to: Point) -> bool {
+    pub(super) fn select_to(&mut self, from: Point, pos: Point) -> bool {
+        let Some(l) = &self.layout else { return false };
+        let at = (pos.0 - self.rail(), pos.1.clamp(0., l.view.1));
+        let page = l.page_at(l.y + f64::from(at.1));
+        let to = l.at(page, at);
         let old = self.selection.range;
         self.selection.points = Some((from, to));
+        if page != self.selection.page {
+            if self.selection.span.as_ref().is_none_or(|s| s.page != page) {
+                self.selection.span = Some(Span::new(page));
+                self.send(Request::EndBoxes(page));
+            }
+            self.update_span();
+            return true;
+        }
+        let returned = self.selection.span.take().is_some();
         if let Some(req) = self.selection.update() {
             self.send(req);
         }
-        old != self.selection.range
+        returned || old != self.selection.range
+    }
+
+    fn update_span(&mut self) {
+        let s = &mut self.selection;
+        let Some(span) = &mut s.span else { return };
+        let Some((from, to)) = s.points else { return };
+        let forward = s.page < span.page;
+        let requests = [
+            (s.page, span.anchor.update(&s.geometry, from, forward, true)),
+            (
+                span.page,
+                span.end.update(&span.geometry, to, !forward, false),
+            ),
+        ];
+        let token = s.token;
+        let action = if span.bounds(s.page).is_some() {
+            s.when_ready.take()
+        } else {
+            None
+        };
+        for (page, part) in requests {
+            if let Some(part) = part {
+                self.send(Request::Part { token, page, part });
+            }
+        }
+        if let Some(action) = action {
+            self.selection_action(action);
+        }
+    }
+
+    pub(super) fn end_boxes(&mut self, page: usize, boxes: Result<Option<Vec<Rect>>, PdfError>) {
+        let Some(span) = &mut self.selection.span else {
+            return;
+        };
+        if page != span.page || !matches!(span.geometry, Geometry::Loading) {
+            return;
+        }
+        let Some(l) = &self.layout else { return };
+        span.geometry = geometry(boxes, l.document_size(page));
+        self.update_span();
+    }
+
+    pub(super) fn selected_part(
+        &mut self,
+        page: usize,
+        part: Part,
+        result: Result<(usize, Vec<Rect>), PdfError>,
+    ) {
+        let s = &mut self.selection;
+        let Some(span) = &mut s.span else { return };
+        let Some(l) = &self.layout else { return };
+        let (index, boxes) = result.unwrap_or_default();
+        let rects: Vec<_> = runs(&boxes, l.document_size(page))
+            .into_iter()
+            .map(|r| r.bounds)
+            .collect();
+        if part == Part::Full {
+            if let Some(rows) = span.middle.get_mut(&page) {
+                *rows = rects;
+            }
+            return;
+        }
+        let edge = if page == s.page {
+            &mut span.anchor
+        } else if page == span.page {
+            &mut span.end
+        } else {
+            return;
+        };
+        if edge.query == Some(part) {
+            edge.index = (!rects.is_empty()).then_some(index);
+            edge.rects = rects;
+            self.update_span();
+        }
+    }
+
+    pub(super) fn select_text_at(&mut self, page: usize, at: Point, paragraph: bool) {
+        let s = &mut self.selection;
+        if page != s.page {
+            s.geometry = Geometry::Empty;
+        }
+        s.page = page;
+        s.word_pending = true;
+        let token = s.token;
+        self.send(Request::Word {
+            token,
+            page,
+            at,
+            paragraph,
+        });
+    }
+
+    pub(super) fn word_reply(
+        &mut self,
+        page: usize,
+        result: Result<(String, Vec<Rect>), PdfError>,
+    ) {
+        let s = &mut self.selection;
+        if !s.word_pending || s.page != page {
+            return;
+        }
+        let Some(l) = &self.layout else { return };
+        s.word_pending = false;
+        let (text, boxes) = result.unwrap_or_default();
+        if !text.is_empty() {
+            s.rects = runs(&boxes, l.document_size(page))
+                .into_iter()
+                .map(|r| r.bounds)
+                .collect();
+            s.word = Some(text);
+        }
+        if let Some(action) = s.when_ready.take() {
+            self.selection_action(action);
+        }
     }
 
     pub(super) fn selection_boxes(
@@ -292,14 +561,13 @@ impl Reader {
             return;
         }
         let Some(layout) = &self.layout else { return };
-        s.geometry = match boxes {
-            Ok(None) => Geometry::Large {
-                sent: None,
-                text: String::new(),
-            },
-            Ok(Some(boxes)) => Geometry::Ready(TextMap::new(boxes, layout.pages[page])),
-            Err(_) => Geometry::Empty,
-        };
+        s.geometry = geometry(boxes, layout.document_size(page));
+        if s.span.is_some() {
+            return self.update_span();
+        }
+        if s.word_pending || s.word.is_some() {
+            return;
+        }
         if let Some(req) = s.update() {
             self.send(req);
         } else if let Some(action) = s.when_ready.take() {
@@ -323,11 +591,15 @@ impl Reader {
         let Some(layout) = &self.layout else { return };
         let (content, boxes) = result.unwrap_or_default();
         *text = content;
-        s.rects = runs(&boxes, layout.pages[page])
+        s.rects = runs(&boxes, layout.document_size(page))
             .into_iter()
             .map(|r| r.bounds)
             .collect();
-        if sent.take() != s.points {
+        let sent = sent.take();
+        if s.span.is_some() {
+            return;
+        }
+        if sent != s.points {
             if let Some(req) = s.update() {
                 self.send(req);
             }
@@ -338,6 +610,30 @@ impl Reader {
 
     pub(super) fn selection_action(&mut self, action: SelectionAction) {
         let s = &mut self.selection;
+        if s.word_pending {
+            s.when_ready = Some(action);
+            return;
+        }
+        if let Some(text) = &s.word {
+            self.cx.emit(action.event(), action.payload(text));
+            return;
+        }
+        if let Some(span) = &s.span {
+            let Some((page, start, last_page, end)) = span.bounds(s.page) else {
+                s.when_ready = Some(action);
+                return;
+            };
+            let token = s.token;
+            self.send(Request::ReadRange(ReadRange {
+                token,
+                action,
+                page,
+                start,
+                last_page,
+                end,
+            }));
+            return;
+        }
         if s.points.is_none() {
             return;
         }
@@ -346,6 +642,7 @@ impl Reader {
                 token: s.token,
                 action,
                 page: s.page,
+                last_page: s.page,
                 start,
                 end,
             });
@@ -356,7 +653,7 @@ impl Reader {
                     s.when_ready = Some(action)
                 }
                 Geometry::Large { text, .. } if !text.is_empty() => {
-                    self.cx.emit(action.event(), json!(text))
+                    self.cx.emit(action.event(), action.payload(text))
                 }
                 _ => {}
             }
@@ -364,9 +661,68 @@ impl Reader {
     }
 }
 
+fn geometry(boxes: Result<Option<Vec<Rect>>, PdfError>, size: Point) -> Geometry {
+    match boxes {
+        Ok(None) => Geometry::Large {
+            sent: None,
+            text: String::new(),
+        },
+        Ok(Some(boxes)) => Geometry::Ready(TextMap::new(boxes, size)),
+        Err(_) => Geometry::Empty,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_and_reverse_spans_copy_in_document_order_and_skip_empty_scan_endpoints() {
+        let mut span = Span::new(8);
+        let letters = Geometry::Ready(TextMap::new(
+            vec![
+                (0.1, 0.1, 0.1, 0.05),
+                (0.2, 0.1, 0.1, 0.05),
+                (0.3, 0.1, 0.1, 0.05),
+            ],
+            (600., 800.),
+        ));
+        span.anchor.update(&letters, (0.25, 0.12), true, true);
+        span.end.update(&letters, (0.15, 0.12), false, false);
+        assert_eq!(span.bounds(5), Some((5, 1, 8, 0)));
+        assert!(span.anchor.rects[0].2 > 0.19);
+        assert!(span.end.rects[0].2 < 0.11);
+        span.page = 3;
+        assert_eq!(span.bounds(5), Some((3, 0, 5, 1)));
+        let scan = Geometry::Ready(TextMap::new(vec![], (600., 800.)));
+        let mut edge = Edge::default();
+        edge.update(&scan, (0.5, 0.5), true, false);
+        assert_eq!(edge.index, Some(0));
+        assert!(edge.rects.is_empty());
+        edge.update(&scan, (0.5, 0.5), true, true);
+        assert_eq!(edge.index, None);
+    }
+
+    #[test]
+    fn interior_highlights_are_deduplicated_and_evicted_offscreen() {
+        let mut s = Selection {
+            page: 1,
+            span: Some(Span::new(900)),
+            ..Default::default()
+        };
+        let tile = |page| Tile {
+            rotation: 0,
+            page,
+            full: (10, 10),
+            region: (0, 0, 10, 10),
+            thumb: false,
+        };
+        let visible = [tile(1), tile(2), tile(2), tile(3)];
+        assert_eq!(s.visible_middle(&visible).len(), 2);
+        assert!(s.visible_middle(&visible).is_empty());
+        assert_eq!(s.visible_middle(&[tile(899), tile(900)]).len(), 1);
+        assert_eq!(s.span.unwrap().middle.len(), 1);
+    }
 
     #[test]
     fn context_menu_hits_only_the_highlight_on_its_own_page() {

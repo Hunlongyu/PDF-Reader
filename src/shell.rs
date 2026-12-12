@@ -1,11 +1,17 @@
 //! The shell owns interaction and preferences. All page data stays in the viewport.
 mod home;
 mod icons;
+mod navigation;
+mod popup;
+mod properties;
 mod recent;
+mod session;
 mod settings;
+mod tab_context;
 mod tab_layout;
 mod tab_menu;
 mod tabs;
+mod toolbar;
 mod web_search;
 use crate::i18n::{self, Language};
 use crate::protocol::State;
@@ -71,6 +77,24 @@ fn file_label(path: &Path) -> String {
         .into_owned()
 }
 
+fn show_error(title: String, message: String) {
+    spawn(async move {
+        let _ = nsh_core::element::dialog(AlertDialogRequest {
+            id: 0,
+            title: Some(title),
+            message: Some(message),
+            buttons: vec![nsh_core::DialogButton {
+                text: t!("web.ok"),
+                style: nsh_core::DialogButtonStyle::Default,
+            }],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        })
+        .await;
+    });
+}
+
 pub fn run() -> std::process::ExitCode {
     // All controls use Rust elements and native components. We do not
     // resolve any nsh/base widgets by name or need built-in scrollbars.
@@ -104,12 +128,15 @@ struct Ui {
     home: Signal<bool>,
     first_tab: Stored<usize>,
     tab_drag: Signal<Option<tab_layout::TabDrag>>,
+    tab_context: Signal<Option<(usize, Point<Points>)>>,
     recent: Signal<RecentFiles>,
+    session: Stored<session::Reading>,
     remember_recent: Signal<bool>,
     page: Signal<String>,
     page_edit: Signal<bool>,
     page_ref: ElementRef,
     settings: Signal<bool>,
+    properties: Signal<properties::Panel>,
     language: Signal<Language>,
     preferences: settings::Preferences,
     update: crate::update::Updater,
@@ -117,10 +144,15 @@ struct Ui {
     tab_menu_trigger: ElementRef,
     scheme: Signal<Appearance>,
     engine: Signal<web_search::Engine>,
-    selection_menu: Signal<Option<Point<Points>>>,
+    selection_menu: Signal<Option<(Point<Points>, bool)>>,
     default_sidebar: Signal<bool>,
     find: Signal<bool>,
     find_ref: ElementRef,
+    find_generation: Signal<u64>,
+    outline_ref: ElementRef,
+    outline_query: Signal<String>,
+    match_case: Signal<bool>,
+    whole_word: Signal<bool>,
     query: Signal<String>,
     sent: Signal<String>,
     password: Signal<Option<String>>,
@@ -140,24 +172,48 @@ impl Ui {
         }
     }
 
-    fn show_settings(self) {
-        if self.settings.get() || self.picker.get() || self.password.with(Option::is_some) {
-            return;
+    fn dialog_open(self) -> bool {
+        self.settings.get() || self.properties_open()
+    }
+
+    fn prepare_dialog(self) -> bool {
+        if self.dialog_open() || self.picker.get() || self.password.with(Option::is_some) {
+            return false;
         }
         self.selection_menu.set(None);
+        self.tab_context.set(None);
         self.tab_menu.set(false);
         self.tab_drag.set(None);
         if self.page_edit.get() {
             self.page_ref.blur();
         }
-        self.settings.set(true);
+        if self.find.get() {
+            self.find_ref.blur();
+        }
+        true
+    }
+
+    fn show_settings(self) {
+        if self.prepare_dialog() {
+            self.settings.set(true);
+        }
     }
 
     fn update_recent(self, change: impl FnOnce(&mut RecentFiles) -> bool) {
         let mut files = self.recent.get_untracked();
         if change(&mut files) {
+            self.recent.with_untracked(|old| {
+                if files.paths().len() < old.paths().len() {
+                    self.session
+                        .with(|session| session.forget_removed(old, &files));
+                    if files.paths().is_empty() {
+                        self.send("forgetPending");
+                    }
+                }
+            });
             files.save();
             self.recent.set(files);
+            self.flush_reading();
         }
     }
 
@@ -208,9 +264,11 @@ impl Ui {
         if self.password.with(Option::is_some) {
             self.pending_files.with(|files| files.push(path));
         } else if let Some(s) = path.to_str() {
+            self.hide_properties();
             self.settings.set(false);
             self.tab_menu.set(false);
-            self.viewport.command("open", json!(s));
+            self.viewport
+                .command("open", json!([s, self.saved_position(path.as_path())]));
         }
     }
 
@@ -244,6 +302,23 @@ impl Ui {
 
     fn on_event(self, event: &NativeEvent) {
         match event.name.as_ref() {
+            "position" => self.position_changed(&event.data),
+            "openFailed" => {
+                if let Some(path) = event.data.as_str() {
+                    self.session
+                        .with(|session| session.failed(PathBuf::from(path)));
+                    self.flush_reading();
+                }
+            }
+            "selectionError" => {
+                let message = t!(event.data.as_str().unwrap_or("pdf.extract_text"));
+                show_error(t!("selection.error"), message);
+            }
+            "selectionTimer" => {
+                set_timeout(Duration::from_millis(24), move || {
+                    self.send("selectionTick")
+                });
+            }
             "trimTimer" => {
                 let delay = event.data.as_u64().unwrap_or(2500).clamp(1, 2501);
                 set_timeout(Duration::from_millis(delay), move || self.send("trimIdle"));
@@ -253,17 +328,42 @@ impl Ui {
                 set_timeout(Duration::from_millis(delay), move || self.send("zoomWake"));
             }
             "pick" => self.pick(),
+            "properties" => self.receive_properties(&event.data),
             "refreshed" => {
+                self.hide_properties();
                 self.selection_menu.set(None);
                 self.password.set(None);
             }
-            "selectionMenu" => {
+            "imageError" => {
+                let message = t!(event.data.as_str().unwrap_or("pdf.extract_image"));
+                show_error(t!("selection.image_error"), message);
+            }
+            "selectionMenu" | "imageMenu" => {
                 if let Ok([x, y]) = <[f32; 2]>::deserialize(&event.data)
                     && self.password.with(Option::is_none)
-                    && !self.settings.get()
+                    && !self.dialog_open()
                     && !self.home.get()
+                    && !self.tab_menu.get()
+                    && self.tab_context.with(Option::is_none)
                 {
-                    self.selection_menu.set(Some(point(px(x), px(y))));
+                    let image = event.name.as_ref() == "imageMenu";
+                    self.selection_menu.set(Some((point(px(x), px(y)), image)));
+                }
+            }
+            "findSelection" => {
+                if let Ok((id, text)) = <(u64, String)>::deserialize(&event.data)
+                    && self.find.get()
+                    && id == self.find_generation.get()
+                    && !text.is_empty()
+                {
+                    let end = input_end(&text);
+                    self.query.set(text);
+                    self.submit_search();
+                    set_timeout(Duration::from_millis(16), move || {
+                        if self.find.get() && self.find_generation.get() == id {
+                            self.find_ref.set_selection(0, end);
+                        }
+                    });
                 }
             }
             "searchSelection" => {
@@ -273,7 +373,7 @@ impl Ui {
             }
             "openWebLink" => {
                 if self.preferences.web_links.get()
-                    && !self.settings.get()
+                    && !self.dialog_open()
                     && let Some(url) = event.data.as_str()
                 {
                     web_search::open_link(url);
@@ -289,6 +389,7 @@ impl Ui {
                 if self.remember_recent.get()
                     && let Some(path) = event.data.as_str()
                 {
+                    self.session.with(|s| s.opened(Path::new(path)));
                     self.update_recent(|files| files.record(PathBuf::from(path)));
                 }
             }
@@ -298,7 +399,9 @@ impl Ui {
                 }
             }
             "password" => {
+                self.hide_properties();
                 self.selection_menu.set(None);
+                self.tab_context.set(None);
                 self.settings.set(false);
                 self.tab_menu.set(false);
                 self.password.set(Some(
@@ -311,6 +414,7 @@ impl Ui {
                 };
                 if let Some(paths) = s.tabs.take() {
                     self.selection_menu.set(None);
+                    self.tab_context.set(None);
                     let (closed, changed) = self.tabs.with(|(old, i)| {
                         (paths.len() < old.len(), old.get(*i) != paths.get(s.active))
                     });
@@ -320,7 +424,10 @@ impl Ui {
                     self.home
                         .set(paths.get(s.active).is_none_or(Option::is_none));
                     self.tabs.set((paths, s.active));
+                    self.flush_reading();
                     if changed {
+                        self.hide_properties();
+                        self.outline_query.set(String::new());
                         self.page_edit.set(false);
                         self.find.set(false);
                         self.query.set(String::new());
@@ -355,28 +462,48 @@ impl Ui {
             // On first mount auto_focus places a caret without selecting.
             self.find.set(true);
         }
+        let id = self.find_generation.get().wrapping_add(1);
+        self.find_generation.set(id);
+        self.viewport.command("findSelection", json!(id));
     }
 
     fn close_find(self) {
         self.find.set(false);
+        self.viewport.command("showResults", json!(false));
         self.sent.set(String::new());
         self.query.set(String::new());
-        self.viewport.command("search", json!(""));
+        self.send("search");
+    }
+
+    fn submit_search(self) {
+        let query = self.query.get();
+        self.viewport.command(
+            "search",
+            json!({
+                "query":query,
+                "match_case": self.match_case.get(),
+                "whole_word": self.whole_word.get(),
+            }),
+        );
+        self.sent.set(query);
     }
 
     fn search(self, backwards: bool) {
         let query = self.query.get();
         if self.sent.get() != query {
-            self.viewport.command("search", json!(query));
-            self.sent.set(query);
+            self.submit_search();
         } else if !query.is_empty() {
             self.send(if backwards { "prevHit" } else { "nextHit" });
         }
     }
 
     fn escape(self) {
-        if self.settings.get() {
+        if self.properties_open() {
+            self.hide_properties();
+        } else if self.settings.get() {
             self.settings.set(false);
+        } else if self.tab_context.with(Option::is_some) {
+            self.tab_context.set(None);
         } else if self.selection_menu.with(Option::is_some) {
             self.selection_menu.set(None);
         } else if self.tab_drag.get().is_some() {
@@ -391,6 +518,8 @@ impl Ui {
             self.page_ref.blur();
         } else if self.find.get() {
             self.close_find();
+        } else if self.state.with(|s| s.outline_open) && !self.outline_query.get().is_empty() {
+            self.filter_outline("");
         } else if self.fullscreen.get() {
             self.window.get().set_mode(WindowMode::Normal);
         } else {
@@ -400,8 +529,22 @@ impl Ui {
 
     fn keys(self) {
         let bind = |key: &str, f: Box<dyn Fn()>| {
-            on_key(key, move |_| {
-                if !self.settings.get() && self.password.with(Option::is_none) {
+            let close_tab = key == "ctrl+w";
+            // Clicking a scrollbar match keeps the query focused. Reserve
+            // Alt+arrows for history while plain arrows still edit the query.
+            let mut options = KeyOptions::default();
+            if matches!(key, "alt+left" | "alt+right" | "ctrl+f") {
+                options.when = When::Always;
+            }
+            on_key_with(key, options, move |_| {
+                if !self.dialog_open() && self.password.with(Option::is_none) {
+                    if self.tab_context.with(Option::is_some) {
+                        if close_tab {
+                            tab_context::close_target(self);
+                            return;
+                        }
+                        self.tab_context.set(None);
+                    }
                     if self.selection_menu.with(Option::is_some) {
                         self.selection_menu.set(None);
                     }
@@ -418,6 +561,8 @@ impl Ui {
             ("ctrl+pagedown", "nextTab"),
             ("ctrl+c", "copy"),
             ("ctrl+0", "zoomReset"),
+            ("ctrl+r", "rotateRight"),
+            ("ctrl+shift+r", "rotateLeft"),
             ("ctrl+plus", "zoomIn"),
             ("ctrl+shift+plus", "zoomIn"),
             ("ctrl+minus", "zoomOut"),
@@ -446,8 +591,9 @@ impl Ui {
                 },
                 move |_| {
                     if self.password.with(Option::is_none)
-                        && !self.settings.get()
+                        && !self.dialog_open()
                         && !self.tab_menu.get()
+                        && self.tab_context.with(Option::is_none)
                         && self.selection_menu.with(Option::is_none)
                     {
                         self.viewport.command("scroll", json!(amount));
@@ -489,7 +635,7 @@ impl Ui {
                 ..Default::default()
             },
             move |_| {
-                if !self.settings.get() {
+                if !self.dialog_open() {
                     self.toggle_tabs()
                 }
             },
@@ -502,9 +648,33 @@ impl Ui {
             },
             move |_| self.show_settings(),
         );
+        on_key_with(
+            "ctrl+d",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| self.show_properties(),
+        );
         bind("ctrl+o", Box::new(move || self.pick()));
         bind("ctrl+t", Box::new(move || self.show_home()));
         bind("ctrl+f", Box::new(move || self.start_find()));
+        on_key_with(
+            "ctrl+shift+f",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if !self.dialog_open()
+                    && self.password.with(Option::is_none)
+                    && self.state.with(|s| s.count > 0)
+                {
+                    self.start_find();
+                    self.viewport.command("showResults", json!(true));
+                }
+            },
+        );
         bind("ctrl+l", Box::new(move || self.edit_page()));
         for (key, prev) in [
             ("f3", false),
@@ -519,7 +689,7 @@ impl Ui {
                     ..Default::default()
                 },
                 move |_| {
-                    if self.settings.get() || self.password.with(Option::is_some) {
+                    if self.dialog_open() || self.password.with(Option::is_some) {
                         return;
                     }
                     if self.find.get() {
@@ -591,6 +761,8 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
     if stage == "window" {
         return view().flex_1().bg(BAR);
     }
+    let recent = RecentFiles::load();
+    let reading = session::Reading::load(&recent);
     let ui = Ui {
         viewport: element_ref(),
         state: signal(State::default()),
@@ -599,12 +771,15 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
         home: signal(false),
         first_tab: stored(0),
         tab_drag: signal(None),
-        recent: signal(RecentFiles::load()),
+        tab_context: signal(None),
+        recent: signal(recent),
+        session: stored(reading),
         remember_recent: signal(Storage::get_item(REMEMBER_KEY).as_deref() != Some("false")),
         page: signal(String::new()),
         page_edit: signal(false),
         page_ref: element_ref(),
         settings: signal(false),
+        properties: signal(properties::Panel::default()),
         language: signal(language),
         preferences: settings::Preferences::load(),
         update,
@@ -618,6 +793,11 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
         default_sidebar: signal(Storage::get_item(SIDEBAR_KEY).as_deref() != Some("false")),
         find: signal(false),
         find_ref: element_ref(),
+        find_generation: signal(0),
+        outline_ref: element_ref(),
+        outline_query: signal(String::new()),
+        match_case: signal(false),
+        whole_word: signal(false),
         query: signal(String::new()),
         sent: signal(String::new()),
         password: signal(None),
@@ -628,12 +808,18 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
         link_hover: signal(false),
         reveal: signal(false),
     };
+    let startup = json!(ui.startup());
+    desktop::on_app_quit(move || {
+        ui.flush_reading();
+        async {}
+    });
+    ui.window.get().on_close_press(move |_| ui.flush_reading());
     ui.keys();
     // NSH's on_back_press targets the host, not a desktop::window.
     // Handle both X buttons once, on release, at the window root.
     let mouse_up = move |event: &MouseEvent| {
         if let Some(command) = ui.state.with(|s| mouse_history(event, s))
-            && !ui.settings.get()
+            && !ui.dialog_open()
             && !ui.picker.get()
             && ui.password.with(Option::is_none)
             && ui.tab_drag.get().is_none()
@@ -653,8 +839,10 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
     };
     ui.window.get().on_focus_change(move |focused| {
         if !focused {
+            ui.flush_reading();
             hand.set(false);
             ui.selection_menu.set(None);
+            ui.tab_context.set(None);
             ui.tab_drag.set(None);
         }
     });
@@ -768,7 +956,7 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
         .bg(BAR)
         .on_mouse_up(mouse_up)
         .on_file_drop(move |e: &FileDropEvent| {
-            if ui.settings.get() {
+            if ui.dialog_open() {
                 return;
             }
             for uri in &e.uris {
@@ -786,8 +974,9 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
                 view()
                     .flex_none()
                     .on_mouse_leave(move |_: &MouseEvent| {
-                        if !ui.settings.get()
+                        if !ui.dialog_open()
                             && !ui.tab_menu.get()
+                            && ui.tab_context.with(Option::is_none)
                             && !ui.page_edit.get()
                             && ui.tab_drag.get().is_none()
                         {
@@ -795,7 +984,10 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
                         }
                     })
                     .child(tabs::strip(ui))
-                    .child(when(ui.home, move || empty_toolbar(ui)).otherwise(move || toolbar(ui)))
+                    .child(
+                        when(ui.home, move || empty_toolbar(ui))
+                            .otherwise(move || toolbar::bar(ui)),
+                    )
             },
         ))
         .child(
@@ -805,6 +997,7 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
                 .child(
                     native("pdf.viewport")
                         .element_ref(&ui.viewport)
+                        .prop("startup", startup)
                         .flex_1()
                         .on_context_menu(move |e: &ContextMenuEvent| {
                             ui.selection_menu.set(None);
@@ -847,6 +1040,14 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
                         .on_native_event(move |e: &NativeEvent| ui.on_event(e)),
                 )
                 .child(when(ui.home, move || home::page(ui)))
+                .child(when(
+                    move || ui.state.with(|s| s.outline_open),
+                    move || navigation::outline(ui),
+                ))
+                .child(when(
+                    move || ui.state.with(|s| s.results_open),
+                    move || navigation::results(ui),
+                ))
                 .child(when(ui.find, move || find_box(ui))),
         )
         .child(when(
@@ -861,7 +1062,12 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
             },
         ))
         .child(when(ui.tab_menu, move || tab_menu::menu(ui)))
+        .child(tab_context::layer(ui))
         .child(when(ui.settings, move || settings::dialog(ui)))
+        .child(when(
+            move || ui.properties_open(),
+            move || properties::dialog(ui),
+        ))
         .child(when(
             move || ui.selection_menu.with(Option::is_some),
             move || web_search::menu(ui),
@@ -877,7 +1083,7 @@ fn hint(label: impl IntoReactive<SharedString>) -> View {
         .bg(INK)
         .px(px(10.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(popup::RADIUS))
         .shadow_sm()
         .child(text(label).text_size(px(CONTROL)).text_color(BAR))
 }
@@ -962,45 +1168,6 @@ fn tool_rule() -> View {
         .bg(AdaptiveColor::rgb(0xd2d6df, 0x4b505d))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct ToolbarLayout {
-    inset: f32,
-    page: f32,
-    total: f32,
-}
-
-impl ToolbarLayout {
-    fn new(width: f32, count: usize) -> Self {
-        // Reserve digits by document length so editing and paging never move the tools.
-        let (page, total) = match count {
-            0..=999 if width < 640. => (44., 32.),
-            0..=9999 => (48., 40.),
-            _ => (60., 56.),
-        };
-        Self {
-            inset: if width < 640. || (count >= 10_000 && width < 666.) {
-                2.
-            } else {
-                8.
-            },
-            page,
-            total,
-        }
-    }
-
-    fn divider_width(self) -> f32 {
-        1. + 2. * self.inset
-    }
-
-    fn navigation_width(self) -> f32 {
-        TOOL_EDGE + 3. * TOOL_BUTTON + self.divider_width()
-    }
-
-    fn tools_width(self) -> f32 {
-        TOOL_EDGE + 2. * TOOL_BUTTON + self.divider_width()
-    }
-}
-
 fn field() -> Input {
     input()
         .h(px(30.0))
@@ -1031,6 +1198,21 @@ fn settings_button(ui: Ui) -> View {
         move || ui.settings.get(),
         move || ui.show_settings(),
     )
+    .child(when(
+        move || ui.update.needs_attention(),
+        || {
+            view()
+                .absolute()
+                .top(px(5.))
+                .right(px(5.))
+                .size(px(9.))
+                .rounded_full()
+                .bg(ACCENT)
+                .border_1()
+                .border_color(BAR)
+                .pointer_events(PointerEvents::None)
+        },
+    ))
 }
 
 fn empty_toolbar(ui: Ui) -> View {
@@ -1053,208 +1235,6 @@ fn empty_toolbar(ui: Ui) -> View {
         .child(settings_button(ui))
 }
 
-fn toolbar(ui: Ui) -> View {
-    let empty = move || ui.state.with(|s| s.count == 0);
-    let layout = computed(move || ToolbarLayout::new(window().width.0, ui.state.with(|s| s.count)));
-    let divider = move || tool_rule().mx(move || px(layout.get().inset));
-    let navigation = row()
-        .flex_1()
-        .min_w(move || px(layout.get().navigation_width()))
-        .child(
-            toggle(
-                Icon::Sidebar,
-                || t!("toolbar.sidebar"),
-                move || ui.state.with(|s| s.sidebar),
-                move || ui.send("sidebar"),
-            )
-            .disabled(empty),
-        )
-        .child(divider())
-        .child(
-            tool_button(Icon::Back, || t!("toolbar.back"), move || ui.send("back"))
-                .disabled(move || ui.state.with(|s| !s.can_back)),
-        )
-        .child(
-            tool_button(
-                Icon::Forward,
-                || t!("toolbar.forward"),
-                move || ui.send("forward"),
-            )
-            .disabled(move || ui.state.with(|s| !s.can_forward)),
-        );
-
-    let next_fit_page = computed(move || ui.state.with(|s| s.next_fit_page));
-    let fit = tool_action(
-        move || {
-            if next_fit_page.get() {
-                t!("settings.zoom.page")
-            } else {
-                t!("settings.zoom.width")
-            }
-        },
-        move || ui.send("toggleFit"),
-    )
-    .disabled(empty)
-    .child(
-        when(
-            move || next_fit_page.get(),
-            || icon(Icon::FitPage, TOOL_ICON, SUBTLE),
-        )
-        .otherwise(|| icon(Icon::FitWidth, TOOL_ICON, SUBTLE)),
-    );
-    let pages = row()
-        .flex_none()
-        .h(px(TOOL_BUTTON))
-        .child(
-            when(ui.page_edit, move || {
-                // Select after the input's initial value is applied. Keep this
-                // callback on the mounted branch and preserve any early typing.
-                let initial = ui.page.get_untracked();
-                request_animation_frame(move |_| {
-                    if ui.page_edit.get() && ui.page.with(|s| s == &initial) {
-                        ui.select_page_number();
-                    }
-                });
-                field()
-                    .element_ref(&ui.page_ref)
-                    .auto_focus(true)
-                    .flex_none()
-                    .w(move || px(layout.get().page))
-                    .h(px(FIELD_HEIGHT))
-                    .px(px(4.))
-                    .rounded(px(FIELD_RADIUS))
-                    .border_color(CLEAR)
-                    .bg(CLEAR)
-                    .text_center()
-                    .value(ui.page)
-                    .label(|| t!("toolbar.page"))
-                    .tooltip(hint(|| t!("toolbar.go_to")))
-                    .disabled(empty)
-                    .on_change(move |s: &str| ui.page.set(s.to_owned()))
-                    .on_blur(move || {
-                        ui.page_edit.set(false);
-                        ui.page.set(ui.state.with(page_number));
-                    })
-                    .on_submit(move |s: &str| {
-                        let count = ui.state.with(|s| s.count);
-                        if let Ok(n) = s.trim().parse::<usize>()
-                            && (1..=count).contains(&n)
-                        {
-                            ui.viewport.command("page", json!(n));
-                        }
-                        ui.page_ref.blur();
-                    })
-            })
-            .otherwise(move || {
-                action(|| t!("toolbar.go_to"), move || ui.edit_page())
-                    .w(move || px(layout.get().page))
-                    .h(px(FIELD_HEIGHT))
-                    .rounded(px(FIELD_RADIUS))
-                    .disabled(empty)
-                    .child(
-                        text(move || ui.page.get())
-                            .text_size(px(CONTROL))
-                            .text_color(INK),
-                    )
-            }),
-        )
-        .child(
-            text(move || ui.state.with(|s| format!("/ {}", s.count)))
-                .flex_none()
-                .text_color(SUBTLE)
-                .text_size(px(CONTROL))
-                .ml(px(6.0))
-                .w(move || px(layout.get().total)),
-        )
-        .child(divider())
-        .child(
-            tool_button(
-                Icon::Minus,
-                || t!("toolbar.zoom_out"),
-                move || ui.send("zoomOut"),
-            )
-            .disabled(empty),
-        )
-        .child(
-            action(|| t!("toolbar.zoom_reset"), move || ui.send("zoomReset"))
-                .w(px(ZOOM_WIDTH))
-                .h(px(FIELD_HEIGHT))
-                .rounded(px(FIELD_RADIUS))
-                .disabled(empty)
-                .child(
-                    text(move || {
-                        ui.state.with(|s| {
-                            if s.count == 0 {
-                                "—".into()
-                            } else {
-                                format!("{}%", s.zoom)
-                            }
-                        })
-                    })
-                    .text_size(px(CONTROL))
-                    .text_color(INK),
-                ),
-        )
-        .child(
-            tool_button(
-                Icon::Plus,
-                || t!("toolbar.zoom_in"),
-                move || ui.send("zoomIn"),
-            )
-            .disabled(empty),
-        )
-        .child(divider())
-        .child(fit)
-        .child(
-            when(ui.fullscreen, move || {
-                tool_button(
-                    Icon::ExitFullscreen,
-                    || t!("toolbar.exit_fullscreen"),
-                    move || ui.window.get().set_mode(WindowMode::Normal),
-                )
-            })
-            .otherwise(move || {
-                tool_button(
-                    Icon::Fullscreen,
-                    || t!("toolbar.fullscreen"),
-                    move || ui.window.get().set_mode(WindowMode::FullScreen),
-                )
-            }),
-        );
-
-    let tools = row()
-        .flex_1()
-        .min_w(move || px(layout.get().tools_width()))
-        .justify_end()
-        .child(
-            toggle(
-                Icon::Search,
-                || t!("toolbar.find"),
-                move || ui.find.get(),
-                move || {
-                    if ui.find.get() {
-                        ui.close_find();
-                    } else {
-                        ui.start_find();
-                    }
-                },
-            )
-            .disabled(empty),
-        )
-        .child(divider())
-        .child(settings_button(ui));
-    toolbar_row().child(navigation).child(pages).child(tools)
-}
-
-fn floating() -> View {
-    view()
-        .bg(BAR)
-        .border_1()
-        .border_color(LINE)
-        .rounded(px(16.0))
-        .shadow_lg()
-}
-
 // A full-window backdrop would swallow the first title-bar drag. Anchored
 // overlays receive outside presses even on the native window frame.
 fn dropdown(trigger: &ElementRef, open: Signal<bool>, align: Align) -> Overlay {
@@ -1274,7 +1254,7 @@ fn find_box(ui: Ui) -> View {
             ..Default::default()
         },
         move |_| {
-            if !ui.settings.get() {
+            if !ui.dialog_open() {
                 ui.search(true)
             }
         },
@@ -1284,8 +1264,8 @@ fn find_box(ui: Ui) -> View {
             .with(|query| !query.is_empty() && ui.sent.with(|sent| sent == query))
     });
     let disabled = move || !submitted.get() || !ui.state.with(|s| s.has_matches);
-    // Keep the divider and buttons stationary. The count borrows space
-    // from the input only when it needs more than the empty 29-point gap.
+    let size = move || px(navigation::control_size(ui));
+    let results = move || ui.state.with(|s| s.results_open);
     row()
         .absolute()
         .top(move || {
@@ -1296,13 +1276,13 @@ fn find_box(ui: Ui) -> View {
             })
         })
         .right(px(crate::viewport::SCROLL_TRACK + 4.))
-        .w(px(368.))
+        .w(move || px(navigation::find_width(ui)))
         .h(px(TOOL_HEIGHT))
         .pl(px(12.))
         .pr(px(8.))
-        .rounded(px(8.))
+        .rounded(px(popup::RADIUS))
         .bg(AdaptiveColor::rgb(0xffffff, 0x1c1f25))
-        .shadow_lg()
+        .shadow_md()
         .on_press(|| {})
         .child(
             input()
@@ -1311,7 +1291,7 @@ fn find_box(ui: Ui) -> View {
                 .min_w(px(0.))
                 .h(px(FIELD_HEIGHT))
                 .px(px(10.))
-                .rounded(px(FIELD_RADIUS))
+                .rounded(px(popup::CONTROL_RADIUS))
                 .bg(AdaptiveColor::rgb(0xf1f3f7, 0x262932))
                 .text_size(px(BODY))
                 .text_color(INK)
@@ -1321,6 +1301,8 @@ fn find_box(ui: Ui) -> View {
                 .submit_behavior(SubmitBehavior::Submit)
                 .on_change(move |s: &str| {
                     let new = s.to_owned();
+                    ui.find_generation
+                        .set(ui.find_generation.get().wrapping_add(1));
                     ui.query.set(new.clone());
                     set_timeout(Duration::from_millis(120), move || {
                         if ui.query.get() == new && ui.sent.get() != new {
@@ -1348,20 +1330,33 @@ fn find_box(ui: Ui) -> View {
                     .text_color(SUBTLE),
                 ),
         )
-        .child(tool_rule().mr(px(8.)))
+        .child(navigation::option(ui, ui.match_case, "find.case", "Aa"))
+        .child(navigation::option(ui, ui.whole_word, "find.whole", "ab"))
+        .child(
+            action(
+                || t!("find.list"),
+                move || {
+                    ui.viewport.command("showResults", json!(!results()));
+                },
+            )
+            .size(size)
+            .bg(move || if results() { TINT } else { CLEAR })
+            .child(icon(Icon::Results, 18., move || {
+                if results() { ACCENT } else { SUBTLE }
+            })),
+        )
+        .child(tool_rule().mx(px(4.)))
         .child(
             tool_button(Icon::Up, || t!("find.previous"), move || ui.search(true))
+                .size(size)
                 .disabled(disabled),
         )
         .child(
             tool_button(Icon::Down, || t!("find.next"), move || ui.search(false))
+                .size(size)
                 .disabled(disabled),
         )
-        .child(tool_button(
-            Icon::Close,
-            || t!("find.close"),
-            move || ui.close_find(),
-        ))
+        .child(tool_button(Icon::Close, || t!("find.close"), move || ui.close_find()).size(size))
 }
 
 fn password_box(ui: Ui) -> View {
@@ -1375,32 +1370,29 @@ fn password_box(ui: Ui) -> View {
     view()
         .absolute()
         .inset(px(0.0))
-        .bg(rgba(0x11192d66))
+        .bg(rgba(popup::SCRIM))
         .justify_center()
         .items_center()
         .on_press(|| {})
         .child(
-            floating()
-                .w(px(360.0))
-                .p(px(22.0))
-                .gap(px(15.0))
-                .child(
-                    text(|| t!("password.title"))
-                        .text_color(INK)
-                        .text_size(px(HEADING))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
+            popup::surface()
+                .w(px(380.))
+                .p(px(popup::INSET))
+                .gap(px(12.))
+                .child(popup::heading(|| t!("password.title")))
                 .child(
                     text(move || {
                         ui.password
                             .with(|key| t!(key.as_deref().unwrap_or("password.prompt")))
                     })
                     .text_color(SUBTLE)
-                    .text_size(px(CONTROL)),
+                    .text_size(px(BODY)),
                 )
                 .child(
                     field()
+                        .rounded(px(popup::CONTROL_RADIUS))
                         .h(px(36.0))
+                        .label(|| t!("password.placeholder"))
                         .placeholder(|| t!("password.placeholder"))
                         .auto_focus(true)
                         .masked(true)
@@ -1409,33 +1401,22 @@ fn password_box(ui: Ui) -> View {
                 )
                 .child(
                     row()
-                        .gap(px(9.0))
+                        .gap(px(8.))
+                        .mt(px(4.))
                         .justify_end()
                         .child(
-                            view()
-                                .rounded(px(7.0))
-                                .px(px(17.0))
-                                .py(px(8.0))
+                            popup::command("password.cancel", INK, move || ui.escape())
+                                .min_w(px(76.))
                                 .hover(|s| s.bg(HOVER))
-                                .on_press(move || ui.escape())
-                                .child(
-                                    text(|| t!("password.cancel"))
-                                        .text_size(px(CONTROL))
-                                        .text_color(INK),
-                                ),
+                                .active(|s| s.bg(PRESSED)),
                         )
                         .child(
-                            view()
-                                .rounded(px(7.0))
-                                .px(px(17.0))
-                                .py(px(8.0))
+                            popup::command("password.open", BAR, submit)
+                                .min_w(px(76.))
                                 .bg(ACCENT)
-                                .on_press(submit)
-                                .child(
-                                    text(|| t!("password.open"))
-                                        .text_size(px(CONTROL))
-                                        .text_color(BAR),
-                                ),
+                                .hover(|s| s.opacity(0.92))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| s.inset_ring_color(INK)),
                         ),
                 ),
         )
@@ -1490,28 +1471,5 @@ mod tests {
         assert_eq!(input_end(""), 0);
         assert_eq!(input_end("等高线"), 3);
         assert_eq!(input_end("A𠮷 B"), 5);
-    }
-
-    #[test]
-    fn toolbar_fits_at_minimum_and_breakpoints_without_shrinking_buttons() {
-        // A 580-point window can have two points of non-client borders.
-        for width in [578., 580., 639., 640., 665., 666., 760., 1200.] {
-            for count in [1, 999, 1000, 9999, 10_000, 200_000] {
-                let layout = ToolbarLayout::new(width, count);
-                let center = 4. * TOOL_BUTTON
-                    + layout.page
-                    + 6.
-                    + layout.total
-                    + 2. * layout.divider_width()
-                    + ZOOM_WIDTH;
-                let needed =
-                    2. * TOOL_EDGE + layout.navigation_width() + center + layout.tools_width();
-                assert!(needed <= width, "{needed} > {width} for {count} pages");
-                if count < 1000 || width >= 640. {
-                    let side = (width - center) * 0.5 - TOOL_EDGE;
-                    assert!(side >= layout.navigation_width().max(layout.tools_width()));
-                }
-            }
-        }
     }
 }

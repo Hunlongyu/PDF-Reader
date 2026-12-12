@@ -1,6 +1,6 @@
 //! NSH replaces every entry of a Windows app except Inno Setup's
 //! uninstaller. A portable copy may share a folder with personal documents.
-use super::{APP_ID, Available, Config, Status, VERSION, http};
+use super::{APP_ID, Available, Config, Status, Transfer, VERSION, http};
 #[cfg(test)]
 mod tests;
 use nsh_updater::{
@@ -14,6 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ,
@@ -49,7 +50,7 @@ impl Package {
                                 && !part.ends_with('.')
                                 && part
                                     .bytes()
-                                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+                                    .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
                         })
                         && matches!(name.rsplit('.').next(), Some("txt" | "md" | "ijg")))
             })
@@ -155,22 +156,30 @@ impl Installation {
         })
     }
 
-    pub fn download(self, asset: &Available) -> Result<Pending, Status> {
-        self.download_from(asset, |sink| http::get(&asset.url, ARCHIVE_LIMIT, sink))
+    pub(super) fn download(self, asset: &Available, job: &Transfer) -> Result<Pending, Status> {
+        self.download_from(asset, job, |sink| {
+            http::get(&asset.url, ARCHIVE_LIMIT, sink)
+        })
     }
 
     fn download_from(
         self,
         asset: &Available,
+        job: &Transfer,
         fetch: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), ()>) -> Result<(), ()>,
     ) -> Result<Pending, Status> {
-        if asset.size.is_some_and(|s| s > ARCHIVE_LIMIT) {
-            return Err(Status::Failed);
+        if !job.active() {
+            return Err(Status::Idle);
         }
+        if asset.size.is_some_and(|s| s > ARCHIVE_LIMIT) {
+            return Err(Status::Invalid);
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "glyphly-{}-{}.zip",
+            "glyphly-{}-{}-{}.zip",
             std::process::id(),
-            super::now()
+            super::now(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let mut file = OpenOptions::new()
             .read(true)
@@ -180,19 +189,31 @@ impl Installation {
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
             .open(&path)
             .map_err(|_| Status::Failed)?;
-        let mut verify = Download::new(asset.sha256.as_deref().ok_or(Status::Failed)?, asset.size);
+        let mut verify = Download::new(asset.sha256.as_deref().ok_or(Status::Invalid)?, asset.size);
+        let mut failure = Status::Network;
         fetch(&mut |bytes| {
-            verify.update(bytes).map_err(|_| ())?;
-            file.write_all(bytes).map_err(|_| ())
+            if !job.active() {
+                failure = Status::Idle;
+                return Err(());
+            }
+            let count = verify
+                .update(bytes)
+                .map_err(|_| failure = Status::Invalid)?;
+            file.write_all(bytes)
+                .map_err(|_| failure = Status::Failed)?;
+            job.received(count)
         })
-        .map_err(|_| Status::Failed)?;
-        verify.finish().map_err(|_| Status::Failed)?;
+        .map_err(|_| failure)?;
+        if !job.active() {
+            return Err(Status::Idle);
+        }
+        verify.finish().map_err(|_| Status::Invalid)?;
         self.stage(&path, &asset.version)
     }
 
     fn stage(self, path: &Path, version: &str) -> Result<Pending, Status> {
         if !valid_archive(path, version).unwrap_or(false) {
-            return Err(Status::Failed);
+            return Err(Status::Invalid);
         }
         let staged = self.nsh.stage(path).map_err(|_| Status::Manual)?;
         Ok(Pending {

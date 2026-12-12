@@ -183,7 +183,7 @@ fn entry_row(ui: Ui, entry: Entry, current: bool, focused: impl Fn() -> bool + '
         })
         .label(full.clone())
         .tooltip(tabs::tab_hint(full))
-        .rounded(px(9.))
+        .rounded(px(popup::CONTROL_RADIUS))
         .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
         .cursor_pointer()
         .on_press(move || choose(ui, &entry))
@@ -192,7 +192,7 @@ fn entry_row(ui: Ui, entry: Entry, current: bool, focused: impl Fn() -> bool + '
                 .size(px(32.))
                 .flex_none()
                 .justify_center()
-                .rounded(px(9.))
+                .rounded(px(popup::CONTROL_RADIUS))
                 .bg(if current { BAR } else { CAPSULE })
                 .child(glyph),
         )
@@ -213,7 +213,7 @@ fn entry_row(ui: Ui, entry: Entry, current: bool, focused: impl Fn() -> bool + '
         .h(px(ROW))
         .flex_none()
         .pr(px(6.))
-        .rounded(px(10.))
+        .rounded(px(popup::CONTROL_RADIUS))
         .bg(move || {
             if current {
                 TINT
@@ -233,7 +233,7 @@ pub(super) fn clear_recent(ui: Ui) -> View {
     row()
         .h(px(26.))
         .px(px(8.))
-        .rounded_full()
+        .rounded(px(popup::CONTROL_RADIUS))
         .cursor_pointer()
         .hover(|s| s.bg(HOVER))
         .role(AccessibilityRole::Button)
@@ -411,12 +411,8 @@ pub(super) fn menu(ui: Ui) -> Overlay {
             results.with(|list| listing(ui, list, cursor))
         }));
     dropdown(&ui.tab_menu_trigger, ui.tab_menu, Align::Start).child(
-        floating()
-            .w(px(360.))
+        popup::menu(360.)
             .p(px(8.))
-            .role(AccessibilityRole::Menu)
-            .window_drag(false)
-            .on_press(|| {})
             .child(search)
             .child(view().h(px(1.)).bg(LINE).my(px(3.)))
             .child(area),

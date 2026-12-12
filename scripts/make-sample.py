@@ -256,6 +256,13 @@ def make_web_links(output):
     book.setPageRotation(90)
     text(book, 72, 440, "https://example.org/rotated", 16)
     book.showPage()
+    book.setPageRotation(0)
+    text(book, 72, 680, "Contact support", 16)
+    book.linkURL("mailto:help@example.org?subject=PDF", (70, 674, 210, 698), thickness=0)
+    text(book, 72, 600, "联系：team+docs@example.org。", 16)
+    text(book, 72, 520, "blocked@example.org", 16)
+    book.linkURL("mailto:blocked@example.org?bcc=hidden@example.org", (70, 514, 320, 538), thickness=0)
+    book.showPage()
     book.save()
 
 

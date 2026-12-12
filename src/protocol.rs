@@ -5,13 +5,58 @@ use std::{
 
 pub type Point = (f32, f32);
 pub type Rect = (f32, f32, f32, f32);
-pub type Outline = Vec<(usize, String, usize)>;
+pub type Outline = Vec<(Option<usize>, String, usize)>;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FindOptions {
+    pub match_case: bool,
+    pub whole_word: bool,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct PageMatches {
+    #[serde(skip)]
+    pub has_text: bool,
+    pub rects: Vec<Rect>,
+    // Character start and exclusive rectangle end. A match may span lines.
+    pub groups: Vec<(i32, usize)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PreviewRequest {
+    pub token: u64,
+    pub page: usize,
+    pub first: usize,
+    pub starts: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Preview {
+    pub text: String,
+    /// Start of this specific occurrence in the normalized UTF-16 excerpt.
+    pub offset: u32,
+}
+
+/// Only viewport coordinates and a zoom mode can cross a restart.
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Position {
+    pub place: crate::layout::Place,
+    pub scale: crate::layout::Scale,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Startup {
+    pub zoom: String,
+    pub tabs: Vec<Option<(PathBuf, Option<Position>)>>,
+    pub active: usize,
+    pub files: Vec<(PathBuf, Option<Position>)>,
+}
 
 /// The PDF worker has no UI locale. Keep the failure intact so a change
 /// of language can also update messages already visible in the viewport.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PdfError {
-    key: &'static str,
+    key: std::borrow::Cow<'static, str>,
     detail: Option<Box<str>>,
 }
 
@@ -20,18 +65,21 @@ impl PdfError {
     pub const INVALID_PASSWORD: &'static str = "pdf.password_invalid";
 
     pub const fn new(key: &'static str) -> Self {
-        Self { key, detail: None }
+        Self {
+            key: std::borrow::Cow::Borrowed(key),
+            detail: None,
+        }
     }
 
     pub fn with_detail(key: &'static str, detail: impl Into<Box<str>>) -> Self {
         Self {
-            key,
+            key: key.into(),
             detail: Some(detail.into()),
         }
     }
 
-    pub fn key(&self) -> &'static str {
-        self.key
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     pub fn detail(&self) -> &str {
@@ -39,7 +87,7 @@ impl PdfError {
     }
 
     pub fn is_password(&self) -> bool {
-        matches!(self.key, Self::PASSWORD | Self::INVALID_PASSWORD)
+        matches!(self.key(), Self::PASSWORD | Self::INVALID_PASSWORD)
     }
 }
 
@@ -49,6 +97,7 @@ impl From<&'static str> for PdfError {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PageLink {
     pub bounds: Rect,
     /// Internal links are resolved by PDFium at the exact click point.
@@ -81,38 +130,90 @@ pub struct State {
     pub zoom: u32,
     pub next_fit_page: bool,
     pub sidebar: bool,
+    pub rail_width: u32,
+    pub outline_open: bool,
+    pub outline_folding: Option<bool>,
+    pub results_open: bool,
     pub can_back: bool,
     pub can_forward: bool,
     pub search: String,
     pub has_matches: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tile {
     pub page: usize,
+    /// Additional clockwise quarter-turns for this tab only.
+    pub rotation: u8,
     pub full: (u32, u32),
     pub region: (u32, u32, u32, u32),
     pub thumb: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Read only on demand. Keep document metadata out of frequent State updates.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct DocumentProperties {
+    pub bytes: u64,
+    pub title: String,
+    pub author: String,
+    pub created: String,
+    pub modified: String,
+    pub version: Option<i32>,
+    pub page: usize,
+    pub count: usize,
+    pub size: Option<Point>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SelectionAction {
     Copy,
     Search,
+    Find(u64),
+}
+
+// Keep an extracted bitmap inside one bounded IPC payload. Both the decoder
+// and the clipboard owner check the dimensions before allocating memory.
+pub const MAX_IMAGE_PIXELS: u32 = 12 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum ImageHit {
+    None,
+    Present,
+    Bitmap {
+        width: u32,
+        height: u32,
+        // 32-bit bottom-up BGRA, ready for a Windows DIB.
+        pixels: Vec<u8>,
+    },
 }
 
 /// The action travels with the exact range that was requested, even when
 /// the user invokes another action before the worker replies.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ReadRange {
     pub token: u64,
     pub action: SelectionAction,
     pub page: usize,
     /// Inclusive PDFium character indices, not UTF-16 string offsets.
     pub start: usize,
+    pub last_page: usize,
     pub end: usize,
 }
 
+/// The complete pages between the two endpoints need line highlights only.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Part {
+    Full,
+    Edge {
+        at: Point,
+        first: bool,
+        anchor: bool,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Request {
+    Ping,
     Open {
         epoch: u64,
         path: PathBuf,
@@ -130,20 +231,40 @@ pub enum Request {
     Resume {
         epoch: u64,
     },
+    Properties {
+        token: u64,
+        page: usize,
+    },
     Render {
         tile: Tile,
+        #[serde(skip)]
         cancel: Arc<AtomicBool>,
         read_links: bool,
     },
     Find {
         query: String,
+        options: FindOptions,
         token: u64,
         start: usize,
     },
+    Previews(PreviewRequest),
     SelectionBoxes {
         page: usize,
     },
     ReadRange(ReadRange),
+    Word {
+        token: u64,
+        page: usize,
+        at: Point,
+        paragraph: bool,
+    },
+    EndBoxes(usize),
+    CancelSelection,
+    Part {
+        token: u64,
+        page: usize,
+        part: Part,
+    },
     Select {
         token: u64,
         page: usize,
@@ -155,14 +276,26 @@ pub enum Request {
         at: Point,
     },
     TextLinks(usize),
+    ImageAt {
+        token: u64,
+        page: usize,
+        at: Point,
+        copy: bool,
+    },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Reply {
     pub epoch: u64,
     pub event: Event,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Event {
+    Pong,
+    #[serde(skip)]
+    RendererLost,
+    NoText(u64),
     SourceChanged,
     Refreshed {
         count: usize,
@@ -176,10 +309,15 @@ pub enum Event {
         recent: Option<PathBuf>,
     },
     Failed(PdfError),
+    Properties {
+        token: u64,
+        data: Box<DocumentProperties>,
+    },
     Sizes(Vec<(usize, Point)>),
     Outline(Outline),
     Image {
         tile: Tile,
+        #[serde(skip)]
         cancel: Arc<AtomicBool>,
         pixels: Result<Vec<u8>, PdfError>,
         links: Option<Vec<PageLink>>,
@@ -188,10 +326,19 @@ pub enum Event {
         page: usize,
         links: Vec<PageLink>,
     },
+    ImageAt {
+        token: u64,
+        result: Result<ImageHit, PdfError>,
+    },
     Found {
         token: u64,
-        page: usize,
-        rects: Vec<Rect>,
+        /// Whole pages in search order, including a possible wrap to page zero.
+        pages: Vec<(usize, PageMatches)>,
+    },
+    Previews {
+        token: u64,
+        first: usize,
+        lines: Vec<Preview>,
     },
     SearchDone(u64),
     SelectionBoxes {
@@ -203,6 +350,21 @@ pub enum Event {
         token: u64,
         action: SelectionAction,
         result: Result<String, PdfError>,
+    },
+    Word {
+        token: u64,
+        page: usize,
+        result: Result<(String, Vec<Rect>), PdfError>,
+    },
+    EndBoxes {
+        page: usize,
+        result: Result<Option<Vec<Rect>>, PdfError>,
+    },
+    Part {
+        token: u64,
+        page: usize,
+        part: Part,
+        result: Result<(usize, Vec<Rect>), PdfError>,
     },
     Selection {
         token: u64,

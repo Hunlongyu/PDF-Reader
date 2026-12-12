@@ -67,25 +67,30 @@ impl Engine {
     }
 
     pub(super) fn search(self, selection: &str) {
-        open_in_browser(self.url(selection), "web.search_error");
+        open_external(self.url(selection), "web.search_error");
     }
 }
 
 pub(super) fn open_link(raw: &str) {
-    let url = WebUrl::parse(raw)
+    let url = WebUrl::document(raw)
         .map(|link| link.as_str().to_owned())
         .ok_or("web.invalid_link");
-    open_in_browser(url, "web.link_error");
+    open_external(url, "web.link_error");
 }
 
-fn open_in_browser(url: Result<String, &'static str>, error_title: &'static str) {
+fn open_external(url: Result<String, &'static str>, error_title: &'static str) {
     spawn(async move {
         let message = match url {
             Ok(url) => {
+                let mail = url.starts_with("mailto:");
                 if open_url(url).await {
                     return;
                 }
-                "web.browser_error"
+                if mail {
+                    "web.mail_error"
+                } else {
+                    "web.browser_error"
+                }
             }
             Err(message) => message,
         };
@@ -107,17 +112,28 @@ fn open_in_browser(url: Result<String, &'static str>, error_title: &'static str)
 
 pub(super) fn menu(ui: Ui) -> Overlay {
     let focused = signal(None::<usize>);
-    let items = [
-        (Icon::Copy, "selection.copy", "copy"),
-        (Icon::Search, "selection.search", "searchSelection"),
-    ];
+    let items: &'static [_] = if ui.selection_menu.get().is_some_and(|(_, image)| image) {
+        &[(Icon::Copy, "selection.copy_image", "copyImage")]
+    } else {
+        &[
+            (Icon::Copy, "selection.copy", "copy"),
+            (Icon::Search, "find.input", "findSelection"),
+            (Icon::Search, "selection.search", "searchSelection"),
+        ]
+    };
     let choose = move |i: usize| {
         ui.selection_menu.set(None);
-        ui.send(items[i].2);
+        if items[i].2 == "findSelection" {
+            ui.start_find();
+        } else {
+            ui.send(items[i].2);
+        }
     };
-    for (key, initial) in [("down", 0), ("up", 1)] {
+    for (key, step, initial) in [("down", 1, 0), ("up", items.len() - 1, items.len() - 1)] {
         on_key(key, move |_| {
-            focused.set(Some(focused.get().map_or(initial, |i| 1 - i)));
+            focused.set(Some(
+                focused.get().map_or(initial, |i| (i + step) % items.len()),
+            ));
         });
     }
     on_key("enter", move |_| {
@@ -126,62 +142,44 @@ pub(super) fn menu(ui: Ui) -> Overlay {
         }
     });
     overlay()
-        .anchor_point(move || ui.selection_menu.get().unwrap_or_default())
+        .anchor_point(move || ui.selection_menu.get().unwrap_or_default().0)
         .align(Align::Start)
         .offset(px(3.))
         .margin(px(6.))
         .on_press_outside(move |_: &Point<Points>| ui.selection_menu.set(None))
         .on_cancel(move || ui.selection_menu.set(None))
         .child(
-            floating()
-                .w(px(194.))
-                .rounded(px(12.))
-                .p(px(5.))
-                .on_press(|| {})
-                .children(
-                    items
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(i, (glyph, title, _))| {
-                            let title = t!(title);
-                            let hint = if i == 1 {
-                                t!(ui.engine.get().name)
-                            } else {
-                                "Ctrl+C".to_owned()
-                            };
-                            let mut item = row()
-                                .h(px(36.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .role(AccessibilityRole::Menuitem)
-                                .label(format!("{title} {hint}"))
-                                .bg(move || {
-                                    if focused.get() == Some(i) {
-                                        HOVER
-                                    } else {
-                                        CLEAR
-                                    }
-                                })
-                                .active(|s| s.bg(PRESSED))
-                                .on_mouse_enter(move |_: &MouseEvent| focused.set(Some(i)))
-                                .on_mouse_leave(move |_: &MouseEvent| focused.set(None))
-                                .on_press(move || choose(i))
-                                .child(icon(glyph, 17., INK))
-                                .child(
-                                    text(title)
-                                        .ml(px(11.))
-                                        .flex_1()
-                                        .text_size(px(CONTROL))
-                                        .text_color(INK),
-                                )
-                                .child(text(hint).text_size(px(CONTROL)).text_color(SUBTLE));
-                            if i == 1 {
-                                item = item.child(icon(Icon::External, 15., SUBTLE).ml(px(3.)));
-                            }
-                            item
-                        }),
-                ),
+            popup::menu(if items.len() > 1 { 222. } else { 166. }).children(
+                items
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(move |(i, (glyph, title, action))| {
+                        let title = t!(title);
+                        let hint = match action {
+                            "searchSelection" => t!(ui.engine.get().name),
+                            "copy" => "Ctrl+C".to_owned(),
+                            "findSelection" => "Ctrl+F".to_owned(),
+                            _ => String::new(),
+                        };
+                        let mut item = popup::menu_item(focused, i)
+                            .label(format!("{title} {hint}"))
+                            .on_press(move || choose(i))
+                            .child(icon(glyph, 17., SUBTLE))
+                            .child(
+                                text(title)
+                                    .ml(px(11.))
+                                    .flex_1()
+                                    .text_size(px(CONTROL))
+                                    .text_color(INK),
+                            )
+                            .child(text(hint).text_size(px(CONTROL)).text_color(SUBTLE));
+                        if action == "searchSelection" {
+                            item = item.child(icon(Icon::External, 15., SUBTLE).ml(px(3.)));
+                        }
+                        item
+                    }),
+            ),
         )
 }
 

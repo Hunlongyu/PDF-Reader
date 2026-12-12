@@ -18,6 +18,7 @@ WizardStyle=modern
 Compression=lzma2/fast
 SolidCompression=yes
 RestartApplications=no
+ChangesAssociations=yes
 
 [InstallDelete]
 ; A previous per-user installation uses the same AppId. Remove only its
@@ -33,6 +34,25 @@ Source: "{#PackageDir}\nsh\*"; DestDir: "{app}\nsh"; Flags: ignoreversion recurs
 
 [Icons]
 Name: "{userprograms}\Glyphly"; Filename: "{app}\Glyphly.exe"; WorkingDir: "{app}"
+
+[Registry]
+; Version-independent classes keep working when NSH replaces Glyphly.exe in place.
+Root: HKCU; Subkey: "Software\Classes\Glyphly.PDF"; ValueType: string; ValueName: ""; ValueData: "Glyphly PDF Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Glyphly.PDF\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Glyphly.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\Glyphly.PDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Glyphly.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Applications\Glyphly.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Glyphly"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\Glyphly.exe\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\Glyphly.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Glyphly.exe"" ""%1"""
+
+; Advertise the handler in Open With and Settings. Windows owns the user's choice.
+; On shared keys remove only our named values during uninstall.
+Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "Glyphly.PDF"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Glyphly"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Glyphly\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Glyphly"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Glyphly\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Read, search and navigate local PDF documents."
+Root: HKCU; Subkey: "Software\Glyphly\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\Glyphly.exe"",0"
+Root: HKCU; Subkey: "Software\Glyphly\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "Glyphly.PDF"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Glyphly"; ValueData: "Software\Glyphly\Capabilities"; Flags: uninsdeletevalue
 
 [Code]
 function UpgradingLeaf: Boolean;

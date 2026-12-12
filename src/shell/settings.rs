@@ -1,13 +1,16 @@
 //! Application preferences. Mount only the selected page while the dialog is open.
 use super::*;
 use crate::update::{Status, Updater};
-use nsh_core::{Checked, element::modal};
+use nsh_core::Checked;
+use popup::{CONTROL_RADIUS, RADIUS, RULE};
 
 const ZOOM_KEY: &str = "reader.default_zoom";
 const CHAPTERS_KEY: &str = "reader.default_chapters";
 const WHEEL_KEY: &str = "reader.wheel_zoom";
 const PREVIEW_KEY: &str = "reader.show_link_preview";
 const LINKS_KEY: &str = "reader.web_links";
+const POSITIONS_KEY: &str = "reader.remember_positions";
+const RESTORE_KEY: &str = "reader.restore_tabs";
 const ZOOMS: [(&str, &str); 4] = [
     ("auto", "settings.zoom.auto"),
     ("100", "settings.zoom.actual"),
@@ -20,32 +23,28 @@ const THEMES: [(Appearance, &str, &str); 3] = [
     (Appearance::Dark, "settings.theme.dark", "dark"),
 ];
 const RAIL: AdaptiveColor = AdaptiveColor::rgb(0xf5f6fa, 0x1e2128);
-const RULE: AdaptiveColor = AdaptiveColor::rgb(0xe6e9ef, 0x393d46);
 const MUTED: AdaptiveColor = AdaptiveColor::rgb(0x626b7d, 0xaab1c0);
 const OFF: AdaptiveColor = AdaptiveColor::rgb(0xc1c6d0, 0x535967);
-const PANEL_HEIGHT: f32 = 460.;
-// Native caption buttons are painted above the NSH modal.
-const TOP_SPACE: f32 = tab_layout::STRIP_HEIGHT + 6.;
-
-fn bottom_space(height: f32) -> f32 {
-    (height - PANEL_HEIGHT - TOP_SPACE).clamp(12., TOP_SPACE)
-}
+pub(super) const PANEL_HEIGHT: f32 = 460.;
 
 fn compact() -> bool {
-    window().height.0 < TOP_SPACE + PANEL_HEIGHT + 12.
+    popup::available_height() < PANEL_HEIGHT
 }
 
 fn row_height() -> Points {
-    px(if compact() { 46. } else { 64. })
+    px(if compact() { 46. } else { 60. })
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Preferences {
+    pub toolbar: Signal<toolbar::Profile>,
     pub zoom: Signal<&'static str>,
     pub chapters: Signal<bool>,
     pub wheel_zoom: Signal<bool>,
     pub link_preview: Signal<bool>,
     pub web_links: Signal<bool>,
+    pub positions: Signal<bool>,
+    pub restore: Signal<bool>,
 }
 
 fn zoom_key(value: Option<&str>) -> &'static str {
@@ -65,11 +64,14 @@ impl Preferences {
             )
         };
         Self {
+            toolbar: signal(toolbar::Profile::load()),
             zoom: signal(zoom_key(Storage::get_item(ZOOM_KEY).as_deref())),
-            chapters: enabled(CHAPTERS_KEY, false),
+            chapters: enabled(CHAPTERS_KEY, crate::viewport::DEFAULT_CHAPTERS),
             wheel_zoom: enabled(WHEEL_KEY, false),
             link_preview: enabled(PREVIEW_KEY, true),
             web_links: enabled(LINKS_KEY, true),
+            positions: enabled(POSITIONS_KEY, true),
+            restore: enabled(RESTORE_KEY, true),
         }
     }
 }
@@ -78,6 +80,7 @@ impl Preferences {
 enum Page {
     General,
     Reading,
+    Toolbar,
     Privacy,
     Shortcuts,
     About,
@@ -88,6 +91,7 @@ impl Page {
         t!(match self {
             Self::General => "settings.general",
             Self::Reading => "settings.reading",
+            Self::Toolbar => "settings.toolbar",
             Self::Privacy => "settings.privacy",
             Self::Shortcuts => "settings.shortcuts",
             Self::About => "settings.about",
@@ -97,6 +101,7 @@ impl Page {
         match self {
             Self::General => general(ui),
             Self::Reading => reading(ui),
+            Self::Toolbar => toolbar_settings(ui.preferences.toolbar),
             Self::Privacy => privacy(ui),
             Self::Shortcuts => shortcuts(),
             Self::About => about(ui.update),
@@ -116,7 +121,7 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
         .h(|| px(if compact() { 36. } else { 41. }))
         .px(|| px(if narrow() { 9. } else { 13. }))
         .gap(|| px(if narrow() { 8. } else { 11. }))
-        .rounded(px(9.))
+        .rounded(px(CONTROL_RADIUS))
         .cursor_pointer()
         .label(move || target.title())
         .role(AccessibilityRole::Tab)
@@ -140,108 +145,60 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
         )
 }
 
-fn rail(current: Signal<Page>) -> View {
+fn rail(current: Signal<Page>, update: Updater) -> View {
     view()
         .flex_none()
         .w(|| px(if narrow() { 138. } else { 164. }))
         .bg(RAIL)
-        .py(|| px(if compact() { 8. } else { 14. }))
+        .pb(|| px(if compact() { 8. } else { 12. }))
         .px(px(12.))
         .gap(px(4.))
         .role(AccessibilityRole::Tablist)
         .child(
             row()
-                .h(|| px(if compact() { 38. } else { 49. }))
+                .h(px(popup::HEADER_HEIGHT))
+                .flex_none()
                 .pl(|| px(if narrow() { 9. } else { 13. }))
-                .mb(px(8.))
-                .child(
-                    text(|| t!("settings.title"))
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(INK),
-                ),
+                .child(popup::heading(|| t!("settings.title"))),
         )
         .child(nav_item(current, Page::General, Icon::Settings))
         .child(nav_item(current, Page::Reading, Icon::Document))
+        .child(nav_item(current, Page::Toolbar, Icon::Results))
         .child(nav_item(current, Page::Privacy, Icon::Shield))
         .child(nav_item(current, Page::Shortcuts, Icon::Keyboard))
         .child(view().flex_1())
-        .child(nav_item(current, Page::About, Icon::Info))
+        .child(nav_item(current, Page::About, Icon::Info).child(when(
+            move || update.needs_attention(),
+            || view().w(px(7.)).h(px(7.)).rounded_full().bg(ACCENT),
+        )))
 }
 
 pub(super) fn dialog(ui: Ui) -> Dialog {
     let page = signal(Page::General);
     let close = move || ui.settings.set(false);
-    let margin = || px(if narrow() { 18. } else { 28. });
-    let panel = view()
+    let margin = || px(if narrow() { 16. } else { 24. });
+    let panel = popup::surface()
         .flex_row()
-        .w_full()
-        .h_full()
         .max_w(px(704.))
-        .max_h(px(PANEL_HEIGHT))
-        .rounded(px(18.))
-        .border_1()
-        .border_color(LINE)
-        .bg(BAR)
-        .overflow_hidden()
-        .shadow_xl()
-        .window_drag(false)
-        .focusable(false)
-        .child(rail(page))
+        .child(rail(page, ui.update))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .child(
-                    row()
-                        .flex_none()
-                        .h(|| px(if compact() { 50. } else { 74. }))
-                        .pl(margin)
-                        .pr(px(18.))
-                        .justify_between()
-                        .child(
-                            text(move || page.get().title())
-                                .text_size(px(19.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(INK),
-                        )
-                        .child(button(Icon::Close, || t!("settings.close"), close)),
-                )
+                .child(popup::header(move || page.get().title()).pl(margin).child(
+                    popup::icon_button(Icon::Close, || t!("settings.close"), close),
+                ))
                 .child(dynamic(move || {
                     let content = page.get().content(ui);
                     scroll().flex_1().min_h(px(0.)).child(
                         view()
                             .px(margin)
-                            .pb(|| px(if compact() { 9. } else { 24. }))
+                            .pb(|| px(if compact() { 8. } else { 16. }))
                             .child(content),
                     )
                 })),
         );
-    modal()
-        .role(AccessibilityRole::Dialog)
-        .label(|| t!("settings.title"))
-        .animation(ModalAnimation::None)
-        .auto_focus(false)
-        .on_cancel(close)
-        .child(
-            view()
-                .flex_1()
-                .px(px(16.))
-                .pt(px(TOP_SPACE))
-                .pb(|| px(bottom_space(window().height.0)))
-                .items_center()
-                .justify_center()
-                .child(
-                    view()
-                        .absolute()
-                        .inset(px(0.))
-                        .bg(rgba(0x070b1766))
-                        .window_drag(false)
-                        .focusable(false)
-                        .on_press(close),
-                )
-                .child(panel),
-        )
+    popup::dialog("settings.title", PANEL_HEIGHT, close, panel)
 }
 
 fn rule() -> View {
@@ -298,7 +255,18 @@ fn switch_with(
     value: Signal<bool>,
     set: impl Fn(bool) + 'static,
 ) -> View {
-    let thumb = row()
+    entry(title, detail, thumb(move || value.get()))
+        .role(AccessibilityRole::Switch)
+        .label(move || t!(title))
+        .accessibility_state(move || checked(value.get()))
+        .cursor_pointer()
+        .rounded(px(CONTROL_RADIUS))
+        .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
+        .on_press(move || set(!value.get()))
+}
+
+fn thumb(enabled: impl Fn() -> bool + Copy + 'static) -> View {
+    row()
         .flex_none()
         .w(px(36.))
         .h(px(20.))
@@ -306,28 +274,119 @@ fn switch_with(
         .rounded_full()
         .transition_colors()
         .duration(105.)
-        .bg(move || if value.get() { ACCENT } else { OFF })
+        .bg(move || if enabled() { ACCENT } else { OFF })
         .child(
             view()
                 .size(px(14.))
                 .rounded_full()
                 .bg(move || {
-                    if value.get() {
+                    if enabled() {
                         BAR
                     } else {
                         AdaptiveColor::rgb(0xffffff, 0xe3e7f0)
                     }
                 })
-                .ml(move || px(if value.get() { 16. } else { 0. })),
-        );
-    entry(title, detail, thumb)
+                .ml(move || px(if enabled() { 16. } else { 0. })),
+        )
+}
+
+fn tool_row(current: Signal<toolbar::Profile>, i: usize, tool: toolbar::Tool) -> View {
+    let (glyph, label) = tool.label();
+    let enabled = move || current.with(|p| p.0[i].1);
+    let toggle = row()
+        .flex_1()
+        .h_full()
+        .gap(px(9.))
+        .pr(px(9.))
         .role(AccessibilityRole::Switch)
-        .label(move || t!(title))
-        .accessibility_state(move || checked(value.get()))
+        .label(move || t!(label))
+        .accessibility_state(move || checked(enabled()))
         .cursor_pointer()
-        .rounded(px(8.))
+        .rounded(px(CONTROL_RADIUS))
         .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
-        .on_press(move || set(!value.get()))
+        .on_press(move || {
+            let mut profile = current.get_untracked();
+            profile.0[i].1 = !profile.0[i].1;
+            profile.set(current);
+        })
+        .child(icon(glyph, 18., SUBTLE))
+        .child(
+            text(move || t!(label))
+                .flex_1()
+                .text_size(px(BODY))
+                .text_color(INK),
+        )
+        .child(thumb(enabled));
+    let shift = move |by: isize, glyph, title: &'static str| {
+        popup::icon_button(
+            glyph,
+            move || t!(title, name = t!(label)),
+            move || {
+                let mut profile = current.get_untracked();
+                if let Some(other) = profile.neighbor(i, by) {
+                    profile.0.swap(i, other);
+                    profile.set(current);
+                }
+            },
+        )
+        .disabled(current.get_untracked().neighbor(i, by).is_none())
+    };
+    row()
+        .flex_none()
+        .h(px(36.))
+        .child(toggle)
+        .child(shift(-1, Icon::Up, "settings.toolbar.earlier"))
+        .child(shift(1, Icon::Down, "settings.toolbar.later"))
+}
+
+fn toolbar_settings(current: Signal<toolbar::Profile>) -> View {
+    use toolbar::{Profile, Zone};
+    let order = computed(move || current.get().0.map(|(tool, _)| tool));
+    let mut editor = view().child(
+        row()
+            .gap(px(12.))
+            .mb(px(8.))
+            .child(
+                text(|| t!("settings.toolbar.hint"))
+                    .flex_1()
+                    .text_size(px(CONTROL))
+                    .text_color(MUTED),
+            )
+            .child(
+                popup::command("settings.toolbar.reset", ACCENT, move || {
+                    Profile::default().set(current)
+                })
+                .bg(TINT)
+                .hover(|s| s.bg(HOVER))
+                .disabled(move || current.get() == Profile::default())
+                .disabled_style(|s| s.opacity(0.55)),
+            ),
+    );
+    for (zone, title) in [
+        (Zone::Left, "settings.toolbar.left"),
+        (Zone::Center, "settings.toolbar.center"),
+        (Zone::Right, "settings.toolbar.right"),
+    ] {
+        editor = editor
+            .child(rule())
+            .child(
+                text(move || t!(title))
+                    .mt(px(8.))
+                    .text_size(px(CONTROL))
+                    .text_color(MUTED),
+            )
+            .child(dynamic(move || {
+                view().children(
+                    order
+                        .get()
+                        .into_iter()
+                        .enumerate()
+                        .filter(move |(_, tool)| tool.zone() == zone)
+                        .map(move |(i, tool)| tool_row(current, i, tool)),
+                )
+            }));
+    }
+    editor
 }
 
 fn save_choice<T: 'static>(current: Signal<T>, value: T, key: &str, stored: impl Into<String>) {
@@ -347,14 +406,14 @@ fn choices<T: Copy + PartialEq + 'static, const N: usize>(
         .label(move || t!(title))
         .bg(HOVER)
         .p(px(3.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS))
         .children(items.into_iter().map(move |(value, name)| {
             let chosen = move || current.get() == value;
             row()
                 .justify_center()
                 .w(px(if N == 2 { 90. } else { 69. }))
                 .h(px(30.))
-                .rounded(px(7.))
+                .rounded(px(CONTROL_RADIUS))
                 .cursor_pointer()
                 .label(move || t!(name))
                 .role(AccessibilityRole::Radio)
@@ -412,7 +471,7 @@ fn preview(scheme: Appearance) -> View {
     };
     row()
         .h(|| px(if compact() { 50. } else { 78. }))
-        .rounded(px(6.))
+        .rounded(px(2.))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .child(half(left_dark, true))
@@ -451,7 +510,7 @@ fn general(ui: Ui) -> View {
             .flex_1()
             .min_w(px(0.))
             .gap(|| px(if compact() { 3. } else { 7. }))
-            .rounded(px(10.))
+            .rounded(px(RADIUS))
             .cursor_pointer()
             .group()
             .label(move || t!(name))
@@ -466,7 +525,7 @@ fn general(ui: Ui) -> View {
             .child(
                 view()
                     .border_2()
-                    .rounded(px(10.))
+                    .rounded(px(RADIUS))
                     .p(px(2.))
                     .border_color(move || if selected() { ACCENT } else { CLEAR })
                     .group_hover(|s| s.border_color(move || if selected() { ACCENT } else { OFF }))
@@ -544,6 +603,18 @@ fn general(ui: Ui) -> View {
             .disabled(!allowed)
             .disabled_style(|s| s.opacity(0.68))
         }))
+        .child(rule())
+        .child(entry(
+            "settings.association",
+            "settings.association.detail",
+            update_button("settings.association.open", || {
+                spawn(async {
+                    if !open_url("ms-settings:defaultapps?registeredAppUser=Glyphly").await {
+                        let _ = open_url("ms-settings:defaultapps").await;
+                    }
+                });
+            }),
+        ))
 }
 
 fn reading(ui: Ui) -> View {
@@ -574,10 +645,7 @@ fn reading(ui: Ui) -> View {
             choices(
                 "settings.sidebar.content",
                 ui.preferences.chapters,
-                [
-                    (false, "settings.sidebar.thumbnails"),
-                    (true, "settings.sidebar.outline"),
-                ],
+                crate::viewport::SIDEBAR_VIEWS,
                 move |chapters| {
                     save_choice(
                         ui.preferences.chapters,
@@ -598,12 +666,53 @@ fn reading(ui: Ui) -> View {
 }
 
 fn privacy(ui: Ui) -> View {
+    let option =
+        move |name: &'static str, detail: &'static str, value: Signal<bool>, key: &'static str| {
+            dynamic(move || {
+                let allowed = ui.remember_recent.get();
+                switch_with(
+                    name,
+                    if allowed {
+                        detail
+                    } else {
+                        "settings.resume.disabled"
+                    },
+                    value,
+                    move |next| {
+                        save_choice(value, next, key, next.to_string());
+                        ui.flush_reading();
+                    },
+                )
+                .disabled(!allowed)
+                .disabled_style(|s| s.opacity(0.58))
+            })
+        };
     view()
-        .child(switch(
+        .child(switch_with(
             "settings.history",
             "settings.history.detail",
             ui.remember_recent,
-            REMEMBER_KEY,
+            move |next| {
+                save_choice(ui.remember_recent, next, REMEMBER_KEY, next.to_string());
+                if !next {
+                    ui.send("forgetPending");
+                }
+                ui.flush_reading();
+            },
+        ))
+        .child(rule())
+        .child(option(
+            "settings.position",
+            "settings.position.detail",
+            ui.preferences.positions,
+            POSITIONS_KEY,
+        ))
+        .child(rule())
+        .child(option(
+            "settings.restore",
+            "settings.restore.detail",
+            ui.preferences.restore,
+            RESTORE_KEY,
         ))
         .child(rule())
         .child(
@@ -657,11 +766,13 @@ fn shortcut(title: &'static str, key: impl IntoReactive<SharedString>) -> View {
 fn shortcuts() -> View {
     view().children([
         shortcut("settings.shortcuts.open", "Ctrl + O"),
+        shortcut("properties.title", "Ctrl + D"),
         shortcut("settings.shortcuts.home", "Ctrl + T"),
         shortcut("settings.shortcuts.close", "Ctrl + W"),
         shortcut("settings.shortcuts.reopen", "Ctrl + Shift + T"),
         shortcut("settings.shortcuts.tabs", "Ctrl + Shift + A"),
         shortcut("settings.shortcuts.find", "Ctrl + F"),
+        shortcut("find.results", "Ctrl + Shift + F"),
         shortcut("settings.shortcuts.page", "Ctrl + L"),
         shortcut("settings.shortcuts.sidebar", "Ctrl + B"),
         shortcut("settings.shortcuts.back", || {
@@ -672,6 +783,8 @@ fn shortcuts() -> View {
         }),
         shortcut("settings.shortcuts.zoom", || t!("settings.shortcuts.wheel")),
         shortcut("settings.shortcuts.reset", "Ctrl + 0"),
+        shortcut("settings.shortcuts.rotate_right", "Ctrl + R"),
+        shortcut("settings.shortcuts.rotate_left", "Ctrl + Shift + R"),
         shortcut("settings.shortcuts.pan", || t!("settings.shortcuts.drag")),
         shortcut("settings.shortcuts.fullscreen", "F11"),
         shortcut("settings.shortcuts.settings", "Ctrl + ,"),
@@ -679,24 +792,10 @@ fn shortcuts() -> View {
 }
 
 fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
-    row()
-        .flex_none()
-        .h(px(32.))
-        .px(px(13.))
-        .rounded_full()
-        .role(AccessibilityRole::Button)
-        .label(move || t!(title))
-        .cursor_pointer()
+    popup::command(title, ACCENT, press)
         .bg(TINT)
         .hover(|s| s.bg(HOVER))
         .active(|s| s.bg(PRESSED))
-        .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
-        .on_press(press)
-        .child(
-            text(move || t!(title))
-                .text_size(px(BODY))
-                .text_color(ACCENT),
-        )
 }
 
 fn update_row(update: Updater) -> View {
@@ -704,19 +803,26 @@ fn update_row(update: Updater) -> View {
     let (message, action) = match &status {
         Status::Unconfigured => (t!("update.unconfigured"), None),
         Status::Idle => (t!("update.title"), Some("update.check")),
-        Status::Checking => (t!("update.checking"), None),
+        Status::Checking => (t!("update.checking"), Some("update.cancel")),
         Status::Current => (t!("update.current"), Some("update.check_again")),
         Status::Available(version) => (
             t!("update.available", version = version),
             Some("update.download"),
         ),
-        Status::Downloading => (t!("update.downloading"), None),
+        Status::Downloading => (t!("update.downloading"), Some("update.cancel")),
         Status::Ready(version) => (
             t!("update.ready", version = version),
             Some("update.restart"),
         ),
         Status::Manual => (t!("update.manual"), Some("update.download_page")),
+        Status::Network => (t!("update.network"), Some("update.retry")),
+        Status::Invalid => (t!("update.invalid"), Some("update.retry")),
         Status::Failed => (t!("update.failed"), Some("update.retry")),
+    };
+    let label = if status == Status::Downloading {
+        text(move || format!("{message}  {}", update.progress.get()))
+    } else {
+        text(message)
     };
     let mut line = row()
         .min_h(|| px(if compact() { 40. } else { 52. }))
@@ -725,9 +831,9 @@ fn update_row(update: Updater) -> View {
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .child(text(message).text_size(px(BODY)).text_color(INK)),
+                .child(label.text_size(px(BODY)).text_color(INK)),
         );
-    if status == Status::Failed && update.has_download_page() {
+    if status.failed() && update.can_check() && update.has_download_page() {
         line = line.child(
             update_button("update.download_page", move || {
                 update.open_download_page();
@@ -780,7 +886,7 @@ fn about(update: Updater) -> View {
                                 .text_color(MUTED),
                         ),
                 )
-                .child(button(
+                .child(popup::icon_button(
                     Icon::Copy,
                     || t!("settings.about.copy"),
                     move || {
@@ -795,9 +901,10 @@ fn about(update: Updater) -> View {
         .child(rule())
         .child(when(
             move || {
-                update
-                    .status
-                    .with(|s| !matches!(s, Status::Unconfigured | Status::Manual))
+                update.can_check()
+                    && update
+                        .status
+                        .with(|s| !matches!(s, Status::Unconfigured | Status::Manual))
             },
             move || {
                 view()
@@ -827,20 +934,6 @@ fn about(update: Updater) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preferences_clear_caption_buttons_and_center_when_space_permits() {
-        for height in [368., 436., 518., 530., 552., 720., 1200.] {
-            let bottom = bottom_space(height);
-            let panel = (height - TOP_SPACE - bottom).min(PANEL_HEIGHT);
-            let y = TOP_SPACE + (height - TOP_SPACE - bottom - panel) / 2.;
-            assert!(y > tab_layout::STRIP_HEIGHT && height - y - panel >= 12.);
-            assert!(panel >= 310.);
-            if height >= PANEL_HEIGHT + 2. * TOP_SPACE {
-                assert_eq!(y, (height - panel) / 2.);
-            }
-        }
-    }
 
     #[test]
     fn invalid_or_missing_zoom_uses_reader_default() {

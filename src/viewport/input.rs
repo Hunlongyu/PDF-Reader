@@ -83,16 +83,36 @@ impl Reader {
         let index = arg.as_u64().map(|n| n as usize).unwrap_or(active);
         let count = self.tabs.slots.len();
         match name {
+            "forgetPending" => {
+                for tab in self.tabs.slots.iter_mut().flatten() {
+                    tab.requested_epoch = None;
+                }
+            }
             "zoomWake" => self.zoom_burst.timer_pending = false,
+            "selectionTick" => {
+                self.selection.scroll_timer = false;
+                if let Drag::Select { start, .. } = self.drag
+                    && self.selection.started()
+                {
+                    let dy = self.edge_speed(self.mouse.1);
+                    if dy != 0.
+                        && let Some(l) = &mut self.layout
+                    {
+                        l.y += f64::from(dy);
+                        l.clamp();
+                        self.select_to(start, self.mouse);
+                        self.schedule_selection_scroll();
+                    }
+                }
+            }
             "open" => {
-                if let Some(path) = arg.as_str() {
-                    let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
-                    if path
+                if let Ok((path, pos)) = <(PathBuf, Option<Position>)>::deserialize(arg)
+                    && path.is_absolute()
+                    && path
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                    {
-                        self.open(self.tabs.new_file(path))
-                    }
+                {
+                    self.open(self.tabs.saved_file(path, pos))
                 }
             }
             "password" => {
@@ -100,7 +120,7 @@ impl Reader {
                     if self.layout.is_some() {
                         self.request_refresh(Some(password.to_owned()));
                     } else {
-                        self.load(Load::Password(password.to_owned()))
+                        self.reload_current(Load::Password(password.to_owned()))
                     }
                 }
             }
@@ -125,6 +145,7 @@ impl Reader {
                 }
             }
             "close" => self.close(index),
+            "closeOthers" | "closeRight" => self.close_group(arg, name == "closeRight"),
             "closePath" => {
                 if let Some(path) = arg.as_str().map(Path::new)
                     && path.is_absolute()
@@ -141,32 +162,76 @@ impl Reader {
                 }
             }
             _ if self.tabs.current().is_none() => {}
+            "properties" => {
+                if let (Some(token), Some(layout)) = (arg.as_u64(), &self.layout) {
+                    self.send(Request::Properties {
+                        token,
+                        page: layout.current(),
+                    });
+                }
+            }
             "sidebar" => {
                 self.cancel_resize();
-                self.sidebar.open = !self.sidebar.open;
-                self.rail_current = None
+                if self.results_open {
+                    self.results(false);
+                    self.sidebar.open = false;
+                } else {
+                    self.sidebar.open = !self.sidebar.open;
+                }
+                self.reset_rail()
             }
+            "filterOutline" => {
+                self.outline.set_filter(arg.as_str().unwrap_or_default());
+                self.reset_rail();
+            }
+            "foldOutline" => {
+                self.outline.toggle_all();
+                self.reset_rail();
+            }
+            "openMatch" => {
+                if let Some(page) = self.outline.first_match() {
+                    self.jump(page)
+                }
+            }
+            "showResults" => self.results(arg.as_bool().unwrap_or(false)),
             "back" | "forward" => self.history(name == "back"),
-            "search" => self.find(arg.as_str().unwrap_or_default()),
+            "search" => {
+                let query = arg.get("query").and_then(Value::as_str).unwrap_or_default();
+                let options = crate::protocol::FindOptions::deserialize(arg).unwrap_or_default();
+                self.find(query, options)
+            }
             "prevHit" => self.show_hit(-1),
             "nextHit" => self.show_hit(1),
             "selectionMenu" => {
                 // Hit-test the local point, then anchor the overlay in window coordinates.
+                self.image_copy.dismiss();
                 if let Ok([x, y, page_x, page_y]) = <[f32; 4]>::deserialize(arg)
                     && matches!(self.drag, Drag::None)
                     && x >= self.rail()
                     && !splitter_hit(self.rail(), x)
                     && !self.in_gutter((x, y))
                     && let Some((page, at)) = self.page_point((x, y))
-                    && self.selection.hit(page, at)
                 {
-                    self.cx.emit("selectionMenu", json!([page_x, page_y]));
+                    if self.selection.hit(page, at) {
+                        self.cx.emit("selectionMenu", json!([page_x, page_y]));
+                    } else {
+                        self.probe_image(page, at, (page_x, page_y));
+                    }
+                }
+            }
+            "copyImage" => self.copy_image(),
+            "findSelection" => {
+                if let Some(id) = arg.as_u64() {
+                    self.selection_action(SelectionAction::Find(id));
                 }
             }
             "copy" => self.selection_action(SelectionAction::Copy),
             "searchSelection" => self.selection_action(SelectionAction::Search),
             "escape" if matches!(self.drag, Drag::Resize { .. }) => self.cancel_resize(),
-            "escape" => self.clear_selection(),
+            "escape" => {
+                self.image_copy.dismiss();
+                self.clear_selection();
+            }
             _ => {
                 let Some(l) = self.layout.as_mut() else {
                     return;
@@ -193,6 +258,19 @@ impl Reader {
                         self.zoom_burst.wait_until = None;
                         l.toggle_fit(i)
                     }
+                    "rotateRight" | "rotateLeft" => {
+                        l.rotate(name == "rotateRight");
+                        if let Some(tab) = self.tabs.current_mut() {
+                            tab.rotation = l.rotation;
+                        }
+                        self.cancel_all();
+                        self.cache.clear_pixels();
+                        self.errors.clear();
+                        self.search.marks = Marks::default();
+                        self.zoom_burst = ZoomBurst::default();
+                        self.drag = Drag::None;
+                        self.rail_current = None;
+                    }
                     "zoomIn" | "zoomOut" | "zoomReset" => {
                         crate::perf::start(self.epoch, "zoom");
                         if matches!(name, "zoomIn" | "zoomOut") {
@@ -213,6 +291,7 @@ impl Reader {
         }
     }
     pub(super) fn wheel(&mut self, e: &Wheel) {
+        self.image_copy.dismiss();
         if matches!(self.drag, Drag::Resize { .. }) {
             return;
         }
@@ -242,6 +321,25 @@ impl Reader {
                 l.clamp()
             }
         }
+        if let Drag::Select { start, .. } = self.drag {
+            self.select_to(start, self.mouse);
+        }
+    }
+    fn edge_speed(&self, y: f32) -> f32 {
+        let Some(l) = &self.layout else { return 0. };
+        if y < 26. && l.y > 0. {
+            -(26. - y).min(48.)
+        } else if y > l.view.1 - 26. && l.y < l.max_y() {
+            (y - l.view.1 + 26.).min(48.)
+        } else {
+            0.
+        }
+    }
+    fn schedule_selection_scroll(&mut self) {
+        if !self.selection.scroll_timer && self.edge_speed(self.mouse.1) != 0. {
+            self.selection.scroll_timer = true;
+            self.cx.emit("selectionTimer", Value::Null);
+        }
     }
     pub(super) fn cursor(&self, p: Point) -> Cursor {
         if self.layout.is_none() {
@@ -267,6 +365,9 @@ impl Reader {
         ) {
             return Cursor::Default;
         }
+        if matches!(self.drag, Drag::Mark { .. }) {
+            return Cursor::Pointer;
+        }
         if p.0 < self.rail() {
             if p.0 >= self.rail() - RAIL_TRACK
                 && self.rail_bar().is_some_and(|bar| contains(bar.track, p))
@@ -276,6 +377,13 @@ impl Reader {
             return Cursor::Pointer;
         }
         if self.in_gutter(p) {
+            if matches!(self.drag, Drag::None)
+                && self
+                    .scroll_bar()
+                    .is_some_and(|bar| self.search.marks.hit(&bar, p).is_some())
+            {
+                return Cursor::Pointer;
+            }
             return Cursor::Default;
         }
         if self.alt_held && !matches!(self.drag, Drag::Select { .. }) {
@@ -302,6 +410,7 @@ impl Reader {
         }
         let url = if hover
             && self.show_link_preview
+            && !self.in_gutter(self.mouse)
             && let Some((page, at)) = self.page_point(self.mouse)
         {
             link_at(self.cache.links(page), at, self.web_links).and_then(|link| link.url.as_ref())
@@ -338,7 +447,13 @@ impl Reader {
         let rail = self.rail();
         match e.kind {
             PointerKind::Leave => {
-                self.mouse = (-1., -1.);
+                // Leave carries a sentinel. Captured moves keep reporting the
+                // real drag position even outside the viewport.
+                self.mouse = if matches!(self.drag, Drag::Select { .. }) {
+                    old
+                } else {
+                    (-1., -1.)
+                };
                 return true;
             }
             PointerKind::Cancel => {
@@ -347,10 +462,15 @@ impl Reader {
                 self.mouse = (-1., -1.);
             }
             PointerKind::Down => {
+                self.image_copy.dismiss();
                 self.drag = Drag::None;
                 if self.layout.is_none() {
                     if self.tabs.current().is_some() && contains(self.open_button(), pos) {
-                        self.cx.emit("pick", Value::Null)
+                        if self.can_retry_renderer() {
+                            self.restart_renderer(true);
+                        } else {
+                            self.cx.emit("pick", Value::Null)
+                        }
                     }
                     return true;
                 }
@@ -366,32 +486,33 @@ impl Reader {
                     return true;
                 }
                 if e.x < rail {
-                    if e.y < HEAD {
-                        self.sidebar.chapters = e.x >= rail * 0.5;
-                        self.rail_scroll = 0.;
-                        self.rail_current = None;
-                    } else if let Some(bar) = self.rail_bar()
+                    if let Some(bar) = self.rail_bar()
                         && contains(bar.track, pos)
                     {
                         self.drag = Drag::Rail(bar.grab(e.y));
                         self.drag_to(pos);
                     } else {
-                        let i = ((e.y - HEAD + self.rail_scroll) / self.row_height()) as usize;
-                        if self.sidebar.chapters {
-                            if let Some(&(p, _, _)) = self.outline.get(i) {
-                                self.jump(p)
-                            }
-                        } else {
-                            self.jump(i)
-                        }
+                        self.rail_click(e.x, e.y);
                     }
                     return true;
                 }
                 if let Some(bar) = self.scroll_bar()
                     && contains(bar.track, pos)
                 {
-                    self.drag = Drag::Scroll(bar.grab(e.y));
-                    self.drag_to(pos);
+                    let grab = bar.grab(e.y);
+                    if let Some(index) = self.search.marks.hit(&bar, pos) {
+                        // The active mark can run across the thumb. A click
+                        // commits on release, a drag keeps the original grab.
+                        self.drag = Drag::Mark {
+                            token: self.search.token,
+                            index,
+                            origin: pos,
+                            grab,
+                        };
+                    } else {
+                        self.drag = Drag::Scroll(grab);
+                        self.drag_to(pos);
+                    }
                 } else if let Some(bar) = self.horizontal_bar()
                     && contains(bar.track, pos)
                 {
@@ -401,6 +522,12 @@ impl Reader {
                     let hand = alt_pan(e.alt, e.ctrl);
                     if !hand {
                         self.clear_selection();
+                        if matches!(e.clicks, 2 | 3)
+                            && let Some((page, at)) = self.page_point(pos)
+                        {
+                            self.select_text_at(page, at, e.clicks == 3);
+                            return true;
+                        }
                     }
                     self.drag = Drag::document(pos, self.page_point(pos), hand);
                     if let Drag::Select { page, .. } = self.drag {
@@ -409,32 +536,49 @@ impl Reader {
                 }
             }
             PointerKind::Move => {
+                if let Drag::Mark { origin, grab, .. } = self.drag {
+                    if (e.y - origin.1).abs() < 3. {
+                        return false;
+                    }
+                    self.drag = Drag::Scroll(grab);
+                }
                 if matches!(self.drag, Drag::None) {
                     return self.layout.is_none()
                         || (rail > 0.
                             && (old.0 <= rail + SPLITTER_OUTER || e.x <= rail + SPLITTER_OUTER))
                         || self.gutter_axes(old) != self.gutter_axes(pos);
                 }
-                if let Drag::Select {
-                    page,
-                    start,
-                    origin,
-                } = self.drag
-                {
+                if let Drag::Select { start, origin, .. } = self.drag {
                     if !self.selection.started()
                         && (origin.0 - e.x).abs() + (origin.1 - e.y).abs() < 3.
                     {
                         return false;
                     }
-                    if let Some(l) = &self.layout {
-                        return self.select_to(start, l.at(page, (e.x - rail, e.y)));
-                    }
+                    self.schedule_selection_scroll();
+                    return self.select_to(start, pos);
                 }
                 self.drag_to(pos);
                 // No redraw while the pointer keeps travelling past a width limit.
                 return !matches!(self.drag, Drag::Resize { .. }) || self.rail() != rail;
             }
             PointerKind::Up => {
+                if let Drag::Mark {
+                    token,
+                    index,
+                    origin,
+                    ..
+                } = self.drag
+                {
+                    self.drag = Drag::None;
+                    if (e.y - origin.1).abs() < 3.
+                        && self
+                            .scroll_bar()
+                            .is_some_and(|bar| contains(bar.track, pos))
+                    {
+                        self.jump_to_mark(token, index);
+                    }
+                    return true;
+                }
                 if let Drag::Resize { grab, .. } = self.drag {
                     let width = rail_width(e.x - grab, self.size.0);
                     self.cancel_resize();
@@ -469,8 +613,8 @@ impl Reader {
                         } else {
                             self.send(Request::Link { page, at: start })
                         }
-                    } else if let Some(l) = &self.layout {
-                        self.select_to(start, l.at(page, (e.x - rail, e.y)));
+                    } else {
+                        self.select_to(start, pos);
                     }
                 }
                 self.drag = Drag::None;
@@ -601,6 +745,57 @@ mod tests {
 
     #[test]
     #[ignore = "Local PDFium and scripts/make-sample.py"]
+    fn rotation_maps_pdfium_tiles_and_link_hits_even_on_pre_rotated_pages() {
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let engine = crate::pdfium::Engine::new().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/samples/web-links.pdf");
+        let doc = engine.open(&path, None).unwrap();
+        for page in [0, 1] {
+            let links = doc.text_links(page);
+            let link = links.iter().find(|l| l.url.is_some()).unwrap();
+            for rotation in 0..4 {
+                let mut layout = Layout::oriented(1, doc.size(page).unwrap(), rotation);
+                layout.resize((1200., 1200.));
+                let (w, h) = layout.pages[0];
+                let (x, y, a, b) = layout.display_rect(link.bounds);
+                let tile = (
+                    (x * w) as u32,
+                    (y * h) as u32,
+                    (a * w) as u32,
+                    (b * h) as u32,
+                );
+                let pixels = doc
+                    .render_cancellable(
+                        page,
+                        (w as u32, h as u32),
+                        tile,
+                        rotation,
+                        &AtomicBool::new(false),
+                        None,
+                    )
+                    .unwrap();
+                let ink = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[2] < 220)
+                    .count();
+                assert!(
+                    ink > 30,
+                    "page {page} rotation {rotation} tile {tile:?} ink {ink}"
+                );
+                let (left, top, width, height) = layout.rect(0);
+                let xy = (left + width * (x + a * 0.5), top + height * (y + b * 0.5));
+                assert_eq!(
+                    web_target(&links, layout.at(0, xy)),
+                    link.url.as_ref().map(|u| u.as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Local PDFium and scripts/make-sample.py"]
     fn explicit_web_links_take_priority_over_detected_text() {
         let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
         let engine = crate::pdfium::Engine::new().unwrap();
@@ -611,6 +806,7 @@ mod tests {
             0,
             (612, 792),
             (0, 0, 612, 792),
+            0,
             &AtomicBool::new(false),
             Some(&mut links),
         )
@@ -645,6 +841,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Local PDFium and scripts/make-sample.py"]
+    fn mail_links_use_exact_source_rectangles_and_obey_privacy() {
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let engine = crate::pdfium::Engine::new().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/samples/web-links.pdf");
+        let doc = engine.open(&path, None).unwrap();
+        let mut links = vec![];
+        doc.render_cancellable(
+            2,
+            (612, 792),
+            (0, 0, 612, 792),
+            0,
+            &AtomicBool::new(false),
+            Some(&mut links),
+        )
+        .unwrap();
+        links.extend(doc.text_links(2));
+        assert_eq!(
+            web_target(&links, (0.22, 0.137)),
+            Some("mailto:help@example.org?subject=PDF")
+        );
+        assert_eq!(
+            web_target(&links, (0.22, 0.238)),
+            Some("mailto:team+docs@example.org")
+        );
+        assert_eq!(web_target(&links, (0.13, 0.238)), None);
+        assert_eq!(web_target(&links, (0.22, 0.339)), None);
+        assert!(link_at(&links, (0.22, 0.238), false).is_none());
+    }
+
+    #[test]
     #[ignore = "Optional local Santak G7 manual, page 5"]
     fn santak_manual_uri_works_across_the_entire_line() {
         let Some(path) = std::env::var_os("LEAF_TEST_SANTAK") else {
@@ -658,6 +885,7 @@ mod tests {
             4,
             (1488, 2112),
             (200, 250, 400, 200),
+            0,
             &AtomicBool::new(false),
             Some(&mut links),
         )
@@ -690,6 +918,7 @@ mod tests {
             3,
             (1119, 1583),
             (30, 600, 400, 256),
+            0,
             &AtomicBool::new(false),
             Some(&mut links),
         )

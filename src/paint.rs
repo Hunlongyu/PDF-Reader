@@ -37,7 +37,11 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
 
 // Only a small fixed set of font sizes and alignments is requested by the
 // reader. DirectWrite formats are independent of the D2D target and DPI.
-pub type TextFormats = HashMap<u32, IDWriteTextFormat>;
+#[derive(Default)]
+pub struct TextFormats {
+    factory: Option<IDWriteFactory>,
+    formats: HashMap<u32, IDWriteTextFormat>,
+}
 
 pub struct Canvas<'a> {
     dc: Dc,
@@ -66,6 +70,27 @@ impl<'a> Canvas<'a> {
     }
     pub fn fill(&self, r: Rect, c: u32) {
         self.tint(r, c, 1.)
+    }
+    pub fn chevron(&self, (x, y): Point, folded: bool, ink: u32) {
+        let point = windows_numerics::Vector2::new;
+        let (a, b, c) = if folded {
+            (
+                point(x - 2., y - 4.),
+                point(x + 2., y),
+                point(x - 2., y + 4.),
+            )
+        } else {
+            (
+                point(x - 4., y - 2.),
+                point(x, y + 2.),
+                point(x + 4., y - 2.),
+            )
+        };
+        unsafe {
+            self.brush.SetColor(&color(ink, 1.));
+            self.dc.DrawLine(a, b, &self.brush, 1.6, None);
+            self.dc.DrawLine(b, c, &self.brush, 1.6, None);
+        }
     }
     pub fn tint(&self, r: Rect, c: u32, a: f32) {
         unsafe {
@@ -96,12 +121,40 @@ impl<'a> Canvas<'a> {
         unsafe { self.dc.PopAxisAlignedClip() }
     }
     pub fn text(&mut self, s: &str, r: Rect, c: u32, size: u32, center: bool) {
+        self.draw_label(s, r, c, size, center, None);
+    }
+
+    pub fn excerpt(&mut self, s: &str, r: Rect, c: u32, start: u32, len: u32) {
+        let emphasis = DWRITE_TEXT_RANGE {
+            startPosition: start,
+            length: len,
+        };
+        self.draw_label(
+            s,
+            r,
+            c,
+            crate::typography::BODY as u32,
+            false,
+            Some(emphasis),
+        );
+    }
+
+    fn draw_label(
+        &mut self,
+        s: &str,
+        r: Rect,
+        c: u32,
+        size: u32,
+        center: bool,
+        emphasis: Option<DWRITE_TEXT_RANGE>,
+    ) {
         let key = size * 2 + center as u32;
-        let f = self.types.entry(key).or_insert_with(|| {
+        let factory = self.types.factory.get_or_insert_with(|| unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite")
+        });
+        let f = self.types.formats.entry(key).or_insert_with(|| {
             // DirectWrite and these fonts are available on the Windows NSH backend.
             unsafe {
-                let factory: IDWriteFactory =
-                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite");
                 let f = factory
                     .CreateTextFormat(
                         &*crate::typography::MESSAGE_FONT,
@@ -137,6 +190,22 @@ impl<'a> Canvas<'a> {
         self.label.extend(s.encode_utf16());
         unsafe {
             self.brush.SetColor(&color(c, 1.));
+            if let Some(mut span) = emphasis
+                && span.startPosition < self.label.len() as u32
+                && let Ok(layout) = factory.CreateTextLayout(&self.label, &*f, r.2, r.3)
+            {
+                span.length = span
+                    .length
+                    .min(self.label.len() as u32 - span.startPosition);
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, span);
+                self.dc.DrawTextLayout(
+                    windows_numerics::Vector2::new(r.0, r.1),
+                    &layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                return;
+            }
             self.dc.DrawText(
                 &self.label,
                 &*f,
@@ -252,6 +321,12 @@ impl Cache {
     }
     pub fn links(&self, page: usize) -> &[PageLink] {
         self.links.get(&page).map_or(&[], Vec::as_slice)
+    }
+    // Link rectangles remain in document space. Discard every old bitmap,
+    // including previews, so it cannot be stretched into the new orientation.
+    pub fn clear_pixels(&mut self) {
+        self.retired += self.items.keys().map(Tile::bytes).sum::<u64>();
+        self.items.clear();
     }
     // Frame stamps start at 1. Reuse just the last visible images as a
     // temporary preview during refresh, never as render or link cache hits.
@@ -434,6 +509,7 @@ mod tests {
         let viewport = (150., 0., 1000., 700.);
         let missing = |page: Rect| {
             let tile = Tile {
+                rotation: 0,
                 page: 0,
                 full: (2000, 3000),
                 region: (0, 0, 1536, 1024),
@@ -467,6 +543,7 @@ mod tests {
     #[test]
     fn trim_prefers_recent_images_and_never_evicts_this_frame() {
         let tile = |page| Tile {
+            rotation: 0,
             page,
             full: (100, 100),
             region: (0, 0, 100, 100),

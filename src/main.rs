@@ -6,6 +6,7 @@ mod paint;
 mod pdfium;
 mod perf;
 mod protocol;
+mod renderer;
 mod shell;
 mod typography;
 mod update;
@@ -14,6 +15,9 @@ mod web_url;
 mod worker;
 
 fn main() -> std::process::ExitCode {
+    if renderer::is_child() {
+        return renderer::serve();
+    }
     perf::init();
     shell::run()
 }

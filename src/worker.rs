@@ -2,7 +2,7 @@
 mod source;
 use crate::{
     pdfium::{Document, Engine},
-    protocol::{Event, PdfError, Point, ReadRange, Reply, Request, Tile},
+    protocol::{Event, PageMatches, Part, PdfError, Point, ReadRange, Reply, Request, Tile},
 };
 use source::Watch;
 use std::{
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn start(redraw: impl Fn() + Send + 'static) -> (Sender<Request>, Receiver<Reply>) {
+pub(super) fn start(redraw: impl Fn() + Send + 'static) -> (Sender<Request>, Receiver<Reply>) {
     let (tx, requests) = mpsc::channel();
     let (results, rx) = mpsc::sync_channel(2);
     std::thread::spawn(move || while run(&requests, &results, &redraw).is_some() {});
@@ -73,6 +73,13 @@ fn run(
             }
         };
         match request {
+            Request::Ping => publish(
+                Reply {
+                    epoch: 0,
+                    event: Event::Pong,
+                },
+                active.as_ref(),
+            )?,
             Request::Open {
                 epoch,
                 path,
@@ -102,6 +109,41 @@ fn run(
                 }
             }
             _ if awaiting_resume => continue,
+            Request::ImageAt {
+                token,
+                page,
+                at,
+                copy,
+            } => {
+                if let Some(session) = &active {
+                    let event = Event::ImageAt {
+                        token,
+                        result: session.doc.image_at(page, at, copy),
+                    };
+                    publish(
+                        Reply {
+                            epoch: session.epoch,
+                            event,
+                        },
+                        Some(session),
+                    )?;
+                }
+            }
+            Request::Properties { token, page } => {
+                if let Some(session) = &active {
+                    let event = Event::Properties {
+                        token,
+                        data: Box::new(session.doc.properties(page)),
+                    };
+                    publish(
+                        Reply {
+                            epoch: session.epoch,
+                            event,
+                        },
+                        Some(session),
+                    )?;
+                }
+            }
             Request::Refresh { page, password } => {
                 let Some(old) = &mut active else { continue };
                 if !old.watch.still_current() {
@@ -168,9 +210,58 @@ enum Step {
 
 struct Search {
     query: String,
+    options: crate::protocol::FindOptions,
     token: u64,
     next: usize,
     remaining: usize,
+    batch: SearchBatch,
+    no_text: bool,
+}
+
+// Keep the first hit immediate. A dense search would otherwise block on the
+// two-slot image channel and wake the renderer once for every matching page.
+#[derive(Default)]
+struct SearchBatch {
+    pages: Vec<(usize, PageMatches)>,
+    rects: usize,
+    sent: Option<Instant>,
+}
+
+impl SearchBatch {
+    const INTERVAL: Duration = Duration::from_millis(16);
+    const PAGES: usize = 16;
+    const RECTS: usize = 1024;
+
+    fn ready(&self, now: Instant, last: bool) -> bool {
+        !self.pages.is_empty()
+            && (last
+                || self.pages.len() >= Self::PAGES
+                || self.rects >= Self::RECTS
+                || self
+                    .sent
+                    .is_none_or(|t| now.duration_since(t) >= Self::INTERVAL))
+    }
+
+    fn take(&mut self, now: Instant) -> Vec<(usize, PageMatches)> {
+        self.sent = Some(now);
+        self.rects = 0;
+        std::mem::take(&mut self.pages)
+    }
+
+    fn push(
+        &mut self,
+        page: usize,
+        matches: PageMatches,
+        now: Instant,
+    ) -> Option<Vec<(usize, PageMatches)>> {
+        // Never split the rectangles of a page. Even a single page above
+        // the batch limit travels alone and is capped by PDFium's MAX_RECTS.
+        let previous = (!self.pages.is_empty() && self.rects + matches.rects.len() > Self::RECTS)
+            .then(|| self.take(now));
+        self.rects += matches.rects.len();
+        self.pages.push((page, matches));
+        previous
+    }
 }
 
 // Ready initializes the entire layout to the restored page's size. Only
@@ -221,11 +312,16 @@ struct Session<'a> {
     epoch: u64,
     renders: VecDeque<(Tile, Arc<AtomicBool>, bool)>,
     selection_boxes: Option<usize>,
-    read_range: Option<ReadRange>,
+    read_range: Option<(ReadRange, String, usize)>,
+    yield_copy: bool,
+    word: Option<(u64, usize, Point, bool)>,
+    end_boxes: Option<usize>,
+    parts: VecDeque<(u64, usize, Part)>,
     selection: Option<(u64, usize, Point, Point)>,
     link: Option<(usize, Point)>,
     text_links: VecDeque<usize>,
     search: Option<Search>,
+    previews: Option<crate::protocol::PreviewRequest>,
     searched_last: bool,
     wait_until: Option<Instant>,
     need_outline: bool,
@@ -262,10 +358,15 @@ impl<'a> Session<'a> {
             renders: VecDeque::new(),
             selection_boxes: None,
             read_range: None,
+            yield_copy: false,
+            word: None,
+            end_boxes: None,
+            parts: VecDeque::new(),
             selection: None,
             link: None,
             text_links: VecDeque::new(),
             search: None,
+            previews: None,
             searched_last: false,
             // A cached tab may not need a render request at all.
             wait_until: Some(Instant::now() + Duration::from_millis(200)),
@@ -299,21 +400,54 @@ impl<'a> Session<'a> {
             }
             Request::Find {
                 query,
+                options,
                 token,
                 start,
             } => {
+                self.previews = None;
                 let count = self.doc.len();
                 let invalid = query.len() > 16 * 1024 || query.contains('\0');
                 self.search = Some(Search {
                     query,
+                    options,
                     token,
                     next: start.min(count - 1),
                     remaining: if invalid { 0 } else { count },
+                    batch: SearchBatch::default(),
+                    no_text: !invalid,
                 });
                 self.searched_last = false;
             }
+            Request::Previews(req) => self.previews = Some(req),
             Request::SelectionBoxes { page } => self.selection_boxes = Some(page),
-            Request::ReadRange(range) => self.read_range = Some(range),
+            Request::ReadRange(range) => {
+                self.read_range = Some((range, String::new(), 0));
+                self.yield_copy = false;
+            }
+            Request::CancelSelection => {
+                // Keep the anchor map request: a new gesture on the same page
+                // can be waiting for it already.
+                self.read_range = None;
+                self.parts.clear();
+                self.end_boxes = None;
+                self.word = None;
+                self.selection = None;
+            }
+            Request::Word {
+                token,
+                page,
+                at,
+                paragraph,
+            } => self.word = Some((token, page, at, paragraph)),
+            Request::EndBoxes(page) => self.end_boxes = Some(page),
+            Request::Part { token, page, part } => {
+                self.parts.retain(|(t, p, _)| *t == token && *p != page);
+                if part == Part::Full {
+                    self.parts.push_back((token, page, part));
+                } else {
+                    self.parts.push_front((token, page, part));
+                }
+            }
             Request::Select {
                 token,
                 page,
@@ -326,7 +460,10 @@ impl<'a> Session<'a> {
                     self.text_links.push_back(page);
                 }
             }
-            Request::Open { .. }
+            Request::Ping
+            | Request::Open { .. }
+            | Request::ImageAt { .. }
+            | Request::Properties { .. }
             | Request::Refresh { .. }
             | Request::Resume { .. }
             | Request::Close => unreachable!(),
@@ -351,17 +488,71 @@ impl<'a> Session<'a> {
                 None => Step::Continue,
             };
         }
-        if let Some(range) = self.read_range.take() {
+        if let Some((token, page, at, paragraph)) = self.word.take() {
+            return reply(Event::Word {
+                token,
+                page,
+                result: self.doc.text_at(page, at, paragraph),
+            });
+        }
+        if !(std::mem::take(&mut self.yield_copy) && self.renders.iter().any(|(t, _, _)| !t.thumb))
+            && let Some((mut range, mut text, mut units)) = self.read_range.take()
+        {
+            // Yield to the request loop between pages, including empty scans.
+            let last = range.page == range.last_page;
+            let page_text = if last {
+                self.doc.copy_range(range.page, range.start, range.end)
+            } else {
+                self.doc.copy_page_range(range.page, range.start, None)
+            };
+            let result = page_text.and_then(|item| {
+                if !item.is_empty() {
+                    if !text.is_empty()
+                        && !text.ends_with(['\r', '\n'])
+                        && !item.starts_with(['\r', '\n'])
+                    {
+                        text.push_str("\r\n");
+                        units += 2;
+                    }
+                    units += item.encode_utf16().count();
+                    if units > crate::pdfium::MAX_COPY_CHARS {
+                        return Err("pdf.selection_limit".into());
+                    }
+                    text.push_str(&item);
+                }
+                Ok(())
+            });
+            if result.is_ok() && !last {
+                range.start = 0;
+                range.page += 1;
+                self.read_range = Some((range, text, units));
+                self.yield_copy = true;
+                return Step::Continue;
+            }
             return reply(Event::RangeText {
                 token: range.token,
                 action: range.action,
-                result: self.doc.copy_range(range.page, range.start, range.end),
+                result: result.map(|_| text),
             });
         }
         if let Some(page) = self.selection_boxes.take() {
             return reply(Event::SelectionBoxes {
                 page,
                 result: self.doc.selection_boxes(page),
+            });
+        }
+        if let Some(page) = self.end_boxes.take() {
+            return reply(Event::EndBoxes {
+                page,
+                result: self.doc.selection_boxes(page),
+            });
+        }
+        if let Some((token, page, part)) = self.parts.pop_front() {
+            return reply(Event::Part {
+                token,
+                page,
+                part,
+                result: self.doc.highlight_part(page, part),
             });
         }
         if let Some((token, page, from, to)) = self.selection.take() {
@@ -386,6 +577,7 @@ impl<'a> Session<'a> {
                 tile.page,
                 tile.full,
                 tile.region,
+                tile.rotation,
                 &cancel,
                 links.as_mut(),
             );
@@ -413,24 +605,54 @@ impl<'a> Session<'a> {
                 reply(Event::TextLinks { page, links })
             };
         }
+        if let Some(req) = self.previews.take() {
+            let lines = self
+                .doc
+                .previews(req.page, &req.starts)
+                .unwrap_or_else(|_| vec![Default::default(); req.starts.len()]);
+            return reply(Event::Previews {
+                token: req.token,
+                first: req.first,
+                lines,
+            });
+        }
         // Interleave metadata with long searches. Each new query starts at
-        // the current page and wraps exactly once, without collecting results.
+        // the current page and wraps exactly once. Yield to the request loop
+        // after every page, including while collecting a partial batch.
         let count = self.doc.len();
         if let Some(search) = &mut self.search {
             let token = search.token;
+            // Check between pages, including empty pages, before SearchDone.
+            if search.batch.ready(now, search.remaining == 0) {
+                return reply(Event::Found {
+                    token,
+                    pages: search.batch.take(now),
+                });
+            }
             if search.remaining == 0 {
+                let no_text = search.no_text;
                 self.search = None;
-                return reply(Event::SearchDone(token));
+                return reply(if no_text {
+                    Event::NoText(token)
+                } else {
+                    Event::SearchDone(token)
+                });
             }
             if !self.searched_last || (!self.need_outline && self.size_scan.next == count) {
                 let page = search.next;
                 search.next = (page + 1) % count;
                 search.remaining -= 1;
                 self.searched_last = true;
-                if let Ok(rects) = self.doc.search(page, &search.query)
-                    && !rects.is_empty()
+                let Ok(matches) = self.doc.find(page, &search.query, search.options) else {
+                    // A failed extraction is not evidence of an image-only document.
+                    search.no_text = false;
+                    return Step::Continue;
+                };
+                search.no_text &= !matches.has_text;
+                if !matches.groups.is_empty()
+                    && let Some(pages) = search.batch.push(page, matches, Instant::now())
                 {
-                    return reply(Event::Found { token, page, rects });
+                    return reply(Event::Found { token, pages });
                 }
                 return Step::Continue;
             }
@@ -465,6 +687,66 @@ mod tests {
     use crate::protocol::SelectionAction;
     use std::path::Path;
 
+    fn page_matches(n: usize) -> PageMatches {
+        PageMatches {
+            has_text: true,
+            rects: vec![(0.1, 0.2, 0.1, 0.02); n],
+            groups: (0..n).map(|i| (i as i32, i + 1)).collect(),
+        }
+    }
+
+    #[test]
+    fn search_batch_sends_first_hit_then_flushes_by_time_or_end_even_on_empty_pages() {
+        let now = Instant::now();
+        let mut batch = SearchBatch::default();
+        assert!(!batch.ready(now, true));
+        assert!(batch.push(8, page_matches(1), now).is_none());
+        assert!(batch.ready(now, false));
+        assert_eq!(batch.take(now)[0].0, 8);
+
+        assert!(batch.push(9, page_matches(2), now).is_none());
+        assert!(batch.push(0, page_matches(3), now).is_none());
+        assert!(!batch.ready(now, false));
+        let later = now + SearchBatch::INTERVAL;
+        assert!(batch.ready(later, false));
+        let pages = batch.take(later);
+        assert_eq!((pages[0].0, pages[1].0), (9, 0));
+        assert_eq!(batch.rects, 0);
+
+        assert!(batch.push(1, page_matches(1), later).is_none());
+        assert!(!batch.ready(later, false));
+        assert!(batch.ready(later, true));
+        assert_eq!(batch.take(later).len(), 1);
+        assert!(!batch.ready(later, true));
+    }
+
+    #[test]
+    fn search_batch_bounds_dense_replies_without_splitting_pages() {
+        let now = Instant::now();
+        let mut batch = SearchBatch {
+            sent: Some(now),
+            ..Default::default()
+        };
+        for page in 0..SearchBatch::PAGES {
+            assert!(!batch.ready(now, false));
+            assert!(batch.push(page, page_matches(1), now).is_none());
+        }
+        assert!(batch.ready(now, false));
+        assert_eq!(batch.take(now).len(), SearchBatch::PAGES);
+        let limit = SearchBatch::RECTS;
+        assert!(batch.push(18, page_matches(limit), now).is_none());
+        assert!(batch.ready(now, false));
+        assert_eq!(batch.take(now)[0].1.groups.len(), limit);
+
+        assert!(batch.push(19, page_matches(1), now).is_none());
+        let earlier = batch.push(20, page_matches(limit + 1), now).unwrap();
+        assert_eq!((earlier.len(), earlier[0].0), (1, 19));
+        assert!(batch.ready(now, false));
+        let dense = batch.take(now);
+        assert_eq!((dense.len(), dense[0].0), (1, 20));
+        assert_eq!(dense[0].1.groups.len(), limit + 1);
+    }
+
     #[test]
     #[ignore = "Requires PDFium and the generated sample"]
     fn auto_refresh_keeps_the_old_session_until_a_readable_replacement() {
@@ -492,6 +774,7 @@ mod tests {
         let cancel = |token| {
             tx.send(Request::Find {
                 query: String::new(),
+                options: Default::default(),
                 token,
                 start: 0,
             })
@@ -646,12 +929,14 @@ mod tests {
         }
 
         let visible = Tile {
+            rotation: 0,
             page: 2,
             full: (612, 792),
             region: (0, 0, 612, 792),
             thumb: false,
         };
         let thumb = Tile {
+            rotation: 0,
             page: 0,
             full: (102, 132),
             region: (0, 0, 102, 132),
@@ -700,10 +985,22 @@ mod tests {
             panic!("missing outline")
         };
         assert_eq!(outline.len(), 5);
-        assert_eq!(outline[0], (0, "从等高线读懂山谷".into(), 0));
+        assert_eq!(outline[0], (Some(0), "从等高线读懂山谷".into(), 0));
+        send(Request::Properties { token: 7, page: 2 });
+        let Event::Properties { token: 7, data } = next(1) else {
+            panic!("missing document properties")
+        };
+        assert_eq!(data.bytes, path.metadata().unwrap().len());
+        assert_eq!(data.title, "自然地理读本 · 山地与水系");
+        assert_eq!(data.author, "Glyphly");
+        assert_eq!((data.page, data.count), (2, 5));
+        assert_eq!(data.size, Some((612., 792.)));
+        assert!(data.version.is_some());
+        assert!(data.created.starts_with("D:"));
         let find = |token, query: &str| {
             send(Request::Find {
                 query: query.into(),
+                options: Default::default(),
                 token,
                 start: 2,
             })
@@ -717,28 +1014,36 @@ mod tests {
         find(10, "FIELD");
         assert!(matches!(
             next(1),
-            Event::Found {
-                token: 10,
-                page: 2,
-                ..
-            }
+            Event::Found { token: 10, pages } if pages.len() == 1 && pages[0].0 == 2
         ));
         // Replacing a query after the first hit must interrupt the old scan.
         find(11, "等高线");
         let mut title = None;
-        for (expected, n) in [(2, 2), (3, 1), (0, 3)] {
-            let Event::Found { token, page, rects } = next(1) else {
-                panic!("missing match")
-            };
-            assert_eq!((token, page, rects.len()), (11, expected, n));
-            for &(x, y, w, h) in &rects {
+        let mut found = Vec::new();
+        loop {
+            match next(1) {
+                Event::Found { token: 11, pages } => {
+                    assert!(!pages.is_empty());
+                    if found.is_empty() {
+                        assert_eq!(pages.len(), 1);
+                    }
+                    found.extend(pages);
+                }
+                Event::SearchDone(11) => break,
+                _ => panic!("unexpected search reply"),
+            }
+        }
+        assert_eq!(found.len(), 3);
+        for ((page, matches), (expected, n)) in found.into_iter().zip([(2, 2), (3, 1), (0, 3)]) {
+            assert_eq!(matches.groups.len(), n);
+            assert_eq!((page, matches.rects.len()), (expected, n));
+            for &(x, y, w, h) in &matches.rects {
                 assert!(x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= 1. && y + h <= 1.);
             }
             if page == 0 {
-                title = Some(rects[0]);
+                title = Some(matches.rects[0]);
             }
         }
-        assert!(matches!(next(1), Event::SearchDone(11)));
         let (x, y, w, h) = title.unwrap();
         // Before an ordinary render, prepare only the last requested page.
         // Use the search result to find character indices, including the
@@ -767,6 +1072,7 @@ mod tests {
                 token,
                 action,
                 page: 0,
+                last_page: 0,
                 start,
                 end,
             }));
@@ -783,6 +1089,32 @@ mod tests {
             assert_eq!(result.unwrap(), expected);
         }
         expect_image(visible, &queued);
+        send(Request::ReadRange(ReadRange {
+            token: 22,
+            action: SelectionAction::Copy,
+            page: 0,
+            start,
+            last_page: 4,
+            end: 0,
+        }));
+        let Event::RangeText { result, .. } = next(1) else {
+            panic!("missing cross-page text")
+        };
+        let content = result.unwrap();
+        assert!(content.starts_with("等高线"));
+        let second = content.find("RIDGES AND SADDLES").unwrap();
+        let third = content.find("FOLLOW THE STREAM").unwrap();
+        let fourth = content.find("ELEVATION PROFILE").unwrap();
+        assert!(second < third && third < fourth);
+        send(Request::Part {
+            token: 22,
+            page: 2,
+            part: Part::Full,
+        });
+        let Event::Part { result, .. } = next(1) else {
+            panic!("missing interior highlights")
+        };
+        assert!(!result.unwrap().1.is_empty());
         for token in [12, 13] {
             send(Request::Select {
                 token,
@@ -807,6 +1139,7 @@ mod tests {
         assert!(matches!(next(1), Event::Jump(1)));
 
         let scan = Tile {
+            rotation: 0,
             page: 4,
             full: (4896, 6336),
             region: (2200, 2400, 512, 512),

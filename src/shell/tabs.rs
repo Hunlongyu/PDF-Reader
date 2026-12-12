@@ -17,6 +17,7 @@ impl Ui {
             return;
         }
         self.settings.set(false);
+        self.tab_context.set(None);
         self.reveal.set(true);
         self.tab_menu.set(!self.tab_menu.get());
     }
@@ -69,11 +70,11 @@ fn label_for(name: &str) -> &str {
 pub(super) fn tab_hint(name: String) -> View {
     view()
         .bg(TIP)
-        .rounded(px(10.))
+        .rounded(px(popup::RADIUS))
         .max_w(px(344.))
         .px(px(13.))
         .py(px(10.))
-        .shadow_lg()
+        .shadow_md()
         .child(
             text(name)
                 .number_of_lines(3)
@@ -152,6 +153,7 @@ fn tab(
             }
         })
         .bg(move || if dragging.get() { CHROME } else { CLEAR })
+        .on_context_menu(move |e: &ContextMenuEvent| tab_context::open(ui, i, e.page_position))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(Some(i)))
         .on_mouse_leave(move |_: &MouseEvent| {
             if hovered.get_untracked() == Some(i) {
@@ -174,7 +176,9 @@ fn tab(
                 .bg(move || {
                     if dragging.get() {
                         BAR
-                    } else if ui.tab_drag.get().is_none() && hovered.get() == Some(i) {
+                    } else if ui.tab_drag.get().is_none()
+                        && (hovered.get() == Some(i) || tab_context::targets(ui, i))
+                    {
                         STRIP_HOVER
                     } else {
                         CLEAR
@@ -197,6 +201,8 @@ fn tab(
                     .bg(move || {
                         if ui.tab_drag.get().is_some()
                             || hovered.get().is_some_and(|j| j == i || j == i + 1)
+                            || tab_context::targets(ui, i)
+                            || tab_context::targets(ui, i + 1)
                         {
                             CLEAR
                         } else {

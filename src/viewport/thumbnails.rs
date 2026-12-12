@@ -48,6 +48,11 @@ impl ThumbSlot {
     }
 }
 
+pub(super) fn row_visible(index: usize, row: f32, scroll: f32, view: f32) -> bool {
+    let top = index as f32 * row;
+    top >= scroll - 0.5 && top + row.min(view) <= scroll + view + 0.5
+}
+
 /// Keep a manually browsed list anchored to its first visible row. Follow
 /// the selected page on navigation or if it was in view before resizing.
 pub(super) fn scroll_offset(
@@ -60,8 +65,7 @@ pub(super) fn scroll_offset(
 ) -> f32 {
     let top = selected as f32 * row;
     let resized = old_row > 0. && old_row != row;
-    let old_top = selected as f32 * old_row;
-    let was_visible = old_top >= scroll - 0.5 && old_top + old_row.min(view) <= scroll + view + 0.5;
+    let was_visible = row_visible(selected, old_row, scroll, view);
     let offset = if resized {
         scroll / old_row * row
     } else {

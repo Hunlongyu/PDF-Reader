@@ -18,7 +18,7 @@ fn build_config_is_consistent_with_this_binary() {
         assert!(config.manifest_url().starts_with("https://"));
         assert!(page().is_some());
     } else {
-        assert_eq!(check(), Err(Status::Unconfigured));
+        assert_eq!(check(&Transfer::default()), Err(Status::Unconfigured));
     }
     assert_eq!(PAGE, page());
 }
@@ -55,20 +55,39 @@ fn signature_identity_platform_and_version_must_all_match() {
         signed(&valid).unwrap().unwrap().url,
         "https://updates.invalid/Glyphly.zip"
     );
-    assert_eq!(offer(&config, &valid, None), Err(Status::Failed));
+    assert_eq!(offer(&config, &valid, None), Err(Status::Invalid));
     assert_eq!(
         offer(&config, &valid, Some(b"bad signature")),
-        Err(Status::Failed)
+        Err(Status::Invalid)
     );
     assert_eq!(
         signed(&make("unrelated", "0.1.31", target)),
-        Err(Status::Failed)
+        Err(Status::Invalid)
     );
     assert_eq!(
         signed(&make(APP_ID, "0.1.31", "windows-aarch64")),
-        Err(Status::Failed)
+        Err(Status::Invalid)
     );
     for older in ["0.1.29", "0.1.30"] {
         assert_eq!(signed(&make(APP_ID, older, target)), Ok(None));
     }
+}
+
+#[test]
+fn cancelled_jobs_cannot_report_progress_or_publish_a_stale_result() {
+    let old = Transfer::default();
+    old.received(1_048_576).unwrap();
+    assert_eq!(old.progress(Some(4_194_304)), "25%");
+    assert_eq!(old.progress(None), "1.0 MiB");
+    old.cancel();
+    let retry = Transfer::default();
+    assert!(old.received(4_194_304).is_err());
+    assert!(!old.active());
+    assert_eq!(old.progress(Some(4_194_304)), "25%");
+    assert!(retry.active());
+    assert_eq!(retry.progress(Some(1024)), "0%");
+    assert_eq!(
+        fetch("https://updates.invalid/", 10, &old),
+        Err(Status::Idle)
+    );
 }

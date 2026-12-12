@@ -1,7 +1,9 @@
 //! Reader-only PDFium bindings. Keep all engine and document objects on one
 //! worker thread. No function in this module takes ownership of a PDF file.
+mod images;
 mod links;
-use crate::protocol::{PageLink, PdfError};
+mod word;
+use crate::protocol::{DocumentProperties, PageLink, PageMatches, PdfError};
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -19,13 +21,14 @@ use std::{
 
 type Handle = *mut c_void;
 type Rect = (f32, f32, f32, f32);
+
 type Region = (u32, u32, u32, u32);
 const MAX_PIXELS: u32 = 16 * 1024 * 1024; // 64 MiB, including any overscan
 const MAX_SIDE: u32 = 1 << 20;
 const MAX_RECTS: usize = 8192;
 const MAX_PAGE_LINKS: usize = 2048;
 const MAX_SELECTION_BOXES: usize = 65_536; // At most 1 MiB of normalized geometry.
-const MAX_COPY_CHARS: usize = 1_000_000;
+pub(crate) const MAX_COPY_CHARS: usize = 1_000_000;
 const GRID: i32 = 1 << 20;
 const CANCELLED: &str = "pdf.cancelled";
 // Give the UI time to submit the next pair of tiles after a frame. Idle
@@ -153,6 +156,8 @@ pdfium_api! {
     fn FPDF_GetLastError() -> u32;
     fn FPDF_CloseDocument(Handle);
     fn FPDF_GetDocPermissions(Handle) -> u32;
+    fn FPDF_GetFileVersion(Handle, *mut i32) -> i32;
+    fn FPDF_GetMetaText(Handle, *const c_char, *mut c_void, u32) -> u32;
     fn FPDF_GetPageCount(Handle) -> i32;
     fn FPDF_GetPageSizeByIndexF(Handle, i32, *mut Size) -> i32;
     fn FPDF_LoadPage(Handle, i32) -> Handle;
@@ -160,7 +165,16 @@ pdfium_api! {
     fn FPDFPage_CountObjects(Handle) -> i32;
     fn FPDFPage_GetObject(Handle, i32) -> Handle;
     fn FPDFPageObj_GetType(Handle) -> i32;
+    fn FPDFPageObj_GetMatrix(Handle, *mut [f32; 6]) -> i32;
+    fn FPDFFormObj_CountObjects(Handle) -> i32;
+    fn FPDFFormObj_GetObject(Handle, u32) -> Handle;
     fn FPDFImageObj_GetImagePixelSize(Handle, *mut u32, *mut u32) -> i32;
+    fn FPDFImageObj_GetBitmap(Handle) -> Handle;
+    fn FPDFBitmap_GetBuffer(Handle) -> Handle;
+    fn FPDFBitmap_GetFormat(Handle) -> i32;
+    fn FPDFBitmap_GetWidth(Handle) -> i32;
+    fn FPDFBitmap_GetHeight(Handle) -> i32;
+    fn FPDFBitmap_GetStride(Handle) -> i32;
     fn FPDFBitmap_CreateEx(i32, i32, i32, Handle, i32) -> Handle;
     fn FPDFBitmap_Destroy(Handle);
     fn FPDF_RenderPageBitmap_Start(Handle, Handle, i32, i32, i32, i32, i32, i32, *mut Pause) -> i32;
@@ -174,6 +188,7 @@ pdfium_api! {
     fn FPDFText_GetLooseCharBox(Handle, i32, *mut FsRectF) -> i32;
     fn FPDFText_GetCharBox(Handle, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32;
     fn FPDFText_GetTextIndexFromCharIndex(Handle, i32) -> i32;
+    fn FPDFText_GetCharIndexFromTextIndex(Handle, i32) -> i32;
     fn FPDFText_FindStart(Handle, *const u16, u32, i32) -> Handle;
     fn FPDFText_FindClose(Handle);
     fn FPDFText_FindNext(Handle) -> i32;
@@ -324,6 +339,7 @@ impl Engine {
             tile_page: Cell::new(None),
             raw,
             _source: source,
+            bytes: length,
             count: count as usize,
             #[cfg(test)]
             loads: Cell::new(0),
@@ -355,6 +371,7 @@ pub struct Document<'a> {
     raw: Owned,
     // Both the callback descriptor and its file must outlive FPDF_CloseDocument.
     _source: Option<Box<Source>>,
+    bytes: u64,
     count: usize,
     #[cfg(test)]
     loads: Cell<usize>,
@@ -363,6 +380,39 @@ pub struct Document<'a> {
 impl Document<'_> {
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    pub fn properties(&self, page: usize) -> DocumentProperties {
+        let mut version = 0;
+        let ok = unsafe { (self.api.FPDF_GetFileVersion)(self.raw.0, &mut version) };
+        DocumentProperties {
+            bytes: self.bytes,
+            title: self.metadata(c"Title"),
+            author: self.metadata(c"Author"),
+            created: self.metadata(c"CreationDate"),
+            modified: self.metadata(c"ModDate"),
+            version: (ok != 0 && version > 0).then_some(version),
+            page,
+            count: self.count,
+            size: self.size(page).ok(),
+        }
+    }
+
+    fn metadata(&self, key: &std::ffi::CStr) -> String {
+        // PDFium reports bytes including the UTF-16 terminator. Ignore oversized
+        // fields rather than allocating an unbounded buffer for untrusted data.
+        let mut buf = [0u16; 2048];
+        let limit = std::mem::size_of_val(&buf) as u32;
+        let bytes = unsafe {
+            (self.api.FPDF_GetMetaText)(self.raw.0, key.as_ptr(), buf.as_mut_ptr().cast(), limit)
+        };
+        if bytes <= 2 || bytes > limit || !bytes.is_multiple_of(2) {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..bytes as usize / 2 - 1])
+            .replace(char::is_control, " ")
+            .trim()
+            .to_owned()
     }
 
     fn index(&self, index: usize) -> Result<i32, PdfError> {
@@ -415,7 +465,7 @@ impl Document<'_> {
         full: (u32, u32),
         region: Region,
     ) -> Result<Vec<u8>, PdfError> {
-        self.render_cancellable(index, full, region, &AtomicBool::new(false), None)
+        self.render_cancellable(index, full, region, 0, &AtomicBool::new(false), None)
     }
 
     pub fn render_cancellable(
@@ -423,6 +473,7 @@ impl Document<'_> {
         index: usize,
         full: (u32, u32),
         region: Region,
+        rotation: u8,
         cancel: &AtomicBool,
         links: Option<&mut Vec<PageLink>>,
     ) -> Result<Vec<u8>, PdfError> {
@@ -432,6 +483,7 @@ impl Document<'_> {
         let previous = self.tile_page.take();
         if w == 0
             || h == 0
+            || rotation > 3
             || full.0 > MAX_SIDE
             || full.1 > MAX_SIDE
             || w > full.0
@@ -462,7 +514,12 @@ impl Document<'_> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        let (left, top, width, height) = Self::expand_scan(full, region, largest_image);
+        let image = if rotation % 2 == 1 {
+            (largest_image.1, largest_image.0)
+        } else {
+            largest_image
+        };
+        let (left, top, width, height) = Self::expand_scan(full, region, image);
         let stride = width as usize * 4;
         let len = stride * height as usize;
         let mut data = Vec::new();
@@ -502,7 +559,7 @@ impl Document<'_> {
                 -(top as i32),
                 full.0 as i32,
                 full.1 as i32,
-                0,
+                i32::from(rotation),
                 ANNOT | LIMITED_IMAGE_CACHE,
                 &mut pause,
             );
@@ -663,29 +720,96 @@ impl Document<'_> {
         }
     }
 
+    #[cfg(test)]
     pub fn search(&self, index: usize, query: &str) -> Result<Vec<Rect>, PdfError> {
+        Ok(self.find(index, query, Default::default())?.rects)
+    }
+
+    pub fn find(
+        &self,
+        index: usize,
+        query: &str,
+        options: crate::protocol::FindOptions,
+    ) -> Result<PageMatches, PdfError> {
         if query.is_empty() {
-            return Ok(vec![]);
+            return Ok(PageMatches::default());
         }
         if query.len() > 16 * 1024 || query.contains('\0') {
             return Err("pdf.invalid_query".into());
         }
         let page = self.page(index)?;
         let text = self.text(&page)?;
+        // Reuse the text page already loaded by Find. No second scan or OCR.
+        match unsafe { (self.api.FPDFText_CountChars)(text.0) } {
+            0 => return Ok(PageMatches::default()),
+            n if n < 0 => return Err("pdf.extract_text".into()),
+            _ => {}
+        }
         let needle: Vec<_> = query.encode_utf16().chain([0]).collect();
         let api = self.api;
-        let raw = unsafe { (api.FPDFText_FindStart)(text.0, needle.as_ptr(), 0, 0) };
+        // FPDF_MATCHCASE and FPDF_MATCHWHOLEWORD are independent bits.
+        let flags = u32::from(options.match_case) | (u32::from(options.whole_word) << 1);
+        let raw = unsafe { (api.FPDFText_FindStart)(text.0, needle.as_ptr(), flags, 0) };
         let finder = Owned::new(raw, api.FPDFText_FindClose, "pdf.find")?;
-        let mut results = Vec::new();
+        let mut results = PageMatches {
+            has_text: true,
+            ..Default::default()
+        };
         for _ in 0..MAX_RECTS {
-            if results.len() == MAX_RECTS || unsafe { (api.FPDFText_FindNext)(finder.0) } == 0 {
+            if results.rects.len() == MAX_RECTS || unsafe { (api.FPDFText_FindNext)(finder.0) } == 0
+            {
                 break;
             }
             let start = unsafe { (api.FPDFText_GetSchResultIndex)(finder.0) };
             let len = unsafe { (api.FPDFText_GetSchCount)(finder.0) };
-            self.rects(page.0, text.0, start, len, &mut results);
+            let before = results.rects.len();
+            self.rects(page.0, text.0, start, len, &mut results.rects);
+            if results.rects.len() > before {
+                results.groups.push((start, results.rects.len()));
+            }
         }
         Ok(results)
+    }
+
+    /// Extract just the visible rows. Never retain the text of a whole PDF
+    /// or build a second index while running an ordinary Ctrl+F search.
+    pub fn previews(
+        &self,
+        index: usize,
+        starts: &[i32],
+    ) -> Result<Vec<crate::protocol::Preview>, PdfError> {
+        self.check_copy_permission()?;
+        let page = self.page(index)?;
+        let text = self.text(&page)?;
+        let count = unsafe { (self.api.FPDFText_CountChars)(text.0) }.max(0) as usize;
+        Ok(starts
+            .iter()
+            .map(|&start| {
+                let start = start.max(0) as usize;
+                let left = start.saturating_sub(5);
+                let right = (start + 52).min(count.saturating_sub(1));
+                let before = if start > 0 {
+                    self.range_text(text.0, left, start - 1).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                // Drop the tail of the preceding line or sentence. Keep
+                // the hit's actual offset even if a nearby word repeats.
+                let before = before
+                    .rsplit(['\n', '\r', '。', '！', '？'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches(|c: char| c.is_whitespace() || "，、；：•".contains(c));
+                let mut line = before.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !line.is_empty() && before.ends_with(char::is_whitespace) {
+                    line.push(' ');
+                }
+                let offset = line.encode_utf16().count() as u32;
+                let fragment = self.range_text(text.0, start, right).unwrap_or_default();
+                line.push_str(&fragment.split_whitespace().collect::<Vec<_>>().join(" "));
+                crate::protocol::Preview { text: line, offset }
+            })
+            .collect())
     }
 
     fn check_copy_permission(&self) -> Result<(), PdfError> {
@@ -738,10 +862,69 @@ impl Document<'_> {
 
     /// Inclusive indices in the same character array as selection_boxes.
     pub fn copy_range(&self, index: usize, start: usize, end: usize) -> Result<String, PdfError> {
+        self.copy_page_range(index, start, Some(end))
+    }
+
+    pub fn copy_page_range(
+        &self,
+        index: usize,
+        start: usize,
+        end: Option<usize>,
+    ) -> Result<String, PdfError> {
         self.check_copy_permission()?;
         let page = self.page(index)?;
         let text = self.text(&page)?;
-        self.range_text(text.0, start, end)
+        let count = unsafe { (self.api.FPDFText_CountChars)(text.0) };
+        if count < 0 {
+            return Err("pdf.read_text".into());
+        }
+        if count == 0 {
+            return Ok(String::new());
+        }
+        self.range_text(text.0, start, end.unwrap_or(count as usize - 1))
+    }
+
+    /// No character map or text crosses the thread boundary for interior pages.
+    pub fn highlight_part(
+        &self,
+        index: usize,
+        part: crate::protocol::Part,
+    ) -> Result<(usize, Vec<Rect>), PdfError> {
+        self.check_copy_permission()?;
+        let page = self.page(index)?;
+        let text = self.text(&page)?;
+        let count = unsafe { (self.api.FPDFText_CountChars)(text.0) };
+        if count <= 0 {
+            return Ok(Default::default());
+        }
+        let (pos, start, len) = match part {
+            crate::protocol::Part::Full => (0, 0, count),
+            crate::protocol::Part::Edge { at, first, anchor } => {
+                let Some((x, y)) = self.page_point(page.0, at) else {
+                    return Err("pdf.selection".into());
+                };
+                let hit = unsafe {
+                    (self.api.FPDFText_GetCharIndexAtPos)(
+                        text.0,
+                        x,
+                        y,
+                        if anchor { 6. } else { 30. },
+                        6.,
+                    )
+                };
+                if hit < 0 || hit >= count {
+                    return Err("pdf.selection".into());
+                }
+                if first {
+                    (hit, hit, count - hit)
+                } else {
+                    (hit, 0, hit + 1)
+                }
+            }
+        };
+        let mut rects = Vec::new();
+        self.rects(page.0, text.0, start, len, &mut rects);
+        Ok((pos as usize, rects))
     }
 
     fn range_text(&self, text: Handle, start: usize, end: usize) -> Result<String, PdfError> {
@@ -881,7 +1064,7 @@ impl Document<'_> {
         self.link_destination(link)
     }
 
-    pub fn outline(&self) -> Vec<(usize, String, usize)> {
+    pub fn outline(&self) -> crate::protocol::Outline {
         let api = self.api;
         let doc = self.raw.0;
         let root = unsafe { (api.FPDFBookmark_GetFirstChild)(doc, null_mut()) };
@@ -899,13 +1082,16 @@ impl Document<'_> {
             }
             unsafe {
                 stack.push(((api.FPDFBookmark_GetNextSibling)(doc, bookmark), depth));
-                stack.push(((api.FPDFBookmark_GetFirstChild)(doc, bookmark), depth + 1));
-                let Some(page) = self.destination(
+                let child = (api.FPDFBookmark_GetFirstChild)(doc, bookmark);
+                stack.push((child, depth + 1));
+                let page = self.destination(
                     (api.FPDFBookmark_GetDest)(doc, bookmark),
                     (api.FPDFBookmark_GetAction)(bookmark),
-                ) else {
+                );
+                // A grouping bookmark can have children but no destination.
+                if page.is_none() && child.is_null() {
                     continue;
-                };
+                }
                 let mut buf = [0u16; 1024];
                 let cap = std::mem::size_of_val(&buf) as u32;
                 let n = (api.FPDFBookmark_GetTitle)(bookmark, buf.as_mut_ptr().cast(), cap);
@@ -998,7 +1184,7 @@ mod tests {
         doc.render(3, zoom, region).unwrap();
         assert_eq!(doc.loads.get(), 4, "zoom and page changes invalidate reuse");
         assert!(
-            doc.render_cancellable(3, zoom, region, &AtomicBool::new(true), None)
+            doc.render_cancellable(3, zoom, region, 0, &AtomicBool::new(true), None)
                 .is_err()
         );
         assert!(doc.tile_page.get_mut().is_none());

@@ -9,7 +9,13 @@ use crate::{shell::APP_ID, web_url::WebUrl};
 use nsh_core::{element::desktop, prelude::*, storage::Storage};
 use nsh_updater::{Available, Config, Manifest};
 use package::{Installation, Pending};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 // Only build-time configuration can authorize a feed. Never trust a PDF,
 // a command-line URL or a replacement JSON file next to a portable copy.
@@ -30,7 +36,49 @@ pub enum Status {
     Downloading,
     Ready(String),
     Manual,
+    Network,
+    Invalid,
     Failed,
+}
+
+impl Status {
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Failed | Self::Network | Self::Invalid)
+    }
+}
+
+// WinHTTP is synchronous. A cancelled request may still be waiting for its
+// next read, so give every job its own token and ignore late completions.
+#[derive(Default)]
+struct Transfer {
+    cancelled: AtomicBool,
+    bytes: AtomicU64,
+}
+
+impl Transfer {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn active(&self) -> bool {
+        !self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn received(&self, bytes: u64) -> Result<(), ()> {
+        if !self.active() {
+            return Err(());
+        }
+        self.bytes.store(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn progress(&self, size: Option<u64>) -> String {
+        let received = self.bytes.load(Ordering::Relaxed);
+        match size {
+            Some(size) if size > 0 => format!("{}%", received.saturating_mul(100) / size),
+            _ => format!("{:.1} MiB", received as f64 / 1_048_576.),
+        }
+    }
 }
 
 fn page() -> Option<&'static str> {
@@ -48,13 +96,19 @@ fn due(last: Option<u64>, time: u64) -> bool {
     last.is_none_or(|last| last > time || time - last >= DAY)
 }
 
-fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, Status> {
+fn fetch(url: &str, limit: u64, job: &Transfer) -> Result<Vec<u8>, Status> {
+    if !job.active() {
+        return Err(Status::Idle);
+    }
     let mut bytes = Vec::new();
     http::get(url, limit, |part| {
+        if !job.active() {
+            return Err(());
+        }
         bytes.extend_from_slice(part);
         Ok(())
     })
-    .map_err(|_| Status::Failed)?;
+    .map_err(|_| Status::Network)?;
     Ok(bytes)
 }
 
@@ -65,11 +119,11 @@ fn offer(
 ) -> Result<Option<Available>, Status> {
     let update = config
         .check(manifest, signature, &nsh_updater::platform())
-        .map_err(|_| Status::Failed)?;
+        .map_err(|_| Status::Invalid)?;
     // NSH also supports migrating to a different app ID. Glyphly never does.
-    let info: Manifest = serde_json::from_slice(manifest).map_err(|_| Status::Failed)?;
+    let info: Manifest = serde_json::from_slice(manifest).map_err(|_| Status::Invalid)?;
     if info.id != APP_ID || !info.platforms.contains_key(&nsh_updater::platform()) {
-        return Err(Status::Failed);
+        return Err(Status::Invalid);
     }
     if let Some(asset) = &update {
         let Some(hash) = &asset.sha256 else {
@@ -78,24 +132,25 @@ fn offer(
         if hash.len() != 64
             || !hash.bytes().all(|b| b.is_ascii_hexdigit())
             || !asset.url.starts_with("https://")
+            || asset.size == Some(0)
         {
-            return Err(Status::Failed);
+            return Err(Status::Invalid);
         }
     }
     Ok(update)
 }
 
-fn check() -> Result<Option<Available>, Status> {
+fn check(job: &Transfer) -> Result<Option<Available>, Status> {
     let raw = CONFIG.ok_or(Status::Unconfigured)?;
     let config = Config::parse(raw.as_bytes()).map_err(|_| Status::Failed)?;
     if config.id != APP_ID || config.version != VERSION {
         return Err(Status::Failed);
     }
     Installation::current(raw)?;
-    let manifest = fetch(&config.manifest_url(), 1024 * 1024)?;
+    let manifest = fetch(&config.manifest_url(), 1024 * 1024, job)?;
     let signature = config
         .signature_url()
-        .map(|url| fetch(&url, 4096))
+        .map(|url| fetch(&url, 4096, job))
         .transpose()?;
     offer(&config, &manifest, signature.as_deref())
 }
@@ -104,7 +159,9 @@ fn check() -> Result<Option<Available>, Status> {
 pub struct Updater {
     pub status: Signal<Status>,
     pub automatic: Signal<bool>,
+    pub progress: Signal<String>,
     owner: Owner,
+    running: Stored<Option<Arc<Transfer>>>,
     offer: Stored<Option<Available>>,
     staged: Stored<Option<Pending>>,
     auto_job: Stored<bool>,
@@ -122,7 +179,9 @@ impl Updater {
         let this = Self {
             status: signal(state),
             automatic: signal(Storage::get_item(ENABLED).as_deref() != Some("false")),
+            progress: signal(String::new()),
             owner: Owner::current(),
+            running: stored(None),
             offer: stored(None),
             staged: stored(None),
             auto_job: stored(false),
@@ -130,11 +189,11 @@ impl Updater {
         if CONFIG.is_some() {
             // This owner outlives the About pane and the main window.
             desktop::on_app_quit(move || {
-                if let Some(pending) = this.staged.replace(None)
-                    && pending.finish().is_err()
-                {
-                    Storage::remove_item(LAST_CHECK);
+                // Downloading an update never authorizes installation.
+                if let Some(job) = this.running.replace(None) {
+                    job.cancel();
                 }
+                this.staged.replace(None);
                 async {}
             });
             if !crate::perf::isolated() && !cfg!(feature = "bench-stages") {
@@ -148,22 +207,36 @@ impl Updater {
         let last = Storage::get_item(LAST_CHECK).and_then(|s| s.parse().ok());
         if self.automatic.get_untracked()
             && due(last, now())
-            && matches!(
-                self.status.get_untracked(),
-                Status::Idle | Status::Current | Status::Failed
-            )
+            && self
+                .status
+                .with_untracked(|s| matches!(s, Status::Idle | Status::Current) || s.failed())
         {
             self.check(true);
         }
-        set_timeout(Duration::from_secs(DAY), move || self.scheduled_check());
+        // A failed transfer can recover without waiting another full day.
+        set_timeout(Duration::from_secs(3600), move || self.scheduled_check());
     }
 
     pub fn set_automatic(self, enabled: bool) {
         self.automatic.set(enabled);
         let _ = Storage::set_item(ENABLED, enabled.to_string());
-        if !enabled && self.auto_job.get() && self.staged.replace(None).is_some() {
-            self.status.set(Status::Idle);
-            Storage::remove_item(LAST_CHECK);
+        if !enabled && self.auto_job.get() {
+            self.cancel();
+        }
+    }
+
+    pub fn needs_attention(self) -> bool {
+        self.status
+            .with(|s| matches!(s, Status::Ready(_) | Status::Available(_)))
+    }
+
+    fn cancel(self) {
+        if let Some(job) = self.running.replace(None) {
+            job.cancel();
+            self.status.set(self.offer.with(|offer| match offer {
+                Some(asset) => Status::Available(asset.version.clone()),
+                None => Status::Idle,
+            }));
         }
     }
 
@@ -171,11 +244,16 @@ impl Updater {
         page().is_some()
     }
 
+    pub fn can_check(self) -> bool {
+        CONFIG.is_some()
+    }
+
     pub fn open_download_page(self) {
         if let Some(url) = page() {
+            let previous = self.status.get_untracked();
             self.owner.run(|| {
                 spawn(async move {
-                    if !open_url(url).await {
+                    if !open_url(url).await && self.status.get_untracked() == previous {
                         self.status.set(Status::Failed);
                     }
                 });
@@ -185,9 +263,12 @@ impl Updater {
 
     pub fn act(self) {
         match self.status.get_untracked() {
-            Status::Idle | Status::Current | Status::Failed if CONFIG.is_some() => {
+            Status::Idle | Status::Current | Status::Network | Status::Invalid | Status::Failed
+                if CONFIG.is_some() =>
+            {
                 self.check(false)
             }
+            Status::Checking | Status::Downloading => self.cancel(),
             Status::Available(_) => self.download(false),
             Status::Ready(_) => {
                 if let Some(pending) = self.staged.replace(None) {
@@ -203,10 +284,21 @@ impl Updater {
     }
 
     fn check(self, automatic: bool) {
+        let job = Arc::new(Transfer::default());
+        self.running.replace(Some(job.clone()));
+        self.auto_job.replace(automatic);
+        self.offer.replace(None);
         self.status.set(Status::Checking);
         self.owner.run(|| {
             spawn(async move {
-                let result = blocking(check).await.unwrap_or(Err(Status::Failed));
+                let worker = job.clone();
+                let result = blocking(move || check(&worker))
+                    .await
+                    .unwrap_or(Err(Status::Failed));
+                if !job.active() {
+                    return;
+                }
+                self.running.replace(None);
                 if result.is_ok() {
                     let _ = Storage::set_item(LAST_CHECK, now().to_string());
                 }
@@ -228,28 +320,53 @@ impl Updater {
     }
 
     fn download(self, automatic: bool) {
-        let Some(asset) = self.offer.replace(None) else {
+        let Some(asset) = self.offer.get() else {
             return;
         };
+        let job = Arc::new(Transfer::default());
+        self.running.replace(Some(job.clone()));
+        self.progress.set(job.progress(asset.size));
         self.status.set(Status::Downloading);
         self.auto_job.replace(automatic);
         self.owner.run(|| {
+            self.track(job.clone(), asset.size);
             spawn(async move {
                 let version = asset.version.clone();
+                let worker = job.clone();
                 let result = blocking(move || {
-                    Installation::current(CONFIG.ok_or(Status::Unconfigured)?)?.download(&asset)
+                    Installation::current(CONFIG.ok_or(Status::Unconfigured)?)?
+                        .download(&asset, &worker)
                 })
                 .await
                 .unwrap_or(Err(Status::Failed));
+                if !job.active() {
+                    return;
+                }
+                self.running.replace(None);
+                self.offer.replace(None);
                 match result {
-                    Ok(pending) if !automatic || self.automatic.get_untracked() => {
+                    Ok(pending) => {
                         self.staged.replace(Some(pending));
                         self.status.set(Status::Ready(version));
                     }
-                    Ok(_) => self.status.set(Status::Idle),
-                    Err(status) => self.status.set(status),
+                    Err(status) => {
+                        Storage::remove_item(LAST_CHECK);
+                        self.status.set(status);
+                    }
                 }
             });
+        });
+    }
+
+    fn track(self, job: Arc<Transfer>, size: Option<u64>) {
+        set_timeout(Duration::from_millis(200), move || {
+            if self
+                .running
+                .with(|current| current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &job)))
+            {
+                self.progress.set(job.progress(size));
+                self.track(job, size);
+            }
         });
     }
 }

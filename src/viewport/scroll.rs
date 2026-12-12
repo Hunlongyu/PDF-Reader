@@ -11,7 +11,7 @@ pub(super) struct Bar {
 }
 
 impl Bar {
-    fn new(track: Rect, horizontal: bool, offset: f64, range: f64) -> Option<Self> {
+    pub(super) fn new(track: Rect, horizontal: bool, offset: f64, range: f64) -> Option<Self> {
         let (x, y, width, height) = track;
         let (start, extent, thickness) = if horizontal {
             (x, width, height)
@@ -69,8 +69,9 @@ impl Reader {
         if rail < RAIL_TRACK {
             return None;
         }
+        let top = self.list_top();
         Bar::new(
-            (rail - RAIL_TRACK, HEAD, RAIL_TRACK, self.size.1 - HEAD),
+            (rail - RAIL_TRACK, top, RAIL_TRACK, self.size.1 - top),
             false,
             self.rail_scroll.into(),
             self.rail_max().into(),

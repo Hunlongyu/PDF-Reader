@@ -5,7 +5,7 @@ use crate::protocol::{Point, Rect, Tile};
 pub const GAP: f32 = 16.;
 const PT: f32 = 96. / 72.;
 
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Scale {
     #[default]
     Default,
@@ -14,7 +14,7 @@ pub enum Scale {
     Page,
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Place {
     pub page: usize,
     pub fraction: f64,
@@ -22,6 +22,10 @@ pub struct Place {
 }
 
 pub struct Layout {
+    // Layout and pixel dimensions are displayed dimensions. All normalized
+    // document geometry (text, links, image hit tests) stays in PDFium's
+    // original orientation, even if the reader turns the page mid-search.
+    pub rotation: u8,
     pub pages: Vec<Point>,
     pub max_aspect: f32,
     heights: Vec<f64>,
@@ -35,8 +39,15 @@ pub struct Layout {
 }
 
 impl Layout {
+    #[cfg(test)]
     pub fn new(count: usize, size: Point) -> Self {
+        Self::oriented(count, size, 0)
+    }
+
+    pub fn oriented(count: usize, size: Point, rotation: u8) -> Self {
+        let size = oriented_size(size, rotation);
         let mut result = Self {
+            rotation,
             pages: vec![size; count],
             max_aspect: size.1 / size.0,
             heights: vec![0.; count + 1],
@@ -59,6 +70,7 @@ impl Layout {
     pub fn update(&mut self, sizes: Vec<(usize, Point)>) {
         let anchor = self.place();
         for (i, size) in sizes {
+            let size = oriented_size(size, self.rotation);
             if i >= self.pages.len() || self.pages[i] == size {
                 continue;
             }
@@ -127,6 +139,27 @@ impl Layout {
             x: self.x / self.factor,
         }
     }
+    // A reactivated tab retains its rotation, a new session opens upright.
+    // Use the same point in the PDF for both when zoomed into a drawing.
+    pub fn session_place(&self) -> Place {
+        if self.rotation == 0 {
+            return self.place();
+        }
+        let page = self.current();
+        let mut place = Place {
+            page,
+            ..Place::default()
+        };
+        if matches!(self.scale, Scale::Custom(_)) {
+            let center = (self.view.0 * 0.5, self.view.1 * 0.5);
+            let (u, v) = self.at(page, center);
+            let (w, h) = self.document_size(page);
+            let radius = (center.1 - GAP).max(0.) / (h * self.factor);
+            place.x = (u.clamp(0., 1.) - 0.5) * w;
+            place.fraction = f64::from((v - radius).clamp(0., (1. - 2. * radius).max(0.)));
+        }
+        place
+    }
     pub fn restore(&mut self, p: Place) {
         let i = p.page.min(self.pages.len() - 1);
         self.y =
@@ -145,8 +178,68 @@ impl Layout {
         )
     }
     pub fn at(&self, page: usize, xy: Point) -> Point {
+        let (u, v) = self.display_point(page, xy);
+        match self.rotation {
+            1 => (v, 1. - u),
+            2 => (1. - u, 1. - v),
+            3 => (1. - v, u),
+            _ => (u, v),
+        }
+    }
+    fn display_point(&self, page: usize, xy: Point) -> Point {
         let (x, y, w, h) = self.rect(page);
         ((xy.0 - x) / w, (xy.1 - y) / h)
+    }
+    pub fn document_size(&self, page: usize) -> Point {
+        oriented_size(self.pages[page], self.rotation)
+    }
+    pub fn display_rect(&self, (x, y, w, h): Rect) -> Rect {
+        match self.rotation {
+            1 => (1. - y - h, x, h, w),
+            2 => (1. - x - w, 1. - y - h, w, h),
+            3 => (y, 1. - x - w, h, w),
+            _ => (x, y, w, h),
+        }
+    }
+    pub fn rotate(&mut self, clockwise: bool) {
+        let page = self.current();
+        let pivot = (self.view.0 * 0.5, self.view.1 * 0.5);
+        let (u, v) = self.display_point(page, pivot);
+        let zoomed = self.pages[page].0 * self.factor > self.view.0
+            && (0.0..=1.0).contains(&u)
+            && (0.0..=1.0).contains(&v);
+        self.rotation = (self.rotation + if clockwise { 1 } else { 3 }) % 4;
+        self.max_aspect = 0.;
+        self.widest = 0.;
+        // Rebuild the height index in a single linear pass, in place.
+        self.heights.fill(0.);
+        for (i, size) in self.pages.iter_mut().enumerate() {
+            *size = (size.1, size.0);
+            self.widest = self.widest.max(size.0);
+            self.max_aspect = self.max_aspect.max(size.1 / size.0);
+            let slot = i + 1;
+            self.heights[slot] += f64::from(size.1);
+            let parent = slot + slot.isolate_lowest_one();
+            if parent < self.heights.len() {
+                self.heights[parent] += self.heights[slot];
+            }
+        }
+        self.set_scale(self.scale, page);
+        if zoomed {
+            let (x, y) = if clockwise { (1. - v, u) } else { (v, 1. - u) };
+            self.center_on(page, (x, y), pivot);
+            // After a turn, a horizontal edge can become the top of the page.
+            // Keep that page under the toolbar, even in tall narrow windows.
+            self.y = self
+                .y
+                .max(self.top(page) - f64::from(GAP))
+                .min(self.max_y());
+        } else {
+            self.restore(Place {
+                page,
+                ..Place::default()
+            });
+        }
     }
     pub fn resize(&mut self, size: Point) {
         if self.view == size {
@@ -223,8 +316,11 @@ impl Layout {
     }
     pub fn zoom(&mut self, kind: Scale, pivot: Point) {
         let page = self.page_at(self.y + pivot.1 as f64);
-        let (u, v) = self.at(page, pivot);
+        let point = self.display_point(page, pivot);
         self.set_scale(kind, page);
+        self.center_on(page, point, pivot);
+    }
+    fn center_on(&mut self, page: usize, (u, v): Point, pivot: Point) {
         let (w, h) = self.reference;
         self.y = self.top(page) + (v * h * self.factor - pivot.1) as f64;
         self.x = self.view.0 * 0.5 + (u - 0.5) * w * self.factor - pivot.0;
@@ -257,6 +353,7 @@ impl Layout {
             {
                 list.push(Tile {
                     page: i,
+                    rotation: self.rotation,
                     full,
                     region: (0, 0, full.0, full.1),
                     thumb: false,
@@ -275,6 +372,7 @@ impl Layout {
                 for sx in (left..right).step_by(tw as usize) {
                     list.push(Tile {
                         page: i,
+                        rotation: self.rotation,
                         full,
                         region: (sx, sy, tw.min(full.0 - sx), th.min(full.1 - sy)),
                         thumb: false,
@@ -284,6 +382,10 @@ impl Layout {
         }
         list
     }
+}
+
+fn oriented_size((w, h): Point, rotation: u8) -> Point {
+    if rotation % 2 == 1 { (h, w) } else { (w, h) }
 }
 
 #[cfg(test)]
@@ -308,6 +410,89 @@ mod tests {
         let mut l = Layout::new(10000, (612., 792.));
         l.resize((1050., 710.));
         l
+    }
+    #[test]
+    fn rotation_preserves_original_hit_coordinates_and_zoom_anchor() {
+        let mut l = Layout::new(8, (600., 800.));
+        l.resize((720., 540.));
+        let page = 3;
+        l.restore(Place {
+            page,
+            ..Place::default()
+        });
+        l.zoom(Scale::Custom(4.), (360., 270.));
+        let center = (360., 270.);
+        let target = l.at(page, center);
+        for rotation in [1, 2, 3, 0] {
+            l.rotate(true);
+            assert_eq!(l.current(), page);
+            assert_eq!(l.document_size(page), (600., 800.));
+            let (u, v) = l.at(page, center);
+            assert!((u - target.0).abs() < 0.0001 && (v - target.1).abs() < 0.0001);
+            assert!(l.tiles(1.5).iter().all(|t| t.rotation == rotation));
+            let (x, y, w, h) = l.rect(page);
+            let (rx, ry, rw, rh) = l.display_rect((0.2, 0.3, 0.15, 0.04));
+            let midpoint = (x + (rx + rw * 0.5) * w, y + (ry + rh * 0.5) * h);
+            let (a, b) = l.at(page, midpoint);
+            assert!((a - 0.275).abs() < 0.0001 && (b - 0.32).abs() < 0.0001);
+            let pivot = (300., 185.);
+            let before = l.at(page, pivot);
+            l.zoom(Scale::Custom(4.2), pivot);
+            let after = l.at(page, pivot);
+            assert!((before.0 - after.0).abs() < 0.0001 && (before.1 - after.1).abs() < 0.0001);
+            l.zoom(Scale::Custom(4.), pivot);
+        }
+    }
+    #[test]
+    fn rotation_reindexes_mixed_sizes_and_new_size_replies() {
+        let mut l = Layout::new(13, (600., 800.));
+        l.resize((1024., 630.));
+        l.update(vec![(0, (320., 440.)), (3, (400., 300.))]);
+        l.toggle_fit(7);
+        let original = l.scale;
+        l.rotate(false);
+        assert_eq!(l.rotation, 3);
+        assert_eq!(l.current(), 7);
+        assert_eq!(l.scale, original);
+        assert_eq!(l.pages[3], (300., 400.));
+        assert_eq!(l.max_aspect, 400. / 300.);
+        l.update(vec![(5, (700., 500.))]);
+        assert_eq!(l.pages[5], (500., 700.));
+        assert_eq!(l.current(), 7);
+        assert_eq!(l.max_aspect, 700. / 500.);
+        let mut top = f64::from(GAP);
+        for (p, &(_, height)) in l.pages.iter().enumerate() {
+            assert!((l.top(p) - top).abs() < 0.0001);
+            top += f64::from(height) * f64::from(l.factor) + f64::from(GAP);
+        }
+        assert!((l.total() - top).abs() < 0.0001);
+        l.rotate(true);
+        assert_eq!(l.pages[5], (700., 500.));
+        assert_eq!(l.current(), 7);
+    }
+    #[test]
+    fn temporary_rotation_restores_an_upright_session_at_the_same_point() {
+        let mut l = Layout::new(5, (612., 792.));
+        l.scale = Scale::Custom(3.);
+        l.resize((680., 510.));
+        l.restore(Place {
+            page: 2,
+            fraction: 0.41,
+            x: 108.,
+        });
+        let center = (340., 255.);
+        let before = l.at(2, center);
+        for _ in 0..4 {
+            l.rotate(false);
+            let mut reopened = Layout::new(5, (612., 792.));
+            reopened.scale = l.scale;
+            reopened.resize(l.view);
+            reopened.restore(l.session_place());
+            assert_eq!(reopened.current(), 2);
+            assert_eq!(reopened.rotation, 0);
+            let after = reopened.at(2, center);
+            assert!((before.0 - after.0).abs() < 0.0001 && (before.1 - after.1).abs() < 0.0001);
+        }
     }
     #[test]
     fn fit_follows_window_size_and_manual_zoom() {

@@ -48,6 +48,39 @@ fn header(ui: Ui) -> View {
         )
 }
 
+fn percentage(page: usize, count: usize) -> String {
+    // Never report completion before the last page, even in very long books.
+    match page * 100 / count {
+        0 => "<1%".into(),
+        percent => format!("{percent}%"),
+    }
+}
+
+fn progress(page: usize, count: usize) -> View {
+    let hint_text = move || t!("home.progress", page = page, count = count);
+    view()
+        .flex_none()
+        .w(px(52.))
+        .gap(px(4.))
+        .label(hint_text)
+        .tooltip(hint(hint_text))
+        .child(
+            text(percentage(page, count))
+                .text_right()
+                .text_size(px(CONTROL))
+                .text_color(SUBTLE),
+        )
+        .child(
+            view().h(px(3.)).bg(LINE).rounded_full().child(
+                view()
+                    .w(px((52. * page as f32 / count as f32).max(2.)))
+                    .h_full()
+                    .rounded_full()
+                    .bg(ACCENT),
+            ),
+        )
+}
+
 fn file_row(ui: Ui, path: &Path, opened: bool, narrow: bool) -> View {
     let name = file_label(path);
     let full = path.to_string_lossy().into_owned();
@@ -101,7 +134,7 @@ fn file_row(ui: Ui, path: &Path, opened: bool, narrow: bool) -> View {
             .child(title.flex_1())
             .child(location.max_w(px(218.)).text_right())
     };
-    let file = row()
+    let mut file = row()
         .h_full()
         .flex_1()
         .min_w(px(0.))
@@ -119,6 +152,9 @@ fn file_row(ui: Ui, path: &Path, opened: bool, narrow: bool) -> View {
             if opened { ACCENT } else { SUBTLE },
         ))
         .child(details.flex_1().min_w(px(0.)));
+    if let Some((page, count)) = ui.reading_progress(path) {
+        file = file.child(progress(page, count));
+    }
     // Keep the remove button in the tab order without shifting the filename.
     row()
         .group()
@@ -198,4 +234,17 @@ pub(super) fn page(ui: Ui) -> View {
                 )
                 .child(list),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_last_page_shows_full_progress() {
+        assert_eq!(percentage(1, 1), "100%");
+        assert_eq!(percentage(1, 139), "<1%");
+        assert_eq!(percentage(12, 24), "50%");
+        assert_eq!(percentage(199_999, 200_000), "99%");
+    }
 }

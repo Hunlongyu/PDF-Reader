@@ -11,7 +11,8 @@ param(
     [string] $UpdateUrl,
     [string] $PublicKey,
     [string] $DownloadPage,
-    [string] $BaseUrl
+    [string] $BaseUrl,
+    [string] $SigningKeyFile
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\release-common.ps1"
@@ -31,6 +32,17 @@ $app = [ordered]@{ id = 'org.hunlongyu.leafreader'; version = $version; name = '
 if ($GitHub -and $UpdateUrl) { throw 'Choose GitHub or UpdateUrl, not both.' }
 if (!$GitHub -and !$UpdateUrl -and ($PublicKey -or $BaseUrl)) { throw 'PublicKey and BaseUrl need an update source.' }
 if ($UpdateUrl -and (!$PublicKey -or !$DownloadPage)) { throw 'UpdateUrl requires PublicKey and DownloadPage.' }
+if ($SigningKeyFile) {
+    if (!$PublicKey -or !($Zip -or $Installer)) {
+        throw 'SigningKeyFile requires PublicKey and a packaged release (-Zip or -Installer).'
+    }
+    # Resolve before entering the checkout. Pass a path only to the signer.
+    $key = Get-Item -LiteralPath $SigningKeyFile -ErrorAction Stop
+    if ($key -isnot [IO.FileInfo] -or $key.FullName.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Keep the NSH signing key in a file outside the project.'
+    }
+    $SigningKeyFile = $key.FullName
+}
 if ($PublicKey) {
     $PublicKey = $PublicKey.Trim()
     $keyBytes = [Convert]::FromBase64String($PublicKey)
@@ -115,6 +127,28 @@ try {
     if ($Zip -or $Installer) {
         & "$PSScriptRoot\release.ps1" -PackageDir $out -OutputDir $releaseDir -Version $version `
             -GitHub $GitHub -BaseUrl $BaseUrl -Installer:$Installer
+        if ($SigningKeyFile) {
+            Invoke-ReaderCargo -Arguments (@('run') + $flags +
+                @('--example', 'sign-update', '--', $releaseDir, $SigningKeyFile))
+            if (!(Test-Path -LiteralPath "$releaseDir\latest.json.sig" -PathType Leaf)) {
+                throw 'Missing NSH update signature.'
+            }
+            if ($Test) {
+                # Verify the real Windows payload against the same parser,
+                # trust key and staging code used by the installed reader.
+                $previousTestRelease = $env:LEAF_TEST_RELEASE
+                try {
+                    $env:LEAF_TEST_RELEASE = $releaseDir
+                    Invoke-ReaderCargo -Arguments (@('test') + $flags + @(
+                        '--bin', 'glyphly', '--', '--exact',
+                        'update::package::tests::signed_distribution_is_installable', '--nocapture'))
+                } finally {
+                    $env:LEAF_TEST_RELEASE = $previousTestRelease
+                }
+            }
+        } elseif ($PublicKey) {
+            Write-Warning 'Sign latest.json before distributing this update. Use -SigningKeyFile or the sign-update example.'
+        }
         if ($Zip) {
             Copy-Item -LiteralPath "$releaseDir\Glyphly-$version-windows-x86_64.zip" `
                 -Destination "$root\dist\Glyphly-win-x64.zip" -Force

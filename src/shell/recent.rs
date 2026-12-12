@@ -15,7 +15,7 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 // Never probe a drive or network share while restoring history.
-fn valid(path: &Path) -> bool {
+pub(super) fn valid(path: &Path) -> bool {
     path.is_absolute()
         && path
             .extension()
