@@ -1553,7 +1553,7 @@ mod tests {
         for i in [0, 3] {
             tabs.home();
             tabs.move_to(3, i);
-            tabs.open(file("B.PDF"));
+            tabs.open(file(if cfg!(windows) { "B.PDF" } else { "b.pdf" }));
             assert_eq!(tabs.active, 2);
             assert_eq!(tabs.slots.len(), 3);
             let doc = tabs.current().unwrap();
@@ -1693,7 +1693,7 @@ mod tests {
                 Some(("b.pdf".into(), Some(pos))),
             ],
             active: 2,
-            files: vec![("A.pdf".into(), None)],
+            files: vec![("a.pdf".into(), None)],
         });
         tabs.set_default_zoom("width");
         assert_eq!(tabs.current().unwrap().scale, pos.scale);

@@ -357,7 +357,7 @@ impl Updater {
                 self.running.replace(None);
                 match result {
                     Ok(None) => {
-                        let _ = Storage::set_item(&check_key(), now().to_string());
+                        let _ = Storage::set_item(check_key(), now().to_string());
                         self.status.set(Status::Current);
                     }
                     Ok(Some(asset)) => {
