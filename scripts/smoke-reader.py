@@ -45,7 +45,7 @@ def check_ui(app, trace, after):
     return zoom
 
 
-def capture_mac(app):
+def capture_mac(app, executable):
     # Select only the visible document window owned by this process.
     source = r"""
 import CoreGraphics
@@ -69,6 +69,9 @@ exit(1)
     out.mkdir(parents=True, exist_ok=True)
     script = out / "window.swift"
     script.write_text(source)
+    # Launching the Mach-O executable directly can leave the window inactive.
+    # Ask Launch Services to foreground the running bundle before the snapshot.
+    subprocess.run(["open", "-a", executable.parents[2]], check=True, timeout=10)
     time.sleep(0.7)
     window = subprocess.check_output(["xcrun", "swift", str(script), str(app.pid)],
                                      text=True, timeout=90).strip()
@@ -95,7 +98,7 @@ def check(executable, handoff, ui, mac_window):
             try:
                 first = wait_for_draw(app, trace)
                 if mac_window:
-                    capture_mac(app)
+                    capture_mac(app, executable)
                 if ui:
                     first = check_ui(app, trace, first)
                 if handoff:
