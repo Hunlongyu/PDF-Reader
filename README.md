@@ -4,16 +4,18 @@
 
 <h1 align="center">PDF Reader</h1>
 
-<p align="center">轻量的 Windows PDF 阅读器，安装包约 11 MB。支持多标签、全文搜索和断点续读。</p>
+<p align="center">轻量的 PDF 阅读器，支持 Windows 和 macOS。可同时查阅多份文档、全文搜索和断点续读。</p>
 
 <p align="center">
-  <img src="assets/badges.svg" width="386" alt="Windows x64 · v0.4.3 · 简体中文与 English">
+  <img src="assets/badges.svg" width="522" alt="Windows x64 · macOS 14+ · v0.4.4 · 简体中文与 English">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.3/PDF-Reader-0.4.3-setup.exe"><strong>下载安装版</strong></a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-setup.exe"><strong>Windows 安装版</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.3/PDF-Reader-0.4.3-windows-x86_64.zip"><strong>下载便携版</strong></a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-windows-x86_64.zip"><strong>Windows 便携版</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-macos-universal.zip"><strong>macOS 通用版</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
 </p>
@@ -51,9 +53,17 @@ PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最
 
 ## 安装与更新
 
+### Windows x64
+
 在「设置 → 关于」中可以检查更新或开启自动更新。开启后，阅读器每天在后台检查一次，验证更新清单的签名，发现新版就下载并校验更新包。
 
 - **便携版**　完整解压到独立的可写文件夹，保留 `nsh` 和 `licenses` 目录，运行 `pdf-reader.exe`。自动下载的更新会在正常退出时安装，下次打开就是新版。也可以立即安装并重启。手动下载的更新仍需确认安装。
 - **安装版**　可以在 Windows 设置中设为默认 PDF 阅读器。所有更新都在你确认后安装。
 
-[反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)
+### macOS 14 及以上
+
+Apple 芯片和 Intel Mac 共用一个下载包。解压后将 `PDF Reader.app` 拖到「应用程序」。在「设置 → 关于」中可以打开版本下载页，退出应用后手动替换旧版。
+
+当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请核对发布页列出的 SHA-256，并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
+
+[构建与发布](docs/release.md) · [反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)
