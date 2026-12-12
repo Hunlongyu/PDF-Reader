@@ -39,7 +39,7 @@ fn signature_identity_platform_and_version_must_all_match() {
     let make = |id, version, platform: &str| {
         json!({
             "id": id, "version": version, "platforms": { (platform): {
-                "url": "Glyphly.zip", "size": 4, "sha256": nsh_updater::sha256(b"test")
+                "url": "PDF-Reader.zip", "size": 4, "sha256": nsh_updater::sha256(b"test")
             }}
         })
         .to_string()
@@ -53,7 +53,7 @@ fn signature_identity_platform_and_version_must_all_match() {
     let valid = make(APP_ID, "0.1.31", target);
     assert_eq!(
         signed(&valid).unwrap().unwrap().url,
-        "https://updates.invalid/Glyphly.zip"
+        "https://updates.invalid/PDF-Reader.zip"
     );
     assert_eq!(offer(&config, &valid, None), Err(Status::Invalid));
     assert_eq!(

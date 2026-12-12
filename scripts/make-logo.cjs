@@ -7,7 +7,7 @@ const {Resvg} = require(require.resolve("@resvg/resvg-js", {
   paths: [path.resolve(__dirname, "../target/logo")]
 }));
 
-const asset = path.resolve(__dirname, "../assets/glyphly");
+const asset = path.resolve(__dirname, "../assets/pdf-reader");
 const source = fs.readFileSync(asset + ".svg");
 function render(size) {
   return new Resvg(source, {

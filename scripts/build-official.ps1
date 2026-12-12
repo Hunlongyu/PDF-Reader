@@ -1,5 +1,6 @@
 # Official Windows packages use a pinned NSH signing identity. The private
 # key is never embedded in the binary or copied into the staging directory.
+# Keep the original external key path across the product rename.
 [CmdletBinding()]
 param(
     [switch] $Offline,
@@ -8,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $release = @{
-    GitHub = 'Hunlongyu/Glyphly'
+    GitHub = 'Hunlongyu/PDF-Reader'
     PublicKey = 'Md3kwbo1gIiNu3mjk6+3X0LKqj8PROtuGkN100bunM8='
     SigningKeyFile = $SigningKeyFile
     Python = $Python
@@ -18,7 +19,7 @@ $original = $env:CARGO_ENCODED_RUSTFLAGS
 $root = Split-Path $PSScriptRoot
 $flags = @(
     "--remap-path-prefix=$env:USERPROFILE=/build/home"
-    "--remap-path-prefix=$root=/build/glyphly"
+    "--remap-path-prefix=$root=/build/pdf-reader"
 )
 if ($original) { $flags = @($original) + $flags }
 try {

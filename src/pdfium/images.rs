@@ -209,7 +209,8 @@ mod tests {
             "{xref}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF"
         )
         .unwrap();
-        let path = std::env::temp_dir().join(format!("glyphly-image-{}.pdf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("pdf-reader-image-{}.pdf", std::process::id()));
         std::fs::write(&path, pdf).unwrap();
         let engine = Engine::new().unwrap();
         let doc = engine.open(&path, None).unwrap();

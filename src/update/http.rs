@@ -72,7 +72,7 @@ pub(super) fn get(
     // the calls, and each output pointer has the corresponding buffer size.
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("Glyphly Updater"),
+            w!("PDF Reader Updater"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

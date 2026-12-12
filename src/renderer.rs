@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MODE: &str = "--glyphly-renderer";
+const MODE: &str = "--pdf-reader-renderer";
 const MAX_HEADER: usize = 16 << 20;
 const MAX_BYTES: usize = 64 << 20;
 const HEARTBEAT: Duration = Duration::from_secs(5);

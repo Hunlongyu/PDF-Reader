@@ -2,7 +2,7 @@
 function Get-ReaderPackageFiles {
     param([switch] $WithUpdater)
     $runtime = Join-Path (Split-Path $PSScriptRoot) 'runtime\win-x64'
-    $files = @('Glyphly.exe', 'pdfium.dll', 'nsh/app.json')
+    $files = @('pdf-reader.exe', 'pdfium.dll', 'nsh/app.json')
     if ($WithUpdater) { $files += 'nsh/assets/nsh-updater.json' }
     $files += Get-ChildItem -LiteralPath "$runtime\licenses" -File -Recurse | ForEach-Object {
         $_.FullName.Substring($runtime.Length + 1).Replace('\', '/')
@@ -26,7 +26,7 @@ function Get-ReaderAssetUrl {
     if ($GitHub -and $GitHub -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*/(?!\.{1,2}$)[a-zA-Z0-9_.-]+$') {
         throw 'GitHub must be owner/repo.'
     }
-    $zipName = "Glyphly-$Version-windows-x86_64.zip"
+    $zipName = "PDF-Reader-$Version-windows-x86_64.zip"
     if ($BaseUrl) {
         return (Get-ReaderHttpsUrl $BaseUrl 'BaseUrl').TrimEnd('/') + '/' + $zipName
     }

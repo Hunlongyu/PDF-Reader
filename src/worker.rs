@@ -992,7 +992,7 @@ mod tests {
         };
         assert_eq!(data.bytes, path.metadata().unwrap().len());
         assert_eq!(data.title, "自然地理读本 · 山地与水系");
-        assert_eq!(data.author, "Glyphly");
+        assert_eq!(data.author, "PDF Reader");
         assert_eq!((data.page, data.count), (2, 5));
         assert_eq!(data.size, Some((612., 792.)));
         assert!(data.version.is_some());

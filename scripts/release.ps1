@@ -17,8 +17,8 @@ if (!$staged.PSIsContainer -or !$staged.Parent -or $staged.Attributes -band [IO.
 $package = $staged.FullName.TrimEnd('\')
 $appId = 'org.hunlongyu.leafreader'
 $platform = 'windows-x86_64'
-$zipName = "Glyphly-$Version-$platform.zip"
-$setupName = "Glyphly-$Version-setup.exe"
+$zipName = "PDF-Reader-$Version-$platform.zip"
+$setupName = "PDF-Reader-$Version-setup.exe"
 
 $assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version
 
@@ -47,7 +47,9 @@ $mismatch = Compare-Object -ReferenceObject $expected -DifferenceObject $files -
 if ($mismatch) { throw "Unexpected or missing release files: $($mismatch.InputObject -join ', ')" }
 foreach ($file in $metadata) {
     $info = Get-Content -LiteralPath (Join-Path $package $file) -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($info.id -cne $appId -or $info.version -cne $Version) { throw "Mismatched $file for $appId $Version." }
+    if ($info.id -cne $appId -or $info.version -cne $Version -or $info.name -cne 'PDF Reader') {
+        throw "Mismatched $file for $appId $Version."
+    }
     if ($file -eq 'nsh/app.json' -and (Compare-Object $expected @($info.files) -CaseSensitive)) {
         throw 'nsh/app.json does not describe the packaged files.'
     }
@@ -67,13 +69,13 @@ try {
     try {
         foreach ($relative in ($files | Sort-Object)) {
             [void] [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip, (Join-Path $package $relative), "Glyphly/$relative")
+                $zip, (Join-Path $package $relative), "PDF-Reader/$relative")
         }
     } finally {
         $zip.Dispose()
     }
     if ($Installer) {
-        & $compiler '/Q' "/DPackageDir=$package" "/DReaderVersion=$Version" "/O$out" "$PSScriptRoot\Glyphly.iss"
+        & $compiler '/Q' "/DPackageDir=$package" "/DReaderVersion=$Version" "/O$out" "$PSScriptRoot\PDF-Reader.iss"
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out $setupName) -PathType Leaf)) {
             throw "Inno Setup failed with exit code $LASTEXITCODE."
         }

@@ -11,7 +11,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("Expected only a release directory and a key file".into());
     }
-    let config = Config::parse(&fs::read(dir.join("Glyphly/nsh/assets/nsh-updater.json"))?)?;
+    let config = Config::parse(&fs::read(
+        dir.join("PDF-Reader/nsh/assets/nsh-updater.json"),
+    )?)?;
     let public = config
         .public_key
         .as_deref()
@@ -20,7 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     let target = platform();
     let asset = manifest.platforms.get(&target).ok_or("Missing platform")?;
-    let zip = fs::read(dir.join(format!("Glyphly-{}-{target}.zip", config.version)))?;
+    let zip = fs::read(dir.join(format!("PDF-Reader-{}-{target}.zip", config.version)))?;
     if config.id != manifest.id
         || config.version != manifest.version
         || asset.size != Some(zip.len() as u64)

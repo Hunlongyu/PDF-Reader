@@ -120,7 +120,7 @@ fn offer(
     let update = config
         .check(manifest, signature, &nsh_updater::platform())
         .map_err(|_| Status::Invalid)?;
-    // NSH also supports migrating to a different app ID. Glyphly never does.
+    // The reader keeps its original app ID even when the display name changes.
     let info: Manifest = serde_json::from_slice(manifest).map_err(|_| Status::Invalid)?;
     if info.id != APP_ID || !info.platforms.contains_key(&nsh_updater::platform()) {
         return Err(Status::Invalid);

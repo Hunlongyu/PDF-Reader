@@ -631,23 +631,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glyphly"
-version = "0.4.0"
-dependencies = [
- "image",
- "nsh-core",
- "nsh-platform-windows",
- "nsh-updater",
- "serde",
- "serde_json",
- "unicode-segmentation",
- "url",
- "windows",
- "windows-numerics",
- "zip",
-]
-
-[[package]]
 name = "granit-parser"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1303,6 +1286,23 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pdf-reader"
+version = "0.4.1"
+dependencies = [
+ "image",
+ "nsh-core",
+ "nsh-platform-windows",
+ "nsh-updater",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+ "url",
+ "windows",
+ "windows-numerics",
+ "zip",
 ]
 
 [[package]]

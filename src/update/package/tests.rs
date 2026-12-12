@@ -25,7 +25,8 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
         crate::update::now()
     ));
     fs::create_dir(&temp).unwrap();
-    let root = temp.join("Glyphly");
+    // The local directory can have a different name from the ZIP root.
+    let root = temp.join("PDF Reader");
     fs::create_dir_all(root.join("nsh/assets")).unwrap();
     fs::create_dir_all(root.join("licenses/BUILD_LICENSES")).unwrap();
     let install = || Installation::at(&root.join(EXE), OLD);
@@ -37,7 +38,7 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
         (LICENSE, "license".into()),
         (FEED, OLD.replace(VERSION, NEW)),
     ] {
-        zip.start_file(format!("Glyphly/{file}"), SimpleFileOptions::default())
+        zip.start_file(format!("PDF-Reader/{file}"), SimpleFileOptions::default())
             .unwrap();
         zip.write_all(content.as_bytes()).unwrap();
     }
@@ -63,11 +64,17 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
         fs::write(root.join(DLL), "old dll").unwrap();
         fs::write(root.join(LICENSE), "license").unwrap();
         // Windows can preserve the spelling used to launch the program.
-        assert!(Installation::at(&root.join("glyphly.exe"), OLD).is_ok());
+        assert!(Installation::at(&root.join("PDF-Reader.exe"), OLD).is_ok());
         assert!(matches!(
             Installation::at(&root.join("other.exe"), OLD),
             Err(Status::Manual)
         ));
+        // Extracting over the old portable release must not remove its binary.
+        let legacy = root.join("Glyphly.exe");
+        fs::write(&legacy, "legacy exe").unwrap();
+        assert!(matches!(install(), Err(Status::Manual)));
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy exe");
+        fs::remove_file(legacy).unwrap();
         if installed {
             fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
             fs::write(root.join("unins000.dat"), "state").unwrap();
@@ -145,19 +152,22 @@ fn signed_distribution_is_installable() {
         return;
     };
     let raw = crate::update::CONFIG.expect("a signed release requires a feed");
-    let exe = dir.join("Glyphly").join(EXE);
+    let exe = dir.join(ARCHIVE_ROOT).join(EXE);
     let install = Installation::at(&exe, raw).expect("real installation rejected");
     let mut simulated: serde_json::Value = serde_json::from_str(raw).unwrap();
     simulated["version"] = json!("0.0.0");
     let config = Config::parse(simulated.to_string().as_bytes()).unwrap();
     assert!(config.public_key.is_some());
+    assert_eq!(config.name.as_deref(), Some("PDF Reader"));
     let manifest = fs::read(dir.join("latest.json")).unwrap();
     let signature = fs::read(dir.join("latest.json.sig")).unwrap();
     let offer = crate::update::offer(&config, &manifest, Some(&signature))
         .unwrap()
         .unwrap();
     assert_eq!(offer.version, VERSION);
-    let archive = fs::read(dir.join(format!("Glyphly-{VERSION}-windows-x86_64.zip"))).unwrap();
+    let filename = format!("PDF-Reader-{VERSION}-windows-x86_64.zip");
+    assert_eq!(offer.url.rsplit('/').next(), Some(filename.as_str()));
+    let archive = fs::read(dir.join(filename)).unwrap();
     let pending = install
         .download_from(&offer, &Transfer::default(), |sink| {
             for part in archive.chunks(64 * 1024) {

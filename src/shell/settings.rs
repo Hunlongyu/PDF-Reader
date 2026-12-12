@@ -609,7 +609,9 @@ fn general(ui: Ui) -> View {
             "settings.association.detail",
             update_button("settings.association.open", || {
                 spawn(async {
-                    if !open_url("ms-settings:defaultapps?registeredAppUser=Glyphly").await {
+                    if !open_url("ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReader")
+                        .await
+                    {
                         let _ = open_url("ms-settings:defaultapps").await;
                     }
                 });

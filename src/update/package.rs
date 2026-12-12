@@ -21,9 +21,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
+const ARCHIVE_ROOT: &str = "PDF-Reader";
 const APP: &str = "nsh/app.json";
 const FEED: &str = "nsh/assets/nsh-updater.json";
-const EXE: &str = "Glyphly.exe";
+const EXE: &str = "pdf-reader.exe";
 const DLL: &str = "pdfium.dll";
 
 #[derive(Deserialize)]
@@ -176,7 +177,7 @@ impl Installation {
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "glyphly-{}-{}-{}.zip",
+            "pdf-reader-{}-{}-{}.zip",
             std::process::id(),
             super::now(),
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -231,7 +232,7 @@ fn valid_archive(path: &Path, version: &str) -> Option<bool> {
         return None;
     }
     let mut read = |name: &str| {
-        let mut entry = zip.by_name(&format!("Glyphly/{name}")).ok()?;
+        let mut entry = zip.by_name(&format!("{ARCHIVE_ROOT}/{name}")).ok()?;
         if entry.size() > 65536 {
             return None;
         }
@@ -246,7 +247,7 @@ fn valid_archive(path: &Path, version: &str) -> Option<bool> {
     }
     let mut remaining = 512 * 1024 * 1024_u64;
     for name in package.files {
-        let entry = zip.by_name(&format!("Glyphly/{name}")).ok()?;
+        let entry = zip.by_name(&format!("{ARCHIVE_ROOT}/{name}")).ok()?;
         if !entry.is_file() || entry.is_symlink() || entry.size() == 0 {
             return None;
         }

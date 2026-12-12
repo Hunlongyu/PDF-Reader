@@ -45,7 +45,7 @@ fn windows_resources() -> String {
 
     // NSH's Windows class loads the application icon by resource ID 1.
     format!(
-        r#"1 ICON "assets/glyphly.ico"
+        r#"1 ICON "assets/pdf-reader.ico"
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
@@ -60,11 +60,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "Glyphly"
+            VALUE "FileDescription", "PDF Reader"
             VALUE "FileVersion", "{version}"
-            VALUE "InternalName", "Glyphly"
-            VALUE "OriginalFilename", "Glyphly.exe"
-            VALUE "ProductName", "Glyphly"
+            VALUE "InternalName", "pdf-reader"
+            VALUE "OriginalFilename", "pdf-reader.exe"
+            VALUE "ProductName", "PDF Reader"
             VALUE "ProductVersion", "{version}"
         END
     END
@@ -78,22 +78,22 @@ END
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/glyphly.ico");
+    println!("cargo:rerun-if-changed=assets/pdf-reader.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let script = out.join("glyphly.rc");
-    let resource = out.join("glyphly.res");
+    let script = out.join("pdf-reader.rc");
+    let resource = out.join("pdf-reader.res");
     fs::write(&script, windows_resources()).unwrap();
     let status = Command::new(resource_compiler().unwrap_or_else(|| "rc.exe".into()))
         .args(["/nologo", "/fo"])
         .arg(&resource)
         .arg(&script)
         .status()
-        .expect("Windows SDK rc.exe is required to embed Glyphly resources");
-    assert!(status.success(), "Failed to compile Glyphly resources");
-    println!("cargo:rustc-link-arg-bin=glyphly={}", resource.display());
+        .expect("Windows SDK rc.exe is required to embed PDF Reader resources");
+    assert!(status.success(), "Failed to compile PDF Reader resources");
+    println!("cargo:rustc-link-arg-bin=pdf-reader={}", resource.display());
 }

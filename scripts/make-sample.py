@@ -220,7 +220,7 @@ def make(output):
     output.parent.mkdir(parents=True, exist_ok=True)
     book = Canvas(str(output), pagesize=(W, H), invariant=1, pageCompression=1)
     book.setTitle("自然地理读本 · 山地与水系")
-    book.setAuthor("Glyphly")
+    book.setAuthor("PDF Reader")
     for n, (title, _, _) in enumerate(CHAPTERS, 1):
         book.bookmarkPage(str(n))
         book.addOutlineEntry(title, str(n))
@@ -237,7 +237,7 @@ def make(output):
 def make_web_links(output):
     """Exercise annotations, implicit URLs and rotated text independently."""
     book = Canvas(str(output), pagesize=(W, H), invariant=1, pageCompression=1)
-    book.setTitle("Glyphly · Web links")
+    book.setTitle("PDF Reader · Web links")
     # Keep the displayed URL and the actual annotation destination distinct.
     rows = [
         ("https://example.org/display", "https://example.com/target?q=leaf&lang=zh#section"),

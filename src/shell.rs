@@ -35,9 +35,9 @@ use std::{
     time::Duration,
 };
 
-// Stable through the Glyphly rename: preferences, recent files and single instance.
+// Preserve preferences, recent files and single-instance detection across renames.
 pub(crate) const APP_ID: &str = "org.hunlongyu.leafreader";
-const TITLE: &str = "Glyphly";
+const TITLE: &str = "PDF Reader";
 const CHROME: AdaptiveColor = AdaptiveColor::rgb(0xe9ecf1, 0x1b1e25);
 const BAR: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x262932);
 const CAPSULE: AdaptiveColor = AdaptiveColor::rgb(0xf3f5f9, 0x1c1f26);

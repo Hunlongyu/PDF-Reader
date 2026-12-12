@@ -17,7 +17,7 @@ const DICTIONARY: &str = concat!(
     "}"
 );
 pub static TRANSLATIONS: LazyLock<Translations> = LazyLock::new(|| {
-    Translations::from_json(DICTIONARY).expect("Invalid embedded Glyphly translations")
+    Translations::from_json(DICTIONARY).expect("Invalid embedded PDF Reader translations")
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

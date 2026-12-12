@@ -12,10 +12,10 @@ use std::sync::LazyLock;
 // share a single 64 KiB buffer, including when the tab strip is reordered.
 static LOGO: LazyLock<ImageSrc> = LazyLock::new(|| {
     let pixels = image::load_from_memory_with_format(
-        include_bytes!("../../assets/glyphly-ui.png"),
+        include_bytes!("../../assets/pdf-reader-ui.png"),
         image::ImageFormat::Png,
     )
-    .expect("embedded Glyphly logo")
+    .expect("embedded PDF Reader logo")
     .into_rgba8();
     ImageSrc::rgba(pixels.width(), pixels.height(), pixels.into_raw())
 });

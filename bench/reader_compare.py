@@ -1,4 +1,4 @@
-"""Process-only sampler for Glyphly and SumatraPDF on Windows.
+"""Process-only sampler for PDF Reader and SumatraPDF on Windows.
 
 Launch one app per run. Without --trial, leave the window open for visual
 verification or interactive testing. No keyboard, mouse or window automation. Requires
@@ -115,11 +115,11 @@ def main():
     parser.add_argument("app", choices=["leaf", "sum"])
     parser.add_argument("tag", type=str)
     parser.add_argument("--doc", type=Path, required=True)
-    parser.add_argument("--leaf", type=Path, default=ROOT / "dist/Glyphly/Glyphly.exe")
+    parser.add_argument("--leaf", type=Path, default=ROOT / "dist/PDF-Reader/pdf-reader.exe")
     parser.add_argument("--sumatra", type=Path)
-    parser.add_argument("--frames", action="store_true", help="record Glyphly draw submissions")
+    parser.add_argument("--frames", action="store_true", help="record PDF Reader draw submissions")
     parser.add_argument("--isolate", action="store_true",
-                        help="start a separate Glyphly benchmark with --frames")
+                        help="start a separate PDF Reader benchmark with --frames")
     parser.add_argument("--passive", action="store_true",
                         help="request a visible, non-activating benchmark window at launch")
     parser.add_argument("--modules", action="store_true",
@@ -137,7 +137,7 @@ def main():
     if a.trial and a.watch:
         parser.error("--trial cannot be used for an existing process")
     if a.isolate and (a.app != "leaf" or not a.frames or a.watch):
-        parser.error("--isolate requires a new Glyphly process with --frames")
+        parser.error("--isolate requires a new PDF Reader process with --frames")
     if not re.fullmatch("[a-zA-Z0-9_-]+", a.tag):
         parser.error("choose a unique short tag")
     output = OUT / f"{a.app}-{a.tag}"

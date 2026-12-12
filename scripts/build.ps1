@@ -26,8 +26,8 @@ if ($Versioned) {
     # Keep an existing reader session alive while staging a newer build.
     $releaseDir = Join-Path $releaseDir $version
 }
-$out = Join-Path $releaseDir 'Glyphly'
-$app = [ordered]@{ id = 'org.hunlongyu.leafreader'; version = $version; name = 'Glyphly' }
+$out = Join-Path $releaseDir 'PDF-Reader'
+$app = [ordered]@{ id = 'org.hunlongyu.leafreader'; version = $version; name = 'PDF Reader' }
 
 if ($GitHub -and $UpdateUrl) { throw 'Choose GitHub or UpdateUrl, not both.' }
 if (!$GitHub -and !$UpdateUrl -and ($PublicKey -or $BaseUrl)) { throw 'PublicKey and BaseUrl need an update source.' }
@@ -111,7 +111,7 @@ try {
     }
     Invoke-ReaderCargo -Arguments (@('build') + $flags)
     New-Item -ItemType Directory -Path "$out\nsh" -Force | Out-Null
-    Copy-Item -LiteralPath "$root\target\release\glyphly.exe" -Destination "$out\Glyphly.exe" -Force
+    Copy-Item -LiteralPath "$root\target\release\pdf-reader.exe" -Destination "$out\pdf-reader.exe" -Force
     Copy-Item -LiteralPath "$runtime\pdfium.dll" -Destination $out -Force
     Copy-Item -LiteralPath "$runtime\licenses" -Destination $out -Recurse -Force
     $utf8 = [Text.UTF8Encoding]::new($false)
@@ -140,7 +140,7 @@ try {
                 try {
                     $env:LEAF_TEST_RELEASE = $releaseDir
                     Invoke-ReaderCargo -Arguments (@('test') + $flags + @(
-                        '--bin', 'glyphly', '--', '--exact',
+                        '--bin', 'pdf-reader', '--', '--exact',
                         'update::package::tests::signed_distribution_is_installable', '--nocapture'))
                 } finally {
                     $env:LEAF_TEST_RELEASE = $previousTestRelease
@@ -150,11 +150,11 @@ try {
             Write-Warning 'Sign latest.json before distributing this update. Use -SigningKeyFile or the sign-update example.'
         }
         if ($Zip) {
-            Copy-Item -LiteralPath "$releaseDir\Glyphly-$version-windows-x86_64.zip" `
-                -Destination "$root\dist\Glyphly-win-x64.zip" -Force
+            Copy-Item -LiteralPath "$releaseDir\PDF-Reader-$version-windows-x86_64.zip" `
+                -Destination "$root\dist\PDF-Reader-win-x64.zip" -Force
         }
     }
-    Write-Output "Ready: $out\Glyphly.exe"
+    Write-Output "Ready: $out\pdf-reader.exe"
 } finally {
     $env:LEAF_UPDATE_CONFIG = $previousConfig
     $env:LEAF_DOWNLOAD_PAGE = $previousPage

@@ -1,53 +1,54 @@
-<h1 align="center">Glyphly</h1>
-
-<p align="center">一款轻巧的 Windows PDF 阅读器，适合查手册、读长文和对照多份资料。</p>
-
 <p align="center">
-  <img src="assets/badges.svg" width="386" alt="Windows x64 · v0.4.0 · 简体中文与 English">
+  <img src="assets/pdf-reader.png" width="76" alt="">
 </p>
 
-[![Glyphly 实机截图。浅色窗口用缩略图浏览《山川行记》，深色窗口通过目录跳到第三页。](assets/preview.png)](assets/preview.png)
+<h1 align="center">PDF Reader</h1>
 
-[下载安装版](https://github.com/Hunlongyu/Glyphly/releases/download/v0.4.0/Glyphly-0.4.0-setup.exe) · [下载便携版](https://github.com/Hunlongyu/Glyphly/releases/download/v0.4.0/Glyphly-0.4.0-windows-x86_64.zip) · [版本记录](https://github.com/Hunlongyu/Glyphly/releases)
+<p align="center">轻量的 Windows PDF 阅读器，安装包约 11 MB。支持多标签、全文搜索和断点续读。</p>
 
-## 阅读与查找
+<p align="center">
+  <img src="assets/badges.svg" width="386" alt="Windows x64 · v0.4.1 · 简体中文与 English">
+</p>
 
-- **同时看几份资料**　把 PDF 拖进窗口，用标签切换。每个标签都保留当前页和缩放比例，拖动标签即可调整顺序。
-- **下次接着读**　首页的最近文件会显示阅读进度。重启后自动恢复标签顺序和当前文档，回到上次的页内位置与缩放比例。其他标签切换时才加载。
-- **按章节定位**　展开或折叠目录，输入标题关键词即可找到藏在折叠章节中的小节。按回车跳到第一处匹配。
-- **对照搜索结果**　按 `Ctrl+F` 从当前页开始查找，可区分大小写、匹配完整单词。结果侧栏按页码升序排列，搜索框中的序号与列表一致。右侧滚动条会把密集的匹配合并成色条，点击色条可跳到附近的匹配。
-- **回到刚才读的地方**　点进目录或文内链接后，按鼠标侧键或 `Alt+←` 回到原位置。每个标签都有独立的前进和后退记录。
-- **边看边查**　双击选词，三击选段落，拖过分页处可连续选择。按 `Ctrl+C` 复制，按 `Ctrl+F` 在当前文档中查找选中文字，也可以右键用默认浏览器搜索。右键点击可提取的嵌入图片，可直接复制图片。
-- **处理文档链接**　单击网页链接用默认浏览器打开，单击邮箱地址用默认邮件应用撰写邮件。可在隐私设置中关闭外部链接。
-- **跟进文件变化**　其他程序保存新版 PDF 后，Glyphly 会自动刷新，尽量保留阅读位置和缩放比例。
+<p align="center">
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.1/PDF-Reader-0.4.1-setup.exe"><strong>下载安装版</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.1/PDF-Reader-0.4.1-windows-x86_64.zip"><strong>下载便携版</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
+</p>
 
-## 常用操作
+## 按目录读长文
 
-| 想做什么 | 操作 |
-| --- | --- |
-| 找到已打开或最近读过的文件 | `Ctrl+Shift+A` |
-| 打开搜索结果侧栏 | `Ctrl+Shift+F` |
-| 跳到下一处或上一处匹配 | `F3` 或 `Shift+F3` |
-| 关闭其他标签或右侧标签 | 右键单击要保留的标签 |
-| 复制文件路径或在资源管理器中定位 | 右键单击文档标签 |
-| 恢复刚关闭的标签 | `Ctrl+Shift+T` |
-| 跳到指定页 | `Ctrl+L`，输入页码后按回车 |
-| 查看文档属性、页数和当前页尺寸 | `Ctrl+D` |
-| 拖动放大的页面 | 按住 `Alt`，用鼠标左键拖动 |
-| 切换适合页宽与适合整页 | 点击缩放控件旁的适配按钮 |
-| 临时向右或向左旋转 90° | `Ctrl+R` 或 `Ctrl+Shift+R` |
-| 隐藏侧栏或进入全屏 | `Ctrl+B` 或 `F11` |
+打开带书签的 PDF，左侧默认显示目录。输入标题中的几个字，就能找到折叠在多级目录里的章节。查完引用的章节，点一下后退就能回到原来的段落。
 
-## 本地阅读
+[![浅色主题下的《山川行记》，左侧目录列出五个章节，右侧显示封面。](assets/screenshots/outline.png)](assets/screenshots/outline.png)
 
-Glyphly 以只读方式打开本地 PDF。全文查找在本机完成。使用右键网页搜索时，选中的文字会交给你选择的搜索引擎。查找时若整份文档都没有文字层，Glyphly 会给出提示。纯图片扫描件需要先做文字识别，才能查找和复制文字。
+## 在全文中定位关键词
 
-按 `Ctrl+,` 打开设置，可切换浅色、深色或跟随系统，选择简体中文或 English。在「工具栏」中可以隐藏不常用的按钮，调整各组内的顺序。安装版可从「常规」进入 Windows 设置，选择 Glyphly 作为默认 PDF 阅读器。
+搜索从当前页开始。比如在《自然地理读本》中查找「山谷」，左侧会按页码列出四处匹配的上下文。点击片段可以对照原文，也可以直接点击右侧滚动条上的标记跳转。
 
-最近文件、阅读位置和标签顺序都保存在本机，不保存文档密码。「隐私」中可分别关闭续读和会话恢复。清空最近文件会同时清除已保存的阅读位置与会话，保留原文件和当前打开的标签。
+[![在《自然地理读本》中查找“山谷”，侧栏显示匹配片段，正文高亮当前结果。](assets/screenshots/search.png)](assets/screenshots/search.png)
 
-PDF 由独立进程渲染。渲染进程异常退出时，窗口保留已打开的标签，并尝试恢复当前文档的阅读位置。加密文档可能需要重新输入密码。
+查英文资料时，可以区分大小写或只匹配完整单词。纯图片扫描件需要先做文字识别，才能查找和复制文字。
 
-「设置 → 关于」可以检查更新。自动更新默认开启，下载后由你确认安装。更新清单使用 Ed25519 签名，安装前会核对软件包的 SHA-256。便携版请解压到单独的文件夹，若目录中混有其他文件，可从版本页手动下载。
+## 按缩略图翻页
 
-[反馈问题](https://github.com/Hunlongyu/Glyphly/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/Glyphly/issues)
+只记得一张图的样子，也能从缩略图找到那一页。放大图表、旋转横向页面，或让整页适合窗口大小，都不会改动原文件。界面可选浅色、深色或跟随系统。
+
+[![深色主题下通过缩略图翻到《山川行记》第三页“山野入夜”。](assets/screenshots/thumbnails.png)](assets/screenshots/thumbnails.png)
+
+## 同时查阅多份资料
+
+- **从上次的位置继续**　每个标签分别记住阅读位置和缩放比例。重新启动时先显示上次正在读的文档，其余标签切换时再加载。
+- **摘录文字与图片**　可以跨页选择文字，直接在文档中查找选中的内容。文档允许复制时，还能单独复制可提取的嵌入图片。
+- **跟进文件变化**　其他程序重新生成 PDF 后，阅读器会自动刷新，尽量保留原来的阅读位置和缩放比例。
+- **独立渲染**　负责显示 PDF 的进程意外退出时，主窗口会保留打开的标签，并尝试恢复当前页面。
+
+## 本地阅读与安装
+
+PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最近文件和阅读进度保存在本机，可在「隐私」中清除或关闭记录。文档密码不会保存。主动选择网页搜索时，所选文字会发送给选定的搜索引擎。
+
+安装版可以在 Windows 设置中设为默认 PDF 阅读器。便携版解压到独立文件夹后，运行 `pdf-reader.exe` 即可。两种版本都可以在「设置 → 关于」中检查更新。
+
+[反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)
