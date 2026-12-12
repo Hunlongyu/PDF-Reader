@@ -64,17 +64,22 @@ PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最
 
 ### macOS 14 及以上
 
-Apple 芯片和 Intel Mac 共用一个下载包。解压后将 `PDF Reader.app` 拖到「应用程序」。在「设置 → 关于」中可以打开版本下载页，退出应用后手动替换旧版。
+Apple 芯片和 Intel Mac 共用一个下载包。[查看 Mac 版运行截图](assets/screenshots/macos.png)
+
+解压后将 `PDF Reader.app` 拖到「应用程序」。在「设置 → 关于」中可以打开版本下载页，退出应用后手动替换旧版。
 
 当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请核对发布页列出的 SHA-256，并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
 
 ### Linux x86_64
 
-已在 Ubuntu 24.04 上验证，需要 GTK 4.14 及以上和 glibc 2.39 及以上。[查看 Linux 版阅读和查找界面](assets/screenshots/linux.png)
+需要 GTK 4.14 及以上和 glibc 2.39 及以上。[查看 Linux 版阅读和查找界面](assets/screenshots/linux.png)
 
 登录 GitHub，打开 [Linux 构建页面](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml)，选择最近一次成功的构建，在 Artifacts 中下载 `linux-x86_64`。解压后按需选择其中一个包。
 
-- **安装版**　用软件安装器打开 `.deb`。安装后，可在文件管理器中将 PDF Reader 选为 PDF 文件的打开方式。
-- **便携版**　完整解压 `.tar.gz`，在解压目录中运行 `./pdf-reader`。请将 `libpdfium.so` 和程序保留在同一目录。
+| 发行版 | 选择哪个包 | 打开方式 |
+| --- | --- | --- |
+| Ubuntu 24.04、Debian 13 | `.deb` | 用软件安装器打开，安装后可设为 PDF 默认应用 |
+| Fedora 44 | `.rpm` | 用软件安装器打开，安装后可设为 PDF 默认应用 |
+| 其他满足上述依赖的发行版 | `.tar.gz` | 完整解压，在解压目录运行 `./pdf-reader`，保留旁边的 `libpdfium.so` |
 
 [构建与发布](docs/release.md) · [反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)
