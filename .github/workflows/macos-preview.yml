@@ -1,0 +1,49 @@
+name: macOS preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the published Mac app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          file="PDF-Reader-${tag#v}-macos-universal.zip"
+          hash=$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$file\") | .digest")
+          gh release download "$tag" --pattern "$file"
+          echo "${hash#sha256:}  $file" | shasum -a 256 --check
+          ditto -x -k "$file" target/preview
+          codesign --verify --deep --strict --all-architectures "target/preview/PDF Reader.app"
+      - name: Prepare the Chinese reading fixture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pdf-test"
+          python="$RUNNER_TEMP/pdf-test/bin/python"
+          "$python" -m pip install --only-binary=:all: pypdfium2==5.15.2 reportlab==5.1.3 pillow==13.0.0
+          export PDF_READER_TEST_FONT="$RUNNER_TEMP/NotoSansSC.ttf"
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/google/fonts/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf' -o "$PDF_READER_TEST_FONT"
+          echo "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da  $PDF_READER_TEST_FONT" | shasum -a 256 --check
+          "$python" scripts/make-sample.py
+      - name: Capture just the reader window after it renders
+        run: |
+          sw_vers
+          uname -m
+          python3 scripts/smoke-reader.py "target/preview/PDF Reader.app/Contents/MacOS/pdf-reader" --mac-window
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-ui
+          path: target/macos-ui/reading.png
+          if-no-files-found: error
+          retention-days: 7

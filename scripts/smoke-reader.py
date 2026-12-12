@@ -45,19 +45,57 @@ def check_ui(app, trace, after):
     return zoom
 
 
-def check(executable, handoff, ui):
+def capture_mac(app):
+    # Select only the visible document window owned by this process.
+    source = r"""
+import CoreGraphics
+import Foundation
+
+let pid = Int(CommandLine.arguments[1])!
+let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                         kCGNullWindowID) as! [[String: Any]]
+for window in windows {
+    guard window[kCGWindowOwnerPID as String] as? Int == pid,
+          window[kCGWindowLayer as String] as? Int == 0,
+          let bounds = window[kCGWindowBounds as String] as? [String: Any],
+          let width = bounds["Width"] as? Int, width > 500,
+          let number = window[kCGWindowNumber as String] as? Int else { continue }
+    print(number)
+    exit(0)
+}
+exit(1)
+"""
+    out = Path("target/macos-ui").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    script = out / "window.swift"
+    script.write_text(source)
+    time.sleep(0.7)
+    window = subprocess.check_output(["xcrun", "swift", str(script), str(app.pid)],
+                                     text=True, timeout=90).strip()
+    if not window.isdecimal() or int(window) <= 0 or app.poll() is not None:
+        sys.exit("Reader window unavailable")
+    subprocess.run(["screencapture", "-x", "-o", "-l", window, out / "reading.png"],
+                   check=True, timeout=15)
+
+
+def check(executable, handoff, ui, mac_window):
     with tempfile.TemporaryDirectory() as directory:
-        sample = Path(directory) / "阅读 test.pdf"
+        sample = Path(directory) / ("自然地理读本.pdf" if mac_window else "阅读 test.pdf")
         trace = sample.with_suffix(".jsonl")
-        if ui:
+        if ui or mac_window:
             sample.write_bytes(Path("target/samples/reading.pdf").read_bytes())
         else:
             generator = Path(__file__).with_name("make-smoke-pdf.py")
             subprocess.run([sys.executable, generator, sample], check=True)
         env = dict(os.environ, LEAF_PERF_LOG=str(trace), LEAF_BENCH_ISOLATED="0" if handoff else "1")
-        with subprocess.Popen([executable, sample], env=env, cwd=directory) as app:
+        command = [executable, sample]
+        if mac_window:
+            command.extend(["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"])
+        with subprocess.Popen(command, env=env, cwd=directory) as app:
             try:
                 first = wait_for_draw(app, trace)
+                if mac_window:
+                    capture_mac(app)
                 if ui:
                     first = check_ui(app, trace, first)
                 if handoff:
@@ -81,7 +119,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--handoff", action="store_true", help="Check a second launch on a private session bus.")
-    parser.add_argument("--ui", action="store_true", help="Exercise GTK zoom and capture the test window.")
+    visuals = parser.add_mutually_exclusive_group()
+    visuals.add_argument("--mac-window", action="store_true", help="Capture the published macOS app window.")
+    visuals.add_argument("--ui", action="store_true", help="Exercise GTK zoom and capture the test window.")
     args = parser.parse_args()
     # Preserve /usr/bin/pdf-reader when testing the Debian package's symlink.
-    check(args.executable.absolute(), args.handoff, args.ui)
+    check(args.executable.absolute(), args.handoff, args.ui, args.mac_window)
