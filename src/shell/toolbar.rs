@@ -4,6 +4,10 @@ use super::*;
 use serde::Serialize;
 
 const KEY: &str = "reader.toolbar.v1";
+const SLASH_WIDTH: f32 = 16.;
+const ZOOM_STEP_WIDTH: f32 = 32.;
+// Reserve space for 1000% without moving either button while zooming.
+const ZOOM_LABEL_WIDTH: f32 = 44.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Zone {
@@ -56,7 +60,7 @@ impl Tool {
     fn width(self) -> f32 {
         match self {
             Self::History => 2. * TOOL_BUTTON,
-            Self::Zoom => 2. * TOOL_BUTTON + ZOOM_WIDTH,
+            Self::Zoom => 2. * ZOOM_STEP_WIDTH + ZOOM_LABEL_WIDTH,
             _ => TOOL_BUTTON,
         }
     }
@@ -140,21 +144,17 @@ impl Profile {
 struct Layout {
     profile: Profile,
     inset: f32,
-    page: f32,
-    total: f32,
+    page_column: f32,
 }
 
 impl Layout {
     fn new(width: f32, count: usize, profile: Profile) -> Self {
-        let (page, total) = match count {
-            0..=999 if width < 640. => (44., 32.),
-            0..=9999 => (48., 40.),
-            _ => (60., 56.),
-        };
+        // Size both sides for the longest page in this document. The slash
+        // and the zoom controls stay put across page changes and edits.
+        let digits = count.max(10).ilog10() + 1;
         let mut layout = Self {
             profile,
-            page,
-            total,
+            page_column: 6. + 8. * digits as f32,
             inset: 8.,
         };
         // These are temporary layout decisions. No preference is lost on resize.
@@ -177,6 +177,10 @@ impl Layout {
         layout
     }
 
+    fn page_width(self) -> f32 {
+        self.page_column * 2. + SLASH_WIDTH
+    }
+
     fn width(self, zone: Zone) -> f32 {
         let divider = 1. + 2. * self.inset;
         let mut width = 0.;
@@ -185,7 +189,7 @@ impl Layout {
         }
         match zone {
             Zone::Left => width,
-            Zone::Center => width + self.page + self.total + 6.,
+            Zone::Center => width + self.page_width(),
             Zone::Right => width + TOOL_BUTTON + if width > 0. { divider } else { 0. },
         }
     }
@@ -267,17 +271,10 @@ fn control(ui: Ui, tool: Tool) -> View {
         }
         Tool::Zoom => row()
             .flex_none()
-            .child(
-                tool_button(
-                    Icon::Minus,
-                    || t!("toolbar.zoom_out"),
-                    move || ui.send("zoomOut"),
-                )
-                .disabled(empty),
-            )
+            .child(zoom_step(ui, Icon::Minus, "toolbar.zoom_out", "zoomOut"))
             .child(
                 action(|| t!("toolbar.zoom_reset"), move || ui.send("zoomReset"))
-                    .w(px(ZOOM_WIDTH))
+                    .w(px(ZOOM_LABEL_WIDTH))
                     .h(px(FIELD_HEIGHT))
                     .rounded(px(FIELD_RADIUS))
                     .disabled(empty)
@@ -295,14 +292,7 @@ fn control(ui: Ui, tool: Tool) -> View {
                         .text_color(INK),
                     ),
             )
-            .child(
-                tool_button(
-                    Icon::Plus,
-                    || t!("toolbar.zoom_in"),
-                    move || ui.send("zoomIn"),
-                )
-                .disabled(empty),
-            ),
+            .child(zoom_step(ui, Icon::Plus, "toolbar.zoom_in", "zoomIn")),
         Tool::Fullscreen => row().flex_none().child(
             when(ui.fullscreen, move || {
                 tool_button(
@@ -354,6 +344,14 @@ fn control(ui: Ui, tool: Tool) -> View {
     }
 }
 
+fn zoom_step(ui: Ui, glyph: Icon, hint: &'static str, command: &'static str) -> View {
+    tool_button(glyph, move || t!(hint), move || ui.send(command))
+        .w(px(ZOOM_STEP_WIDTH))
+        .h(px(FIELD_HEIGHT))
+        .rounded(px(FIELD_RADIUS))
+        .disabled(move || ui.state.with(|s| s.count == 0))
+}
+
 pub(super) fn bar(ui: Ui) -> View {
     let empty = move || ui.state.with(|s| s.count == 0);
     let layout = computed(move || {
@@ -363,70 +361,92 @@ pub(super) fn bar(ui: Ui) -> View {
             ui.preferences.toolbar.get(),
         )
     });
-    let pages = row()
-        .flex_none()
-        .h(px(TOOL_BUTTON))
-        .child(
-            when(ui.page_edit, move || {
-                // Select after the input's initial value is applied. Keep this
-                // callback on the mounted branch and preserve any early typing.
-                let initial = ui.page.get_untracked();
-                request_animation_frame(move |_| {
-                    if ui.page_edit.get() && ui.page.with(|s| s == &initial) {
-                        ui.select_page_number();
-                    }
-                });
-                field()
-                    .element_ref(&ui.page_ref)
-                    .auto_focus(true)
-                    .flex_none()
-                    .w(move || px(layout.get().page))
-                    .h(px(FIELD_HEIGHT))
-                    .px(px(4.))
-                    .rounded(px(FIELD_RADIUS))
-                    .border_color(CLEAR)
-                    .bg(CLEAR)
+    let column = move || px(layout.get().page_column);
+    let page_width = move || px(layout.get().page_width());
+    let total = move || {
+        row()
+            .flex_none()
+            .child(
+                text("/")
+                    .w(px(SLASH_WIDTH))
                     .text_center()
-                    .value(ui.page)
-                    .label(|| t!("toolbar.page"))
-                    .tooltip(hint(|| t!("toolbar.go_to")))
-                    .disabled(empty)
-                    .on_change(move |s: &str| ui.page.set(s.to_owned()))
-                    .on_blur(move || {
-                        ui.page_edit.set(false);
-                        ui.page.set(ui.state.with(page_number));
-                    })
-                    .on_submit(move |s: &str| {
-                        let count = ui.state.with(|s| s.count);
-                        if let Ok(n) = s.trim().parse::<usize>()
-                            && (1..=count).contains(&n)
-                        {
-                            ui.viewport.command("page", json!(n));
-                        }
-                        ui.page_ref.blur();
-                    })
-            })
-            .otherwise(move || {
-                action(|| t!("toolbar.go_to"), move || ui.edit_page())
-                    .w(move || px(layout.get().page))
-                    .h(px(FIELD_HEIGHT))
-                    .rounded(px(FIELD_RADIUS))
-                    .disabled(empty)
-                    .child(
-                        text(move || ui.page.get())
-                            .text_size(px(CONTROL))
-                            .text_color(INK),
-                    )
-            }),
-        )
-        .child(
-            text(move || ui.state.with(|s| format!("/ {}", s.count)))
+                    .text_color(SUBTLE)
+                    .text_size(px(CONTROL)),
+            )
+            .child(
+                text(move || ui.state.with(|s| s.count.to_string()))
+                    .text_color(SUBTLE)
+                    .text_size(px(CONTROL))
+                    .w(column),
+            )
+    };
+    let pages = row().flex_none().h(px(TOOL_BUTTON)).child(
+        when(ui.page_edit, move || {
+            // Select after the input's initial value is applied. Keep this
+            // callback on the mounted branch and preserve any early typing.
+            let initial = ui.page.get_untracked();
+            request_animation_frame(move |_| {
+                if ui.page_edit.get() && ui.page.with(|s| s == &initial) {
+                    ui.select_page_number();
+                }
+            });
+            let number = input()
+                .element_ref(&ui.page_ref)
+                .auto_focus(true)
+                .select_text_on_focus(true)
                 .flex_none()
-                .text_color(SUBTLE)
+                .w(column)
+                .h(px(FIELD_HEIGHT))
+                .px(px(0.))
                 .text_size(px(CONTROL))
-                .ml(px(6.0))
-                .w(move || px(layout.get().total)),
-        );
+                .text_color(INK)
+                .bg(CLEAR)
+                .text_right()
+                .value(ui.page)
+                .label(|| t!("toolbar.page"))
+                .tooltip(hint(|| t!("toolbar.go_to")))
+                .disabled(empty)
+                .on_change(move |s: &str| ui.page.set(s.to_owned()))
+                .on_blur(move || {
+                    ui.page_edit.set(false);
+                    ui.page.set(ui.state.with(page_number));
+                })
+                .on_submit(move |s: &str| {
+                    let count = ui.state.with(|s| s.count);
+                    if let Ok(n) = s.trim().parse::<usize>()
+                        && (1..=count).contains(&n)
+                    {
+                        ui.viewport.command("page", json!(n));
+                    }
+                    ui.page_ref.blur();
+                });
+            row()
+                .flex_none()
+                .w(page_width)
+                .h(px(FIELD_HEIGHT))
+                .rounded(px(FIELD_RADIUS))
+                .inset_ring(px(1.))
+                .inset_ring_color(ACCENT)
+                .child(number)
+                .child(total())
+        })
+        .otherwise(move || {
+            action(|| t!("toolbar.go_to"), move || ui.edit_page())
+                .flex_row()
+                .w(page_width)
+                .h(px(FIELD_HEIGHT))
+                .rounded(px(FIELD_RADIUS))
+                .disabled(empty)
+                .child(
+                    text(move || ui.page.get())
+                        .w(column)
+                        .text_right()
+                        .text_size(px(CONTROL))
+                        .text_color(INK),
+                )
+                .child(total())
+        }),
+    );
     toolbar_row()
         .child(dynamic(move || layout.get().group(ui, Zone::Left)))
         .child(pages)
@@ -485,7 +505,7 @@ mod tests {
             let layout = Layout::new(578., 200_000, profile);
             assert!(layout.needed() <= 578.);
             assert!(layout.width(Zone::Right) >= TOOL_BUTTON);
-            assert!(layout.width(Zone::Center) >= layout.page + layout.total);
+            assert!(layout.width(Zone::Center) >= layout.page_width());
             assert_eq!(Layout::new(1200., 200_000, profile).profile, profile);
         }
     }

@@ -7,13 +7,13 @@
 <p align="center">轻量的 Windows PDF 阅读器，安装包约 11 MB。支持多标签、全文搜索和断点续读。</p>
 
 <p align="center">
-  <img src="assets/badges.svg" width="386" alt="Windows x64 · v0.4.2 · 简体中文与 English">
+  <img src="assets/badges.svg" width="386" alt="Windows x64 · v0.4.3 · 简体中文与 English">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.2/PDF-Reader-0.4.2-setup.exe"><strong>下载安装版</strong></a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.3/PDF-Reader-0.4.3-setup.exe"><strong>下载安装版</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.2/PDF-Reader-0.4.2-windows-x86_64.zip"><strong>下载便携版</strong></a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.3/PDF-Reader-0.4.3-windows-x86_64.zip"><strong>下载便携版</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
 </p>

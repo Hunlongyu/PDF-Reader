@@ -13,6 +13,7 @@ mod tab_menu;
 mod tabs;
 mod toolbar;
 mod web_search;
+mod window;
 use crate::i18n::{self, Language};
 use crate::protocol::State;
 use crate::typography::{BODY, CONTROL, HEADING, caption};
@@ -103,7 +104,7 @@ pub fn run() -> std::process::ExitCode {
         app_id: APP_ID.into(),
         title: TITLE.into(),
         single_instance: !cfg!(feature = "bench-stages") && !crate::perf::isolated(),
-        size: (1200, 820),
+        size: window::FALLBACK,
         ..Default::default()
     };
     options.components.register(
@@ -726,14 +727,16 @@ fn Reader() -> impl IntoElement {
     bar.height = Some(px(tab_layout::STRIP_HEIGHT));
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(bar);
-    attrs.min_size = Some(Some(size(px(580.0), px(370.0))));
+    attrs.min_size = Some(Some(window::MIN_SIZE));
+    let launch = window::launch();
     let tabs = signal((Vec::<Option<PathBuf>>::new(), 0usize));
     let update = crate::update::Updater::new();
     desktop::window()
         .id("main")
         .attributes(attrs)
-        .default_size(size(px(1200.0), px(820.0)))
-        .restore_bounds(true)
+        .default_size(launch.content)
+        .default_position(launch.position)
+        .default_mode(launch.mode)
         .title(move || {
             tabs.with(|(names, i)| {
                 names
@@ -808,6 +811,7 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
         link_hover: signal(false),
         reveal: signal(false),
     };
+    window::remember(ui.window.get());
     let startup = json!(ui.startup());
     desktop::on_app_quit(move || {
         ui.flush_reading();
@@ -1128,7 +1132,6 @@ const TOOL_ICON: f32 = 22.;
 const TOOL_EDGE: f32 = (TOOL_HEIGHT - TOOL_BUTTON) / 2.;
 const FIELD_HEIGHT: f32 = 36.;
 const FIELD_RADIUS: f32 = 8.;
-const ZOOM_WIDTH: f32 = 52.;
 
 fn tool_action(label: impl IntoReactive<SharedString> + Copy, f: impl Fn() + 'static) -> View {
     action(label, f).size(px(TOOL_BUTTON))
