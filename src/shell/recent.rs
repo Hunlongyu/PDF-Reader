@@ -10,9 +10,7 @@ pub(super) struct RecentFiles {
     paths: Vec<PathBuf>,
 }
 
-pub(super) fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-}
+pub(super) use crate::protocol::same_path;
 
 // Never probe a drive or network share while restoring history.
 pub(super) fn valid(path: &Path) -> bool {
@@ -110,11 +108,11 @@ mod tests {
         let b = file("二/guide.pdf");
         assert!(files.record(a.clone()));
         assert!(files.record(b.clone()));
-        assert!(!files.record(file("二/GUIDE.PDF")));
+        assert!(!files.record(b.clone()));
         assert_eq!(files.paths(), &[b.clone(), a.clone()]);
         assert!(files.record(a.clone()));
         assert_eq!(files.paths(), &[a, b.clone()]);
-        assert!(files.remove(&file("一/GUIDE.pdf")));
+        assert!(files.remove(&file("一/guide.pdf")));
         assert!(!files.remove(&file("一/guide.pdf")));
         assert_eq!(files.paths(), &[b]);
     }
@@ -156,6 +154,10 @@ mod tests {
             file("a.pdf")
         ]);
         let loaded = RecentFiles::from_json(&raw.to_string());
-        assert_eq!(loaded.paths(), &[file("A.PDF"), file("b.pdf")]);
+        let mut expected = vec![file("A.PDF"), file("b.pdf")];
+        if !cfg!(windows) {
+            expected.push(file("a.pdf"));
+        }
+        assert_eq!(loaded.paths(), expected);
     }
 }

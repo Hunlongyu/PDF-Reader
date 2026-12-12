@@ -1,8 +1,10 @@
-//! Single native reading surface. Only this UI thread touches Direct2D
+//! Single native reading surface. Only the UI thread touches native drawing
 //! objects. All document and text handles live on the worker thread.
 mod draw;
 mod image_copy;
 mod input;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 mod marks;
 mod navigation;
 mod results;
@@ -26,10 +28,11 @@ use crate::{
     },
     renderer,
 };
-use nsh_core::platform::Locale;
-use nsh_platform_windows::{
-    ComponentContext, Cursor, NativeComponent, Pointer, PointerKind, Wheel,
-};
+#[cfg(target_os = "macos")]
+use macos::{ComponentContext, Pointer, PointerKind, Wheel};
+use nsh_core::{Cursor, platform::Locale};
+#[cfg(windows)]
+use nsh_platform_windows::{ComponentContext, NativeComponent, Pointer, PointerKind, Wheel};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -189,7 +192,7 @@ impl Tabs {
     fn index(&self, path: &Path) -> Option<usize> {
         self.slots.iter().position(|slot| {
             slot.as_ref()
-                .is_some_and(|t| t.path.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                .is_some_and(|t| crate::protocol::same_path(&t.path, path))
         })
     }
 
@@ -560,9 +563,9 @@ impl Viewport {
     }
 }
 
-impl NativeComponent for Viewport {
-    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
-        let s = self.reader.get_mut();
+impl Viewport {
+    fn apply_prop(&self, name: &str, value: Option<&Value>) {
+        let s = &mut *self.reader.borrow_mut();
         if name == "startup" {
             if !s.started
                 && let Some(start) = value.and_then(|v| Startup::deserialize(v).ok())
@@ -638,8 +641,8 @@ impl NativeComponent for Viewport {
         }
         s.cx.redraw();
     }
-    fn command(&mut self, name: &str, args: &Value) {
-        let s = self.reader.get_mut();
+    fn run_command(&self, name: &str, args: &Value) {
+        let mut s = self.reader.borrow_mut();
         if name == "trimIdle" {
             s.trim_idle();
             return;
@@ -647,7 +650,7 @@ impl NativeComponent for Viewport {
         s.command(name, args);
         s.cx.redraw();
     }
-    fn draw(&self, dc: &Dc, size: Point) {
+    fn render(&self, dc: &Dc, size: Point) {
         if size.0 < 1. || size.1 < 1. {
             return;
         }
@@ -661,6 +664,36 @@ impl NativeComponent for Viewport {
             s.publish_position();
         }
     }
+    fn handle_wheel(&self, e: &Wheel) {
+        let mut s = self.reader.borrow_mut();
+        s.wheel(e);
+        s.cx.redraw();
+    }
+    fn handle_pointer(&self, e: &Pointer) {
+        let mut s = self.reader.borrow_mut();
+        #[cfg(target_os = "macos")]
+        {
+            // AppKit sends movement directly to the hosted NSView.
+            s.alt_held = alt_pan(e.alt, e.ctrl);
+        }
+        if s.pointer(e) {
+            s.cx.redraw()
+        }
+        s.sync_link_hover();
+    }
+}
+
+#[cfg(windows)]
+impl NativeComponent for Viewport {
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        self.apply_prop(name, value);
+    }
+    fn command(&mut self, name: &str, args: &Value) {
+        self.run_command(name, args);
+    }
+    fn draw(&self, dc: &Dc, size: Point) {
+        self.render(dc, size);
+    }
     fn hit(&self, _x: f32, _y: f32, _size: Point) -> bool {
         self.reader.borrow().tabs.current().is_some()
     }
@@ -668,17 +701,11 @@ impl NativeComponent for Viewport {
         Some(self.reader.borrow().cursor((x, y)))
     }
     fn wheel(&mut self, e: &Wheel) -> bool {
-        let s = self.reader.get_mut();
-        s.wheel(e);
-        s.cx.redraw();
+        self.handle_wheel(e);
         true
     }
     fn pointer(&mut self, e: &Pointer) -> bool {
-        let s = self.reader.get_mut();
-        if s.pointer(e) {
-            s.cx.redraw()
-        }
-        s.sync_link_hover();
+        self.handle_pointer(e);
         true
     }
 }
@@ -856,10 +883,7 @@ impl Reader {
     fn open(&mut self, tab: Tab) {
         if self.layout.is_some()
             && let Some(current) = self.tabs.current()
-            && current
-                .path
-                .as_os_str()
-                .eq_ignore_ascii_case(tab.path.as_os_str())
+            && crate::protocol::same_path(&current.path, &tab.path)
         {
             self.cx.emit("recentOpen", json!(current.path));
             return;
@@ -1569,7 +1593,11 @@ mod tests {
                 ..Tab::default()
             });
         }
-        assert_eq!(tabs.index(Path::new(r"c:\B\手册.PDF")), Some(1));
+        assert_eq!(tabs.index(&paths[1]), Some(1));
+        assert_eq!(
+            tabs.index(Path::new(r"c:\B\手册.PDF")),
+            cfg!(windows).then_some(1)
+        );
         assert_eq!(tabs.index(Path::new(r"C:\missing\手册.pdf")), None);
         let mut state = State::default();
         assert!(json!(state).get("tabs").is_none());

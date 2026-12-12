@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU};
 
 pub(crate) fn alt_pan(alt: bool, ctrl: bool) -> bool {
@@ -7,6 +8,17 @@ pub(crate) fn alt_pan(alt: bool, ctrl: bool) -> bool {
     alt && !ctrl
 }
 
+#[cfg(target_os = "macos")]
+fn alt_still_down() -> bool {
+    use nsh_platform_macos::objc2_app_kit::{NSEvent, NSEventModifierFlags as Flags};
+    let flags = NSEvent::modifierFlags_class();
+    alt_pan(
+        flags.contains(Flags::Option),
+        flags.contains(Flags::Control),
+    )
+}
+
+#[cfg(windows)]
 fn alt_still_down() -> bool {
     // NSH's captured pointer uses the modifiers from the original press.
     // Query this UI thread's state only during an actual Alt drag.
@@ -619,6 +631,7 @@ impl Reader {
                 }
                 self.drag = Drag::None;
             }
+            #[cfg(windows)]
             _ => {}
         }
         true

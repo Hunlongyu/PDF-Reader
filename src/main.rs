@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod i18n;
 mod layout;
@@ -9,6 +9,7 @@ mod protocol;
 mod renderer;
 mod shell;
 mod typography;
+#[cfg(windows)]
 mod update;
 mod viewport;
 mod web_url;

@@ -3,6 +3,12 @@ use crate::{
     protocol::{PageLink, Point, Rect, Tile},
 };
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+#[path = "paint_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{Canvas, Dc, Image, TextFormats};
+#[cfg(windows)]
 use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
@@ -12,12 +18,15 @@ use windows::{
     core::{Interface, Result, w},
 };
 
+#[cfg(windows)]
 pub type Dc = ID2D1DeviceContext;
+#[cfg(windows)]
 pub type Image = ID2D1Bitmap1;
 
 pub fn contains((x, y, w, h): Rect, (u, v): Point) -> bool {
     u >= x && u < x + w && v >= y && v < y + h
 }
+#[cfg(windows)]
 fn rect((x, y, w, h): Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: x,
@@ -26,6 +35,7 @@ fn rect((x, y, w, h): Rect) -> D2D_RECT_F {
         bottom: y + h,
     }
 }
+#[cfg(windows)]
 fn color(c: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((c >> 16) & 255) as f32 / 255.,
@@ -37,12 +47,14 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
 
 // Only a small fixed set of font sizes and alignments is requested by the
 // reader. DirectWrite formats are independent of the D2D target and DPI.
+#[cfg(windows)]
 #[derive(Default)]
 pub struct TextFormats {
     factory: Option<IDWriteFactory>,
     formats: HashMap<u32, IDWriteTextFormat>,
 }
 
+#[cfg(windows)]
 pub struct Canvas<'a> {
     dc: Dc,
     brush: ID2D1SolidColorBrush,
@@ -50,6 +62,7 @@ pub struct Canvas<'a> {
     label: Vec<u16>,
     pub dpi: f32,
 }
+#[cfg(windows)]
 impl<'a> Canvas<'a> {
     pub fn new(dc: &Dc, types: &'a mut TextFormats) -> Result<Self> {
         // NSH owns the draw pass, its transform and clip. Do not call BeginDraw
@@ -271,6 +284,7 @@ impl<'a> Canvas<'a> {
 
 #[derive(Default)]
 pub struct Cache {
+    #[cfg(windows)]
     device: Option<ID2D1Device>,
     items: HashMap<Tile, (u64, Image)>,
     // Empty lists also count as a hit on subsequent zooms and tiles.
@@ -282,6 +296,7 @@ impl Cache {
     /// Outside the draw pass, after a substantial eviction and a quiet
     /// period, let the driver retire deferred allocations. Never change
     /// NSH's render targets, flush its context, or evict the working set.
+    #[cfg(windows)]
     pub fn release_idle(&self) {
         let Some(device) = &self.device else { return };
         // SAFETY: native commands run on this device's owning UI thread.
@@ -296,6 +311,7 @@ impl Cache {
             }
         }
     }
+    #[cfg(windows)]
     pub fn check(&mut self, dc: &Dc) {
         let dev = unsafe { dc.GetDevice() }.ok();
         if self.device != dev {
@@ -305,6 +321,13 @@ impl Cache {
         }
         self.stamp += 1;
     }
+    // CGImage owns its pixels independently of the current NSView context.
+    #[cfg(target_os = "macos")]
+    pub fn check(&mut self, _dc: &Dc) {
+        self.stamp += 1;
+    }
+    #[cfg(target_os = "macos")]
+    pub fn release_idle(&self) {}
     pub fn store(&mut self, t: Tile, bmp: Image, links: Option<Vec<PageLink>>) {
         self.items.insert(t, (self.stamp, bmp));
         if let Some(links) = links {
@@ -412,7 +435,7 @@ impl Cache {
                 .keys()
                 .any(|tile| !tile.thumb && tile.page == *page)
         });
-        self.should_trim()
+        self.should_trim() && cfg!(windows)
     }
 
     // A typical A4 page is 3.4 MiB. Count evictions across successive

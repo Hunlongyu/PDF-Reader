@@ -1,6 +1,8 @@
 //! Interface type only. PDFium chooses fonts for the document itself.
 use nsh_core::{element::Text, prelude::*};
+#[cfg(windows)]
 use std::sync::LazyLock;
+#[cfg(windows)]
 use windows::{
     Win32::UI::WindowsAndMessaging::{
         NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
@@ -14,6 +16,7 @@ pub const HEADING: f32 = 14.;
 
 // NSH's system-ui resolves the Windows message font. Use the same source for
 // the sidebar drawn directly by DirectWrite, including on non-Chinese PCs.
+#[cfg(windows)]
 pub static MESSAGE_FONT: LazyLock<HSTRING> = LazyLock::new(|| {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
@@ -37,6 +40,7 @@ pub static MESSAGE_FONT: LazyLock<HSTRING> = LazyLock::new(|| {
     }
 });
 
+#[cfg(windows)]
 fn han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
 }
@@ -44,6 +48,7 @@ fn han(c: char) -> bool {
 // At 12 physical pixels YaHei UI grid-fits away fine strokes (e.g. 章).
 // Increase only Han runs to the next hinting threshold and keep their
 // advance at 12 logical pixels. Latin glyphs retain their native spacing.
+#[cfg(windows)]
 fn correction(scale: f32) -> f32 {
     let physical = CONTROL * scale;
     if physical.round() == 12. {
@@ -53,6 +58,12 @@ fn correction(scale: f32) -> f32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn caption(name: String) -> Text {
+    text(name).text_size(px(CONTROL))
+}
+
+#[cfg(windows)]
 pub fn caption(name: String) -> Text {
     let extra = correction(pixel_ratio());
     if extra == 0. || !name.chars().any(han) {
@@ -75,7 +86,7 @@ pub fn caption(name: String) -> Text {
     label
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::{ImageHit, MAX_IMAGE_PIXELS};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{GlobalFree, HANDLE},
     Graphics::Gdi::BITMAPINFOHEADER,
@@ -78,7 +79,7 @@ impl Reader {
             return;
         }
         // A probe may open the menu, but only a second request explicitly
-        // initiated by the menu item can write to the Windows clipboard.
+        // initiated by the menu item can write to the system clipboard.
         if !std::mem::take(&mut state.copying) {
             if let Some(target) = &mut state.target
                 && !target.offered
@@ -107,11 +108,48 @@ impl Reader {
     }
 }
 
-fn header(width: u32, height: u32, len: usize) -> Option<BITMAPINFOHEADER> {
+fn valid_bitmap(width: u32, height: u32, len: usize) -> Option<()> {
     let count = width.checked_mul(height)?;
     if count == 0 || count > MAX_IMAGE_PIXELS || len != count as usize * 4 {
         return None;
     }
+    Some(())
+}
+
+#[cfg(target_os = "macos")]
+fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use nsh_platform_macos::{
+        objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG},
+        objc2_foundation::NSData,
+    };
+    if valid_bitmap(width, height, pixels.len()).is_none() {
+        return false;
+    }
+    // The renderer sends a bottom-up BGRA DIB on both platforms.
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for row in pixels.chunks_exact(width as usize * 4).rev() {
+        for &[b, g, r, a] in row.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let mut png = Vec::new();
+    if PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+        .is_err()
+    {
+        return false;
+    }
+    let data = NSData::from_vec(png);
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // AppKit exports a process-lifetime NSString constant.
+    pasteboard.setData_forType(Some(&data), unsafe { NSPasteboardTypePNG })
+}
+
+#[cfg(windows)]
+fn header(width: u32, height: u32, len: usize) -> Option<BITMAPINFOHEADER> {
+    valid_bitmap(width, height, len)?;
     Some(BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: width as i32,
@@ -125,6 +163,7 @@ fn header(width: u32, height: u32, len: usize) -> Option<BITMAPINFOHEADER> {
 
 // Use CF_DIB so Paint and older Win32 paste targets can read the image
 // directly without a PNG/base64 round trip on the foreground thread.
+#[cfg(windows)]
 fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
     const CF_DIB: u32 = 8;
     let Some(info) = header(width, height, pixels.len()) else {
@@ -165,14 +204,20 @@ fn write_bitmap(width: u32, height: u32, pixels: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn clipboard_header_requires_a_complete_bounded_image() {
         let info = header(3, 2, 24).unwrap();
         assert_eq!((info.biWidth, info.biHeight, info.biSizeImage), (3, 2, 24));
         assert_eq!((info.biBitCount, info.biPlanes, info.biSize), (32, 1, 40));
-        assert!(header(3, 2, 23).is_none());
-        assert!(header(0, 1, 0).is_none());
-        assert!(header(u32::MAX, 2, 0).is_none());
-        assert!(header(MAX_IMAGE_PIXELS, 2, MAX_IMAGE_PIXELS as usize * 8).is_none());
+    }
+
+    #[test]
+    fn clipboard_checks_dimensions_before_allocating() {
+        assert!(valid_bitmap(3, 2, 24).is_some());
+        assert!(valid_bitmap(3, 2, 23).is_none());
+        assert!(valid_bitmap(0, 1, 0).is_none());
+        assert!(valid_bitmap(u32::MAX, 2, 0).is_none());
+        assert!(valid_bitmap(MAX_IMAGE_PIXELS, 2, MAX_IMAGE_PIXELS as usize * 8).is_none());
     }
 }

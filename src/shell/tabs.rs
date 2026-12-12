@@ -92,7 +92,7 @@ fn draggable(title: View, ui: Ui, i: usize, layout: TabLayout) -> View {
         .claim_touches(TouchClaim::on_move().ask(move |r: &ClaimRequest| {
             let g = r.event.gesture;
             if g.active_touches == 1 && g.delta.x.0.abs() > 6. {
-                origin.replace(g.origin.x.0);
+                origin.replace(g.origin.x.0 - desktop::title_bar().left.0);
                 r.claim();
             }
         }))
@@ -102,19 +102,22 @@ fn draggable(title: View, ui: Ui, i: usize, layout: TabLayout) -> View {
                 from: i,
                 first: layout.first,
                 origin: origin.get(),
-                x: e.page.x.0,
+                x: e.page.x.0 - desktop::title_bar().left.0,
             }));
         })
         .on_responder_move(move |e: &ResponderEvent| {
             if let Some(d) = drag.get_untracked() {
-                drag.set(Some(TabDrag { x: e.page.x.0, ..d }));
+                drag.set(Some(TabDrag {
+                    x: e.page.x.0 - desktop::title_bar().left.0,
+                    ..d
+                }));
             }
         })
         .on_responder_terminate(move |_: &ResponderEvent| drag.set(None))
         .on_responder_release(move |e: &ResponderEvent| {
             if let Some(mut d) = drag.get_untracked() {
                 drag.set(None);
-                d.x = e.page.x.0;
+                d.x = e.page.x.0 - desktop::title_bar().left.0;
                 let to = d.target(layout);
                 if to != i {
                     ui.first_tab.replace(d.first);
@@ -292,7 +295,7 @@ pub(super) fn strip(ui: Ui) -> View {
     row()
         .h(px(STRIP_HEIGHT))
         .flex_none()
-        .pl(px(6.))
+        .pl(|| px(desktop::title_bar().left.0 + 6.))
         .pr(|| px(desktop::title_bar().right.0 + 8.))
         .bg(CHROME)
         .window_drag(true)
@@ -311,7 +314,8 @@ pub(super) fn strip(ui: Ui) -> View {
                     .child(logo().size(px(16.)))
                     .child(text(TITLE).text_size(px(CONTROL)).text_color(INK));
             }
-            let space = window().width.0 - desktop::title_bar().right.0 - START - RIGHT;
+            let bar = desktop::title_bar();
+            let space = window().width.0 - bar.left.0 - bar.right.0 - START - RIGHT;
             let layout = TabLayout::new(space, paths.len(), active, ui.first_tab.get());
             ui.first_tab.replace(layout.first);
             // Never let an old gesture address a rebuilt strip (resize, open, close).

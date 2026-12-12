@@ -2,14 +2,17 @@
 //! worker thread. No function in this module takes ownership of a PDF file.
 mod images;
 mod links;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
 mod word;
 use crate::protocol::{DocumentProperties, PageLink, PageMatches, PdfError};
 use std::{
     cell::Cell,
     collections::HashSet,
-    ffi::{CString, c_char, c_void},
+    ffi::{CString, c_char, c_ulong, c_void},
     fs::File,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::Path,
     ptr::{null, null_mut},
     sync::{
@@ -67,26 +70,11 @@ unsafe extern "C" fn should_pause(pause: *mut Pause) -> i32 {
     unsafe { (*(*pause).user).load(Ordering::Relaxed) as i32 }
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
-    fn FreeLibrary(module: Handle) -> i32;
-    fn GetProcAddress(module: Handle, name: *const c_char) -> Handle;
-    fn SetFilePointerEx(file: Handle, offset: i64, position: *mut i64, origin: u32) -> i32;
-    fn ReadFile(
-        file: Handle,
-        buffer: *mut u8,
-        size: u32,
-        read: *mut u32,
-        overlapped: Handle,
-    ) -> i32;
-}
-
-// FPDF_FILEACCESS uses unsigned long, which is 32 bits even on Windows x64.
+// PDFium's unsigned long is 32 bits on Windows x64 and 64 bits on macOS.
 #[repr(C)]
 struct FileAccess {
-    length: u32,
-    get_block: unsafe extern "C" fn(Handle, u32, *mut u8, u32) -> i32,
+    length: c_ulong,
+    get_block: unsafe extern "C" fn(Handle, c_ulong, *mut u8, c_ulong) -> i32,
     param: Handle,
 }
 
@@ -95,38 +83,51 @@ struct Source {
     _file: File,
 }
 
+impl Source {
+    fn new(file: File, length: u64) -> Option<Box<Self>> {
+        #[cfg(windows)]
+        let length = c_ulong::try_from(length).ok()?;
+        Some(Box::new(Self {
+            access: FileAccess {
+                length,
+                get_block: read_block,
+                param: Self::handle(&file),
+            },
+            _file: file,
+        }))
+    }
+}
+
 #[cfg(test)]
 static SOURCE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// A single worker owns the synchronous handle. Pass PDFium's uninitialized
-// output buffer directly to Windows, without forming a Rust slice over it.
-unsafe extern "C" fn read_block(file: Handle, offset: u32, buffer: *mut u8, size: u32) -> i32 {
+// PDFium may hand us uninitialized memory. Pass it directly to the OS.
+unsafe extern "C" fn read_block(
+    file: Handle,
+    offset: c_ulong,
+    buffer: *mut u8,
+    size: c_ulong,
+) -> i32 {
     if size == 0 {
         return 1;
     }
-    let mut read = 0;
-    if buffer.is_null()
-        || unsafe { SetFilePointerEx(file, i64::from(offset), null_mut(), 0) } == 0
-        || unsafe { ReadFile(file, buffer, size, &mut read, null_mut()) } == 0
-    {
+    // The document retains the boxed Source until FPDF_CloseDocument returns.
+    if buffer.is_null() || !unsafe { Source::read(file, offset, buffer, size) } {
         return 0;
     }
     #[cfg(test)]
-    SOURCE_BYTES.fetch_add(u64::from(read), Ordering::Relaxed);
-    i32::from(read == size)
+    {
+        #[cfg(windows)]
+        let size = u64::from(size);
+        SOURCE_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+    1
 }
 
 struct Module(Handle);
-impl Drop for Module {
-    fn drop(&mut self) {
-        unsafe {
-            FreeLibrary(self.0);
-        }
-    }
-}
 
-// The declarations mirror public/fpdf*.h on Windows. Resolve every entry
-// before initializing the engine, so a mismatched DLL fails cleanly.
+// The declarations mirror public/fpdf*.h. Resolve every entry before
+// initializing the engine, so a mismatched library fails cleanly.
 macro_rules! pdfium_api {
     ($(fn $name:ident($($arg:ty),*) $(-> $ret:ty)?;)+) => {
         #[allow(non_snake_case)]
@@ -137,7 +138,7 @@ macro_rules! pdfium_api {
             fn load(module: &Module) -> Result<Self, PdfError> {
                 Ok(Self { $($name: {
                     let name = concat!(stringify!($name), "\0");
-                    let address = unsafe { GetProcAddress(module.0, name.as_ptr().cast()) };
+                    let address = unsafe { module.symbol(name.as_ptr().cast()) };
                     if address.is_null() {
                         return Err(PdfError::with_detail("pdf.missing_symbol", stringify!($name)));
                     }
@@ -153,11 +154,11 @@ pdfium_api! {
     fn FPDF_DestroyLibrary();
     fn FPDF_LoadDocument(*const c_char, *const c_char) -> Handle;
     fn FPDF_LoadCustomDocument(*mut FileAccess, *const c_char) -> Handle;
-    fn FPDF_GetLastError() -> u32;
+    fn FPDF_GetLastError() -> c_ulong;
     fn FPDF_CloseDocument(Handle);
-    fn FPDF_GetDocPermissions(Handle) -> u32;
+    fn FPDF_GetDocPermissions(Handle) -> c_ulong;
     fn FPDF_GetFileVersion(Handle, *mut i32) -> i32;
-    fn FPDF_GetMetaText(Handle, *const c_char, *mut c_void, u32) -> u32;
+    fn FPDF_GetMetaText(Handle, *const c_char, *mut c_void, c_ulong) -> c_ulong;
     fn FPDF_GetPageCount(Handle) -> i32;
     fn FPDF_GetPageSizeByIndexF(Handle, i32, *mut Size) -> i32;
     fn FPDF_LoadPage(Handle, i32) -> Handle;
@@ -167,7 +168,7 @@ pdfium_api! {
     fn FPDFPageObj_GetType(Handle) -> i32;
     fn FPDFPageObj_GetMatrix(Handle, *mut [f32; 6]) -> i32;
     fn FPDFFormObj_CountObjects(Handle) -> i32;
-    fn FPDFFormObj_GetObject(Handle, u32) -> Handle;
+    fn FPDFFormObj_GetObject(Handle, c_ulong) -> Handle;
     fn FPDFImageObj_GetImagePixelSize(Handle, *mut u32, *mut u32) -> i32;
     fn FPDFImageObj_GetBitmap(Handle) -> Handle;
     fn FPDFBitmap_GetBuffer(Handle) -> Handle;
@@ -189,7 +190,7 @@ pdfium_api! {
     fn FPDFText_GetCharBox(Handle, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32;
     fn FPDFText_GetTextIndexFromCharIndex(Handle, i32) -> i32;
     fn FPDFText_GetCharIndexFromTextIndex(Handle, i32) -> i32;
-    fn FPDFText_FindStart(Handle, *const u16, u32, i32) -> Handle;
+    fn FPDFText_FindStart(Handle, *const u16, c_ulong, i32) -> Handle;
     fn FPDFText_FindClose(Handle);
     fn FPDFText_FindNext(Handle) -> i32;
     fn FPDFText_GetSchResultIndex(Handle) -> i32;
@@ -200,12 +201,12 @@ pdfium_api! {
     fn FPDFText_GetText(Handle, i32, i32, *mut u16) -> i32;
     fn FPDFBookmark_GetFirstChild(Handle, Handle) -> Handle;
     fn FPDFBookmark_GetNextSibling(Handle, Handle) -> Handle;
-    fn FPDFBookmark_GetTitle(Handle, Handle, u32) -> u32;
+    fn FPDFBookmark_GetTitle(Handle, Handle, c_ulong) -> c_ulong;
     fn FPDFBookmark_GetDest(Handle, Handle) -> Handle;
     fn FPDFBookmark_GetAction(Handle) -> Handle;
-    fn FPDFAction_GetType(Handle) -> u32;
+    fn FPDFAction_GetType(Handle) -> c_ulong;
     fn FPDFAction_GetDest(Handle, Handle) -> Handle;
-    fn FPDFAction_GetURIPath(Handle, Handle, *mut c_void, u32) -> u32;
+    fn FPDFAction_GetURIPath(Handle, Handle, *mut c_void, c_ulong) -> c_ulong;
     fn FPDFDest_GetDestPageIndex(Handle, Handle) -> i32;
     fn FPDFLink_Enumerate(Handle, *mut i32, *mut Handle) -> i32;
     fn FPDFLink_GetAnnotRect(Handle, *mut FsRectF) -> i32;
@@ -243,7 +244,7 @@ impl Drop for Owned {
 
 pub struct Engine {
     api: Api,
-    // Drop order matters. Unload the DLL before releasing the single-engine lock.
+    // Unload the library before releasing the single-engine lock.
     _module: Module,
     _guard: MutexGuard<'static, ()>,
 }
@@ -252,26 +253,7 @@ impl Engine {
     pub fn new() -> Result<Self, PdfError> {
         static SINGLE_ENGINE: Mutex<()> = Mutex::new(());
         let guard = SINGLE_ENGINE.try_lock().map_err(|_| "pdf.engine_busy")?;
-        #[cfg(not(test))]
-        let path = std::env::current_exe()
-            .map_err(|e| PdfError::with_detail("pdf.app_path", e.to_string()))?
-            .with_file_name("pdfium.dll");
-        // Cargo may place the test executable outside this checkout.
-        #[cfg(test)]
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/win-x64/pdfium.dll");
-        if !path.is_absolute() {
-            return Err("pdf.app_dir".into());
-        }
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-        let raw = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), 0x100 | 0x800) };
-        if raw.is_null() {
-            return Err(PdfError::with_detail(
-                "pdf.load_dll",
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        let module = Module(raw);
+        let module = Module::load()?;
         let api = Api::load(&module)?;
         unsafe {
             (api.FPDF_InitLibrary)();
@@ -295,20 +277,11 @@ impl Engine {
         const UNREADABLE: &str = "pdf.unreadable";
         let file = File::open(path).map_err(|_| UNREADABLE)?;
         let length = file.metadata().map_err(|_| UNREADABLE)?.len();
-        let (raw, source) = if let Ok(length) = u32::try_from(length) {
-            let mut source = Box::new(Source {
-                access: FileAccess {
-                    length,
-                    get_block: read_block,
-                    param: file.as_raw_handle(),
-                },
-                _file: file,
-            });
+        let (raw, source) = if let Some(mut source) = Source::new(file, length) {
             let doc = unsafe { (api.FPDF_LoadCustomDocument)(&mut source.access, password) };
             (doc, Some(source))
         } else {
             // Keep large-file support without truncating a 64-bit length.
-            drop(file);
             let path = CString::new(path.to_str().ok_or("pdf.path_invalid")?)
                 .map_err(|_| "pdf.path_invalid")?;
             (
@@ -402,7 +375,7 @@ impl Document<'_> {
         // PDFium reports bytes including the UTF-16 terminator. Ignore oversized
         // fields rather than allocating an unbounded buffer for untrusted data.
         let mut buf = [0u16; 2048];
-        let limit = std::mem::size_of_val(&buf) as u32;
+        let limit = std::mem::size_of_val(&buf) as c_ulong;
         let bytes = unsafe {
             (self.api.FPDF_GetMetaText)(self.raw.0, key.as_ptr(), buf.as_mut_ptr().cast(), limit)
         };
@@ -748,7 +721,7 @@ impl Document<'_> {
         let needle: Vec<_> = query.encode_utf16().chain([0]).collect();
         let api = self.api;
         // FPDF_MATCHCASE and FPDF_MATCHWHOLEWORD are independent bits.
-        let flags = u32::from(options.match_case) | (u32::from(options.whole_word) << 1);
+        let flags = c_ulong::from(options.match_case) | (c_ulong::from(options.whole_word) << 1);
         let raw = unsafe { (api.FPDFText_FindStart)(text.0, needle.as_ptr(), flags, 0) };
         let finder = Owned::new(raw, api.FPDFText_FindClose, "pdf.find")?;
         let mut results = PageMatches {
@@ -993,7 +966,7 @@ impl Document<'_> {
         let doc = self.raw.0;
         unsafe {
             if dest.is_null() {
-                const GOTO: u32 = 1;
+                const GOTO: c_ulong = 1;
                 if action.is_null() || (api.FPDFAction_GetType)(action) != GOTO {
                     return None;
                 }
@@ -1093,7 +1066,7 @@ impl Document<'_> {
                     continue;
                 }
                 let mut buf = [0u16; 1024];
-                let cap = std::mem::size_of_val(&buf) as u32;
+                let cap = std::mem::size_of_val(&buf) as c_ulong;
                 let n = (api.FPDFBookmark_GetTitle)(bookmark, buf.as_mut_ptr().cast(), cap);
                 if !(4..=cap).contains(&n) {
                     continue;
@@ -1112,6 +1085,57 @@ impl Document<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires the platform PDFium library under runtime/"]
+    fn renders_pdf_with_native_library() {
+        use std::fmt::Write;
+        let _exclusive = ENGINE_TEST.lock().unwrap();
+        // One page with a red rectangle. No external fonts or sample PDFs needed.
+        let commands = "1 0 0 rg 8 8 16 16 re f";
+        let stream = format!(
+            "<< /Length {} >>\nstream\n{commands}\nendstream",
+            commands.len()
+        );
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 32 32] /Resources <<>> /Contents 4 0 R >>",
+            &stream,
+            "<< /Title (PDF Reader) >>",
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
+        for (i, object) in objects.iter().enumerate() {
+            writeln!(xref, "{:010} 00000 n ", pdf.len()).unwrap();
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1).unwrap();
+        }
+        let offset = pdf.len();
+        writeln!(
+            pdf,
+            "{xref}trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{offset}\n%%EOF"
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("pdf-reader-render-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("阅读 测试.pdf");
+        std::fs::write(&path, pdf).unwrap();
+        let engine = Engine::new().unwrap();
+        SOURCE_BYTES.store(0, Ordering::Relaxed);
+        let doc = engine.open(&path, None).unwrap();
+        assert!(SOURCE_BYTES.load(Ordering::Relaxed) > 0);
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc.properties(0).title, "PDF Reader");
+        assert_eq!(doc.size(0).unwrap(), (32., 32.));
+        let pixels = doc.render(0, (32, 32), (0, 0, 32, 32)).unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+        assert_eq!(&pixels[..4], &[255; 4]);
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[center..center + 4], &[0, 0, 255, 255]);
+        drop(doc);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     #[ignore = "Run scripts/prepare-pdfium.ps1 and python scripts/make-sample.py first"]

@@ -1,8 +1,13 @@
 //! Release tooling only. Keep the NSH secret file outside the project.
-use nsh_updater::{Config, MANIFEST, Manifest, SIGNATURE, platform};
-use std::{env, error::Error, fs, path::PathBuf};
+#[cfg(not(windows))]
+fn main() -> Result<(), &'static str> {
+    Err("The Windows update manifest must be signed on Windows.")
+}
 
-fn main() -> Result<(), Box<dyn Error>> {
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use nsh_updater::{Config, MANIFEST, Manifest, SIGNATURE, platform};
+    use std::{env, fs, path::PathBuf};
     let mut args = env::args_os().skip(1);
     let dir = PathBuf::from(args.next().ok_or("Expected a release directory")?);
     let key = args

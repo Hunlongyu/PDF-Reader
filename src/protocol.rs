@@ -1,11 +1,21 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
 pub type Point = (f32, f32);
 pub type Rect = (f32, f32, f32, f32);
 pub type Outline = Vec<(Option<usize>, String, usize)>;
+
+// Avoid filesystem I/O while matching restored tabs. A Mac volume may
+// be case-sensitive, so never substitute a differently cased document.
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    } else {
+        a == b
+    }
+}
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FindOptions {

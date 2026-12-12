@@ -270,8 +270,9 @@ mod tests {
     use crate::layout::{Place, Scale};
 
     fn example() -> (PathBuf, PathBuf, Position) {
-        let a = PathBuf::from(r"C:\Books\手册.pdf");
-        let b = PathBuf::from(r"C:\Docs\手册.pdf");
+        let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
+        let a = root.join("Books").join("手册.pdf");
+        let b = root.join("Docs").join("手册.pdf");
         let pos = Position {
             place: Place {
                 page: 131,
@@ -320,7 +321,11 @@ mod tests {
         s.progress(&a, pos, 132, 200);
         s.snapshot(&[], 0, recent.paths(), true);
         assert!(s.restore(true).tabs.is_empty());
-        assert_eq!(s.lookup(Path::new(r"c:\books\手册.PDF")), Some(Some(pos)));
+        assert_eq!(s.lookup(&a), Some(Some(pos)));
+        assert_eq!(
+            s.lookup(&a.with_file_name("手册.PDF")),
+            cfg!(windows).then_some(Some(pos))
+        );
         let mut remaining = recent.clone();
         remaining.remove(&a);
         s.forget_removed(&recent, &remaining);

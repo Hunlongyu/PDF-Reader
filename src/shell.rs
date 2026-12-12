@@ -17,6 +17,8 @@ mod window;
 use crate::i18n::{self, Language};
 use crate::protocol::State;
 use crate::typography::{BODY, CONTROL, HEADING, caption};
+#[cfg(windows)]
+use crate::update::Updater;
 use icons::{Icon, icon, logo};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowMode},
@@ -26,7 +28,10 @@ use nsh_core::{
     prelude::*,
     storage::Storage,
 };
-use nsh_platform_windows::{self as win, Appearance};
+#[cfg(target_os = "macos")]
+use nsh_platform_macos::{self as platform, Appearance};
+#[cfg(windows)]
+use nsh_platform_windows::{self as platform, Appearance};
 use recent::RecentFiles;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,6 +61,19 @@ const SIDEBAR_WIDTH_KEY: &str = "reader.sidebar_width";
 const REMEMBER_KEY: &str = "reader.remember_recent";
 
 type Tabs = Signal<(Vec<Option<PathBuf>>, usize)>;
+
+// The signed manifest and installer are Windows-only. On macOS the
+// About panel links to the release page without starting an update job.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct Updater;
+
+#[cfg(target_os = "macos")]
+impl Updater {
+    fn needs_attention(self) -> bool {
+        false
+    }
+}
 
 fn mouse_history(event: &MouseEvent, state: &State) -> Option<&'static str> {
     match event.button {
@@ -99,26 +117,28 @@ fn show_error(title: String, message: String) {
 pub fn run() -> std::process::ExitCode {
     // All controls use Rust elements and native components. We do not
     // resolve any nsh/base widgets by name or need built-in scrollbars.
-    win::set_ui_sets(Vec::new());
-    let options = win::AppOptions {
+    platform::set_ui_sets(Vec::new());
+    let options = platform::AppOptions {
         app_id: APP_ID.into(),
         title: TITLE.into(),
+        #[cfg(windows)]
         single_instance: !cfg!(feature = "bench-stages") && !crate::perf::isolated(),
         size: window::FALLBACK,
         ..Default::default()
     };
-    options.components.register(
-        "pdf.viewport",
-        Rc::new(|cx| Box::new(crate::viewport::Viewport::new(cx))),
-    );
-    win::run_app(
-        win::AppSource::Rust(
-            win::Root::of::<Reader>()
-                .app_id(APP_ID)
-                .translations(i18n::TRANSLATIONS.clone()),
-        ),
-        options,
-    )
+    #[cfg(windows)]
+    use crate::viewport::Viewport as Component;
+    #[cfg(target_os = "macos")]
+    use crate::viewport::macos::Component;
+    options
+        .components
+        .register("pdf.viewport", Rc::new(|cx| Box::new(Component::new(cx))));
+    let root = platform::Root::of::<Reader>()
+        .app_id(APP_ID)
+        .translations(i18n::TRANSLATIONS.clone());
+    #[cfg(target_os = "macos")]
+    let root = root.url_schemes([nsh_core::file_type::FILE_SCHEME]);
+    platform::run_app(platform::AppSource::Rust(root), options)
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +160,7 @@ struct Ui {
     properties: Signal<properties::Panel>,
     language: Signal<Language>,
     preferences: settings::Preferences,
-    update: crate::update::Updater,
+    update: Updater,
     tab_menu: Signal<bool>,
     tab_menu_trigger: ElementRef,
     scheme: Signal<Appearance>,
@@ -530,11 +550,11 @@ impl Ui {
 
     fn keys(self) {
         let bind = |key: &str, f: Box<dyn Fn()>| {
-            let close_tab = key == "ctrl+w";
+            let close_tab = key == "mod+w";
             // Clicking a scrollbar match keeps the query focused. Reserve
             // Alt+arrows for history while plain arrows still edit the query.
             let mut options = KeyOptions::default();
-            if matches!(key, "alt+left" | "alt+right" | "ctrl+f") {
+            if matches!(key, "alt+left" | "alt+right" | "mod+f") {
                 options.when = When::Always;
             }
             on_key_with(key, options, move |_| {
@@ -554,24 +574,24 @@ impl Ui {
             });
         };
         for (key, name) in [
-            ("ctrl+w", "close"),
-            ("ctrl+shift+t", "reopen"),
+            ("mod+w", "close"),
+            ("mod+shift+t", "reopen"),
             ("ctrl+tab", "nextTab"),
             ("ctrl+shift+tab", "prevTab"),
-            ("ctrl+pageup", "prevTab"),
-            ("ctrl+pagedown", "nextTab"),
-            ("ctrl+c", "copy"),
-            ("ctrl+0", "zoomReset"),
-            ("ctrl+r", "rotateRight"),
-            ("ctrl+shift+r", "rotateLeft"),
-            ("ctrl+plus", "zoomIn"),
-            ("ctrl+shift+plus", "zoomIn"),
-            ("ctrl+minus", "zoomOut"),
+            ("mod+pageup", "prevTab"),
+            ("mod+pagedown", "nextTab"),
+            ("mod+c", "copy"),
+            ("mod+0", "zoomReset"),
+            ("mod+r", "rotateRight"),
+            ("mod+shift+r", "rotateLeft"),
+            ("mod+plus", "zoomIn"),
+            ("mod+shift+plus", "zoomIn"),
+            ("mod+minus", "zoomOut"),
             ("alt+left", "back"),
             ("alt+right", "forward"),
             ("home", "first"),
             ("end", "last"),
-            ("ctrl+b", "sidebar"),
+            ("mod+b", "sidebar"),
         ] {
             bind(key, Box::new(move || self.send(name)));
         }
@@ -604,7 +624,7 @@ impl Ui {
         }
         for n in 1..=9 {
             bind(
-                &format!("ctrl+{n}"),
+                &format!("mod+{n}"),
                 Box::new(move || {
                     let len = self.tabs.with(|(names, _)| names.len());
                     let index = if n == 9 { len.saturating_sub(1) } else { n - 1 };
@@ -614,7 +634,7 @@ impl Ui {
                 }),
             );
         }
-        for (key, step) in [("ctrl+shift+pageup", -1), ("ctrl+shift+pagedown", 1)] {
+        for (key, step) in [("mod+shift+pageup", -1), ("mod+shift+pagedown", 1)] {
             bind(
                 key,
                 Box::new(move || {
@@ -630,7 +650,7 @@ impl Ui {
             );
         }
         on_key_with(
-            "ctrl+shift+a",
+            "mod+shift+a",
             KeyOptions {
                 when: When::Always,
                 ..Default::default()
@@ -642,7 +662,7 @@ impl Ui {
             },
         );
         on_key_with(
-            "ctrl+,",
+            "mod+,",
             KeyOptions {
                 when: When::Always,
                 ..Default::default()
@@ -650,18 +670,18 @@ impl Ui {
             move |_| self.show_settings(),
         );
         on_key_with(
-            "ctrl+d",
+            "mod+d",
             KeyOptions {
                 when: When::Always,
                 ..Default::default()
             },
             move |_| self.show_properties(),
         );
-        bind("ctrl+o", Box::new(move || self.pick()));
-        bind("ctrl+t", Box::new(move || self.show_home()));
-        bind("ctrl+f", Box::new(move || self.start_find()));
+        bind("mod+o", Box::new(move || self.pick()));
+        bind("mod+t", Box::new(move || self.show_home()));
+        bind("mod+f", Box::new(move || self.start_find()));
         on_key_with(
-            "ctrl+shift+f",
+            "mod+shift+f",
             KeyOptions {
                 when: When::Always,
                 ..Default::default()
@@ -676,12 +696,12 @@ impl Ui {
                 }
             },
         );
-        bind("ctrl+l", Box::new(move || self.edit_page()));
+        bind("mod+l", Box::new(move || self.edit_page()));
         for (key, prev) in [
             ("f3", false),
             ("shift+f3", true),
-            ("ctrl+g", false),
-            ("ctrl+shift+g", true),
+            ("mod+g", false),
+            ("mod+shift+g", true),
         ] {
             on_key_with(
                 key,
@@ -730,7 +750,10 @@ fn Reader() -> impl IntoElement {
     attrs.min_size = Some(Some(window::MIN_SIZE));
     let launch = window::launch();
     let tabs = signal((Vec::<Option<PathBuf>>::new(), 0usize));
-    let update = crate::update::Updater::new();
+    #[cfg(windows)]
+    let update = Updater::new();
+    #[cfg(target_os = "macos")]
+    let update = Updater;
     desktop::window()
         .id("main")
         .attributes(attrs)
@@ -749,7 +772,7 @@ fn Reader() -> impl IntoElement {
         .content(move || reader_content(tabs, update))
 }
 
-fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
+fn reader_content(tabs: Tabs, update: Updater) -> View {
     let sidebar_width = Storage::get_item(SIDEBAR_WIDTH_KEY).and_then(|v| v.parse::<u32>().ok());
     let scheme = match Storage::get_item(SCHEME_KEY).as_deref() {
         Some("light") => Appearance::Light,
@@ -941,7 +964,9 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
     });
     // NSH on Windows sends Reopen before queueing SecondInstance. Keep a
     // single receiver, and start it only upon the first additional launch.
+    #[cfg(windows)]
     let listening = std::cell::Cell::new(false);
+    #[cfg(windows)]
     desktop::on_reopen(move || {
         if !listening.replace(true) {
             spawn(async move {
@@ -953,6 +978,17 @@ fn reader_content(tabs: Tabs, update: crate::update::Updater) -> View {
                     }
                 }
             });
+        }
+    });
+    // Finder delivers documents via Apple events, including cold starts.
+    #[cfg(target_os = "macos")]
+    spawn(async move {
+        loop {
+            let paths = next_open_files().await;
+            ui.window.get().focus();
+            for path in paths {
+                ui.open(&path);
+            }
         }
     });
     view()

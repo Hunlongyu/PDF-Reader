@@ -1,6 +1,7 @@
 //! Application preferences. Mount only the selected page while the dialog is open.
 use super::*;
-use crate::update::{Status, Updater};
+#[cfg(windows)]
+use crate::update::Status;
 use nsh_core::Checked;
 use popup::{CONTROL_RADIUS, RADIUS, RULE};
 
@@ -603,20 +604,28 @@ fn general(ui: Ui) -> View {
             .disabled(!allowed)
             .disabled_style(|s| s.opacity(0.68))
         }))
-        .child(rule())
-        .child(entry(
-            "settings.association",
-            "settings.association.detail",
-            update_button("settings.association.open", || {
-                spawn(async {
-                    if !open_url("ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReader")
-                        .await
-                    {
-                        let _ = open_url("ms-settings:defaultapps").await;
-                    }
-                });
-            }),
-        ))
+        .child(association())
+}
+
+#[cfg(target_os = "macos")]
+fn association() -> View {
+    view()
+}
+
+#[cfg(windows)]
+fn association() -> View {
+    view().child(rule()).child(entry(
+        "settings.association",
+        "settings.association.detail",
+        update_button("settings.association.open", || {
+            spawn(async {
+                if !open_url("ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReader").await
+                {
+                    let _ = open_url("ms-settings:defaultapps").await;
+                }
+            });
+        }),
+    ))
 }
 
 fn reading(ui: Ui) -> View {
@@ -766,17 +775,30 @@ fn shortcut(title: &'static str, key: impl IntoReactive<SharedString>) -> View {
 }
 
 fn shortcuts() -> View {
+    let command = |title, key: &str| {
+        shortcut(
+            title,
+            format!(
+                "{} + {key}",
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                }
+            ),
+        )
+    };
     view().children([
-        shortcut("settings.shortcuts.open", "Ctrl + O"),
-        shortcut("properties.title", "Ctrl + D"),
-        shortcut("settings.shortcuts.home", "Ctrl + T"),
-        shortcut("settings.shortcuts.close", "Ctrl + W"),
-        shortcut("settings.shortcuts.reopen", "Ctrl + Shift + T"),
-        shortcut("settings.shortcuts.tabs", "Ctrl + Shift + A"),
-        shortcut("settings.shortcuts.find", "Ctrl + F"),
-        shortcut("find.results", "Ctrl + Shift + F"),
-        shortcut("settings.shortcuts.page", "Ctrl + L"),
-        shortcut("settings.shortcuts.sidebar", "Ctrl + B"),
+        command("settings.shortcuts.open", "O"),
+        command("properties.title", "D"),
+        command("settings.shortcuts.home", "T"),
+        command("settings.shortcuts.close", "W"),
+        command("settings.shortcuts.reopen", "Shift + T"),
+        command("settings.shortcuts.tabs", "Shift + A"),
+        command("settings.shortcuts.find", "F"),
+        command("find.results", "Shift + F"),
+        command("settings.shortcuts.page", "L"),
+        command("settings.shortcuts.sidebar", "B"),
         shortcut("settings.shortcuts.back", || {
             t!("settings.shortcuts.mouse_back")
         }),
@@ -784,12 +806,12 @@ fn shortcuts() -> View {
             t!("settings.shortcuts.mouse_forward")
         }),
         shortcut("settings.shortcuts.zoom", || t!("settings.shortcuts.wheel")),
-        shortcut("settings.shortcuts.reset", "Ctrl + 0"),
-        shortcut("settings.shortcuts.rotate_right", "Ctrl + R"),
-        shortcut("settings.shortcuts.rotate_left", "Ctrl + Shift + R"),
+        command("settings.shortcuts.reset", "0"),
+        command("settings.shortcuts.rotate_right", "R"),
+        command("settings.shortcuts.rotate_left", "Shift + R"),
         shortcut("settings.shortcuts.pan", || t!("settings.shortcuts.drag")),
         shortcut("settings.shortcuts.fullscreen", "F11"),
-        shortcut("settings.shortcuts.settings", "Ctrl + ,"),
+        command("settings.shortcuts.settings", ","),
     ])
 }
 
@@ -800,6 +822,51 @@ fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
         .active(|s| s.bg(PRESSED))
 }
 
+#[cfg(target_os = "macos")]
+fn updates(_: Updater) -> View {
+    view()
+        .child(entry(
+            "update.title",
+            "update.manual",
+            update_button("update.download_page", || {
+                spawn(async {
+                    let _ = open_url("https://github.com/Hunlongyu/PDF-Reader/releases").await;
+                });
+            }),
+        ))
+        .child(rule())
+}
+
+#[cfg(windows)]
+fn updates(update: Updater) -> View {
+    view()
+        .child(dynamic(move || update_row(update)))
+        .child(rule())
+        .child(when(
+            move || {
+                update.can_check()
+                    && update
+                        .status
+                        .with(|s| !matches!(s, Status::Unconfigured | Status::Manual))
+            },
+            move || {
+                view()
+                    .child(switch_with(
+                        "update.automatic",
+                        if update.portable_automatic() {
+                            "update.portable_automatic_detail"
+                        } else {
+                            "update.automatic_detail"
+                        },
+                        update.automatic,
+                        move |value| update.set_automatic(value),
+                    ))
+                    .child(rule())
+            },
+        ))
+}
+
+#[cfg(windows)]
 fn update_row(update: Updater) -> View {
     let status = update.status.get();
     let (message, action) = match &status {
@@ -869,6 +936,10 @@ fn about(update: Updater) -> View {
             .child(text(move || t!(title)).text_size(px(BODY)).text_color(INK))
             .child(value.text_size(px(BODY)).text_color(MUTED))
     };
+    #[cfg(target_os = "macos")]
+    let (platform, framework) = ("macOS Universal", "NSH  ·  Core Graphics");
+    #[cfg(windows)]
+    let (platform, framework) = ("Windows x64", "NSH  ·  Direct2D");
     let version = env!("CARGO_PKG_VERSION");
     view()
         .child(
@@ -887,9 +958,15 @@ fn about(update: Updater) -> View {
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
-                            text(move || t!("settings.about.version", version = version))
-                                .text_size(px(BODY))
-                                .text_color(MUTED),
+                            text(move || {
+                                t!(
+                                    "settings.about.version",
+                                    version = version,
+                                    platform = platform
+                                )
+                            })
+                            .text_size(px(BODY))
+                            .text_color(MUTED),
                         ),
                 )
                 .child(popup::icon_button(
@@ -897,42 +974,19 @@ fn about(update: Updater) -> View {
                     || t!("settings.about.copy"),
                     move || {
                         drop(set_clipboard_text(format!(
-                            "{TITLE} {version} (Windows x64)"
+                            "{TITLE} {version} ({platform})"
                         )));
                     },
                 )),
         )
         .child(rule())
-        .child(dynamic(move || update_row(update)))
-        .child(rule())
-        .child(when(
-            move || {
-                update.can_check()
-                    && update
-                        .status
-                        .with(|s| !matches!(s, Status::Unconfigured | Status::Manual))
-            },
-            move || {
-                view()
-                    .child(switch_with(
-                        "update.automatic",
-                        if update.portable_automatic() {
-                            "update.portable_automatic_detail"
-                        } else {
-                            "update.automatic_detail"
-                        },
-                        update.automatic,
-                        move |value| update.set_automatic(value),
-                    ))
-                    .child(rule())
-            },
-        ))
+        .child(updates(update))
         .child(info(
             "settings.about.mode",
             text(|| t!("settings.about.read_only")),
         ))
         .child(info("settings.about.engine", text("PDFium")))
-        .child(info("settings.about.framework", text("NSH  ·  Direct2D")))
+        .child(info("settings.about.framework", text(framework)))
         .child(
             text(|| t!("settings.about.licenses"))
                 .mt(|| px(if compact() { 5. } else { 14. }))

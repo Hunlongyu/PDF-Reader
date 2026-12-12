@@ -429,7 +429,7 @@ mod tests {
             Some(PathBuf::from("A/start.pdf")),
             Some(PathBuf::from("A/手册.pdf")),
         ];
-        let recent = [PathBuf::from("a/手册.PDF"), PathBuf::from("B/手册.pdf")];
+        let recent = [PathBuf::from("A/手册.pdf"), PathBuf::from("B/手册.pdf")];
         let found = Results::filter(&tabs, &recent, "  手册  ", "首页");
         assert_eq!(found.open, 1);
         assert_eq!(found.items.len(), 2);

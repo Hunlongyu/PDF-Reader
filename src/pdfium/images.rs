@@ -122,7 +122,7 @@ impl Document<'_> {
                 let object = if depth == 0 {
                     (api.FPDFPage_GetObject)(parent, index)
                 } else {
-                    (api.FPDFFormObj_GetObject)(parent, index as u32)
+                    (api.FPDFFormObj_GetObject)(parent, index as c_ulong)
                 };
                 if object.is_null() {
                     continue;

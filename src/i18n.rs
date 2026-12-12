@@ -1,4 +1,4 @@
-//! NSH owns the active language. Its Rust elements and our Direct2D surface
+//! NSH owns the active language. Its Rust elements and our native surface
 //! share a single catalog, including the language fallback rules.
 use nsh_core::{
     element::{locale, locale_settings},
@@ -17,7 +17,16 @@ const DICTIONARY: &str = concat!(
     "}"
 );
 pub static TRANSLATIONS: LazyLock<Translations> = LazyLock::new(|| {
-    Translations::from_json(DICTIONARY).expect("Invalid embedded PDF Reader translations")
+    #[cfg(target_os = "macos")]
+    let catalog = DICTIONARY
+        .replace("Ctrl", "Cmd")
+        .replace("Alt+", "Option+")
+        .replace("Alt +", "Option +");
+    #[cfg(target_os = "macos")]
+    let dictionary = catalog.as_str();
+    #[cfg(windows)]
+    let dictionary = DICTIONARY;
+    Translations::from_json(dictionary).expect("Invalid embedded PDF Reader translations")
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

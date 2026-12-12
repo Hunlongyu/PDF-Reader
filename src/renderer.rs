@@ -5,7 +5,6 @@ use crate::protocol::{Event, ImageHit, Reply, Request, Tile};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    os::windows::process::CommandExt,
     process::{ChildStdin, Command, ExitCode, Stdio},
     sync::{
         Arc, Mutex, Weak,
@@ -290,12 +289,17 @@ fn session(
     replies: &SyncSender<Reply>,
     redraw: &(impl Fn() + Sync),
 ) -> io::Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
         .arg(MODE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .spawn()?;
     let input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();

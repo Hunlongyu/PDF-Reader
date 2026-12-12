@@ -2,6 +2,7 @@
 //! PDFium's character indices or Rust byte offsets.
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(windows)]
 use windows::{
     Data::Text::WordsSegmenter,
     core::{HSTRING, h},
@@ -20,7 +21,7 @@ pub(crate) fn word_range(text: &str, utf16_index: usize) -> Option<Range<usize>>
                 return None;
             }
             // Unicode word boundaries keep a single Han character intact but
-            // do not group Chinese words. Let Windows expand it when possible.
+            // do not group Chinese words. Ask the OS to expand them.
             if is_han(first)
                 && let Some(span) = chinese_word(text, byte, start..end)
             {
@@ -46,8 +47,26 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
     let right = text.len() - text[byte..].trim_start_matches(is_han).len();
     let offset = text[left..byte].encode_utf16().count();
     let base = hit.start - offset;
-    let run = HSTRING::from(&text[left..right]);
-    if run.len() <= hit.len() {
+    let (start, end) = segment(&text[left..right], offset)?;
+    (start <= offset && base + end >= hit.end).then_some(base + start..base + end)
+}
+
+#[cfg(target_os = "macos")]
+fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
+    use nsh_platform_macos::{
+        objc2_app_kit::NSAttributedStringAppKitAdditions,
+        objc2_foundation::{NSAttributedString, NSString},
+    };
+    let text = NSAttributedString::from_nsstring(&NSString::from_str(run));
+    let span = text.doubleClickAtIndex(offset);
+    let end = span.location.checked_add(span.length)?;
+    (end <= text.length()).then_some((span.location, end))
+}
+
+#[cfg(windows)]
+fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
+    let run = HSTRING::from(run);
+    if run.len() <= 1 {
         return None;
     }
     let segment = WordsSegmenter::CreateWithLanguage(h!("zh-Hans"))
@@ -59,12 +78,7 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
     let start = segment.StartPosition as usize;
     let end = start.checked_add(segment.Length as usize)?;
     let boundary = |i| i == run.len() || !matches!(run.get(i), Some(0xDC00..=0xDFFF));
-    (start <= offset
-        && end <= run.len()
-        && base + end >= hit.end
-        && boundary(start)
-        && boundary(end))
-    .then_some(base + start..base + end)
+    (end <= run.len() && boundary(start) && boundary(end)).then_some((start, end))
 }
 
 #[cfg(test)]

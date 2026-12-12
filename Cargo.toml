@@ -1,6 +1,6 @@
 [package]
 name = "pdf-reader"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 publish = false
 
@@ -16,15 +16,24 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 nsh-core = { version = "=0.9.0", default-features = false, features = [
     "woff-gate", "imagesize-gate", "fs-gate", "audio-gate",
 ] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1.14"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.9.0", default-features = false }
+dispatch2 = "0.3"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGAffineTransform", "CGDataProvider"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
 nsh-platform-windows = { version = "=0.9.0", default-features = false }
 nsh-updater = "=0.9.0"
 # Reuse NSH's ZIP reader to validate the incoming PDF Reader package layout.
 zip = { version = "9", default-features = false, features = ["deflate"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tempfile = "3.27"
-unicode-segmentation = "1.14"
-url = "2"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Data_Text",

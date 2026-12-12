@@ -1,14 +1,8 @@
 //! Only the active document has a watch. The PDF worker's existing timed
 //! wait checks one path without reading file contents or waking the UI.
 use std::{
-    fs::File,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     time::{Duration, Instant},
-};
-use windows::Win32::{
-    Foundation::HANDLE,
-    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
 };
 
 const CHECK: Duration = Duration::from_secs(1);
@@ -16,14 +10,26 @@ const SETTLE: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Stamp {
-    volume: u32,
+    volume: u64,
     file: u64,
+    #[cfg(windows)]
     written: u64,
+    #[cfg(target_os = "macos")]
+    written: std::time::SystemTime,
     bytes: u64,
 }
 
 impl Stamp {
+    #[cfg(windows)]
     fn read(path: &Path) -> Option<Self> {
+        use std::{
+            fs::File,
+            os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        };
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+        };
         // An atomic save can keep both the original length and timestamps.
         // Request metadata access only, with the default read/write/delete sharing.
         let f = File::options().access_mode(0).open(path).ok()?;
@@ -32,13 +38,26 @@ impl Stamp {
         unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
         let wide = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
         Some(Self {
-            volume: info.dwVolumeSerialNumber,
+            volume: info.dwVolumeSerialNumber.into(),
             file: wide(info.nFileIndexHigh, info.nFileIndexLow),
             written: wide(
                 info.ftLastWriteTime.dwHighDateTime,
                 info.ftLastWriteTime.dwLowDateTime,
             ),
             bytes: wide(info.nFileSizeHigh, info.nFileSizeLow),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        // Device and inode also detect a replacement with identical size and mtime.
+        let info = std::fs::metadata(path).ok()?;
+        Some(Self {
+            volume: info.dev(),
+            file: info.ino(),
+            written: info.modified().ok()?,
+            bytes: info.len(),
         })
     }
 }
@@ -111,7 +130,7 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, File};
 
     #[test]
     fn tracks_content_changes_and_same_metadata_replacements_after_settling() {

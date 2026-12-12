@@ -39,7 +39,7 @@ fn mailbox(source: &str) -> Option<(WebUrl, usize, usize)> {
 
 impl Document<'_> {
     pub(super) fn annotation_url(&self, link: Handle, remaining: &mut usize) -> Option<WebUrl> {
-        const URI: u32 = 3;
+        const URI: c_ulong = 3;
         let api = self.api;
         let action = unsafe { (api.FPDFLink_GetAction)(link) };
         if action.is_null() || unsafe { (api.FPDFAction_GetType)(action) } != URI {
