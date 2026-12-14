@@ -13,7 +13,7 @@
 <p align="center">
   <a href="#下载"><strong>下载安装包或便携版</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/tag/v0.4.5">v0.4.5 更新说明与校验值</a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/tag/v0.4.5">v0.4.5 更新说明</a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
 </p>
@@ -74,7 +74,7 @@ Intel 和 AMD 处理器选 **x64**，骁龙等 Arm 处理器选 **ARM64**。安�
 
 打开 DMG，将 `PDF Reader.app` 拖到「应用程序」。要直接运行，下载同架构的 ZIP 并解压。更新时先退出应用，再用新版替换旧版。
 
-当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请核对发布页列出的 SHA-256，并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
+当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
 
 ### Linux
 

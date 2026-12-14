@@ -14,7 +14,7 @@ Windows、macOS 和 Linux 共用 `Cargo.toml` 的版本号。三套 GitHub Actio
 ## 正式发布
 
 1. 在 `main` 上已验证的提交创建与版本号相符的新标签，使用 `git push origin vX.Y.Z` 推送标签。Windows 仅对已合入 `main` 的提交签名。
-2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的说明和校验值。工作流不会覆盖同名文件。公开前检查下表的 14 个包，以及 `latest.json` 和 `latest.json.sig` 两个更新文件。
+2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的版本说明。工作流不会覆盖同名文件。公开前检查下表的 14 个包，以及 `latest.json` 和 `latest.json.sig` 两个更新文件。
 
    | 系统 | 架构 | 每个架构的格式 | 包数 |
    | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Windows、macOS 和 Linux 共用 `Cargo.toml` 的版本号。三套 GitHub Actio
    | macOS | Apple Silicon、Intel x64 | DMG、ZIP | 4 |
    | Linux | x64、ARM64 | AppImage、DEB、RPM | 6 |
 
-3. 补充版本说明和校验值，核对 README 与草稿中的下载表。将草稿公开为 Latest，检查下载和 SHA-256，确认 `releases/latest/download/latest.json` 指向本次 Windows x64 便携包。Windows ARM64、Mac 和 Linux 用户从发布页手动更新。
+3. 补充版本说明，核对 README 与草稿中的下载表。逐个校验附件的 SHA-256，发布说明中省略校验值列表。将草稿公开为 Latest，检查下载链接，确认 `releases/latest/download/latest.json` 指向本次 Windows x64 便携包。Windows ARM64、Mac 和 Linux 用户从发布页手动更新。
 
 ## Windows 更新签名
 
