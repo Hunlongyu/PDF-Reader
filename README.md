@@ -7,17 +7,13 @@
 <p align="center">轻量的 PDF 阅读器，支持 Windows、macOS 和 Linux。可同时查阅多份文档、全文搜索和断点续读。</p>
 
 <p align="center">
-  <img src="assets/badges.svg" width="632" alt="Windows x64 · macOS 14+ · Linux x64 · v0.4.4 · 简体中文与 English">
+  <img src="assets/badges.svg" width="632" alt="Windows · macOS 14+ · Linux · x64 与 ARM64 · v0.4.5 · 简体中文与 English">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-setup.exe"><strong>Windows 安装版</strong></a>
+  <a href="#下载"><strong>下载安装包或便携版</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-windows-x86_64.zip"><strong>Windows 便携版</strong></a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.4/PDF-Reader-0.4.4-macos-universal.zip"><strong>macOS 通用版</strong></a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml"><strong>Linux 测试版</strong></a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/tag/v0.4.5">v0.4.5 更新说明与校验值</a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
 </p>
@@ -53,33 +49,43 @@
 
 PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最近文件和阅读进度保存在本机，可在「隐私」中清除或关闭记录。文档密码不会保存。主动选择网页搜索时，所选文字会发送给选定的搜索引擎。
 
-## 安装与更新
+## 下载
 
-### Windows x64
+<!-- pdf-reader:downloads -->
+**按操作系统下载**
 
-在「设置 → 关于」中可以检查更新或开启自动更新。开启后，阅读器每天在后台检查一次，验证更新清单的签名，发现新版就下载并校验更新包。
+| 系统 | 下载 |
+| :--- | :--- |
+| Windows | [![Windows 安装版 x64](https://img.shields.io/badge/Setup-x64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-setup.exe)<br>[![Windows 便携版 x64](https://img.shields.io/badge/Portable-x64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-x86_64.zip)<br>[![Windows 安装版 ARM64](https://img.shields.io/badge/Setup-ARM64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-arm64-setup.exe)<br>[![Windows 便携版 ARM64](https://img.shields.io/badge/Portable-ARM64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-arm64.zip) |
+| macOS | [![macOS 14+ 安装版 Apple Silicon](https://img.shields.io/badge/DMG-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-arm64.dmg)<br>[![macOS 14+ 便携版 Apple Silicon](https://img.shields.io/badge/ZIP-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-arm64.zip)<br>[![macOS 14+ 安装版 Intel x64](https://img.shields.io/badge/DMG-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-x86_64.dmg)<br>[![macOS 14+ 便携版 Intel x64](https://img.shields.io/badge/ZIP-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-x86_64.zip) |
+| Linux | [![Linux 便携版 x64](https://img.shields.io/badge/AppImage-x64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-x86_64.AppImage)<br>[![Ubuntu / Debian 安装版 x64](https://img.shields.io/badge/DebPackage-x64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-amd64.deb)<br>[![Fedora 安装版 x64](https://img.shields.io/badge/RpmPackage-x64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-x86_64.rpm)<br>[![Linux 便携版 ARM64](https://img.shields.io/badge/AppImage-ARM64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-aarch64.AppImage)<br>[![Ubuntu / Debian 安装版 ARM64](https://img.shields.io/badge/DebPackage-ARM64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-arm64.deb)<br>[![Fedora 安装版 ARM64](https://img.shields.io/badge/RpmPackage-ARM64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-aarch64.rpm) |
 
-- **便携版**　完整解压到独立的可写文件夹，保留 `nsh` 和 `licenses` 目录，运行 `pdf-reader.exe`。自动下载的更新会在正常退出时安装，下次打开就是新版。也可以立即安装并重启。手动下载的更新仍需确认安装。
-- **安装版**　可以在 Windows 设置中设为默认 PDF 阅读器。所有更新都在你确认后安装。
+<!-- /pdf-reader:downloads -->
+
+### Windows
+
+Intel 和 AMD 处理器选 **x64**，骁龙等 Arm 处理器选 **ARM64**。安装版可设为系统默认 PDF 阅读器。便携版请完整解压到可写目录，保留 `nsh` 和 `licenses` 文件夹，运行 `pdf-reader.exe`。
+
+**x64** 可在「设置 → 关于」开启自动更新。阅读器每天检查一次，验证签名并校验下载包。安装版会在安装前请求确认，便携版自动下载的更新会在正常退出时安装。**ARM64** 请从发布页手动下载对应架构的新版。
 
 ### macOS 14 及以上
 
-Apple 芯片和 Intel Mac 共用一个下载包。[查看 Mac 版运行截图](assets/screenshots/macos.png)
+在「关于本机」查看芯片。M 系列选 **Apple Silicon**，Intel 处理器选 **Intel x64**。[查看 Mac 版运行截图](assets/screenshots/macos.png)
 
-解压后将 `PDF Reader.app` 拖到「应用程序」。在「设置 → 关于」中可以打开版本下载页，退出应用后手动替换旧版。
+打开 DMG，将 `PDF Reader.app` 拖到「应用程序」。要直接运行，下载同架构的 ZIP 并解压。更新时先退出应用，再用新版替换旧版。
 
 当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请核对发布页列出的 SHA-256，并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
 
-### Linux x86_64
+### Linux
 
-需要 GTK 4.14 及以上和 glibc 2.39 及以上。[查看 Linux 版阅读和查找界面](assets/screenshots/linux.png)
+需要 GTK 4.14 及以上和 glibc 2.39 及以上。运行 `uname -m`，输出 `x86_64` 选 **x64**，输出 `aarch64` 选 **ARM64**。[查看 Linux 版运行截图](assets/screenshots/linux.png)
 
-登录 GitHub，打开 [Linux 构建页面](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml)，选择最近一次成功的构建，在 Artifacts 中下载 `linux-x86_64`。解压后按需选择其中一个包。
-
-| 发行版 | 选择哪个包 | 打开方式 |
+| 使用场景 | 下载格式 | 使用方法 |
 | --- | --- | --- |
-| Ubuntu 24.04、Debian 13 | `.deb` | 用软件安装器打开，安装后可设为 PDF 默认应用 |
-| Fedora 44 | `.rpm` | 用软件安装器打开，安装后可设为 PDF 默认应用 |
-| 其他满足上述依赖的发行版 | `.tar.gz` | 完整解压，在解压目录运行 `./pdf-reader`，保留旁边的 `libpdfium.so` |
+| 免安装运行 | AppImage | 在文件属性中允许作为程序执行，双击打开 |
+| Ubuntu 24.04、Debian 13 | DEB | 用软件安装器打开，安装后可设为 PDF 默认应用 |
+| Fedora 44 | RPM | 用软件安装器打开，安装后可设为 PDF 默认应用 |
+
+如果系统没有 FUSE，可在下载目录运行 `./文件名.AppImage --appimage-extract-and-run`，把文件名换成实际下载的名称。更新时从发布页下载相同架构的新版。
 
 [构建与发布](docs/release.md) · [反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)
