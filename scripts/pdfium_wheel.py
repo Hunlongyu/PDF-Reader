@@ -1,10 +1,13 @@
 """Read PDFium binaries and redistribution notices from pinned pypdfium2 wheels."""
 
 import hashlib
+from http.client import IncompleteRead
 import io
 import json
 from pathlib import PurePosixPath
 import sys
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 import zipfile
 
@@ -12,9 +15,23 @@ import zipfile
 LICENSES = "pypdfium2-5.15.2.dist-info/licenses/"
 
 
+def download_wheel(url):
+    # Hosted runners can lose DNS or the connection during a wheel download.
+    for delay in (2, 5, 10, None):
+        try:
+            with urlopen(url, timeout=60) as response:
+                return response.read()
+        except (URLError, ConnectionError, TimeoutError, IncompleteRead) as exc:
+            if isinstance(exc, HTTPError) and exc.code < 500 and exc.code not in (408, 429):
+                raise
+            if delay is None:
+                raise
+            print(f"PDFium download failed ({exc}), retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+
+
 def read_wheel(url, expected, library):
-    with urlopen(url, timeout=60) as response:
-        data = response.read()
+    data = download_wheel(url)
     if hashlib.sha256(data).hexdigest() != expected:
         sys.exit(f"SHA-256 mismatch for {url}")
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
