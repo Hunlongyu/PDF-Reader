@@ -924,7 +924,6 @@ fn shortcuts() -> View {
     ])
 }
 
-#[cfg(any(windows, not(feature = "pro")))]
 fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
     popup::command(title, ACCENT, press)
         .bg(TINT)
@@ -932,12 +931,7 @@ fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
         .active(|s| s.bg(PRESSED))
 }
 
-#[cfg(all(unix, feature = "pro"))]
-fn updates(_: Updater) -> View {
-    view()
-}
-
-#[cfg(all(unix, not(feature = "pro")))]
+#[cfg(unix)]
 fn updates(_: Updater) -> View {
     view()
         .child(entry(
