@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
-# Package the x86-64 GNU/Linux binary, then render a PDF from each extracted package.
+# Package the native GNU/Linux binary, then render a PDF from each extracted package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 022
 version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid package version" >&2; exit 1; }
-[[ "$(dpkg --print-architecture)" == amd64 ]] || { echo "Requires an amd64 build host" >&2; exit 1; }
+arch=$(uname -m)
+case "$arch" in
+    x86_64) deb_arch=amd64; sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+    aarch64) deb_arch=arm64; sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+test "$(dpkg --print-architecture)" = "$deb_arch"
 out="$PWD/dist/$version"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 id=org.hunlongyu.leafreader
-name="PDF-Reader-$version-linux-x86_64"
-archive="$name.tar.gz"
-deb="PDF-Reader-$version-linux-amd64.deb"
+name="PDF-Reader-$version-linux-$arch"
+image="$name.AppImage"
+deb="PDF-Reader-$version-linux-$deb_arch.deb"
 rpm_file="$name.rpm"
-runtime=runtime/linux-x86_64
+runtime=runtime/linux-$arch
 app="$stage/$name"
-install -Dm755 target/x86_64-unknown-linux-gnu/release/pdf-reader "$app/pdf-reader"
+install -Dm755 "target/$arch-unknown-linux-gnu/release/pdf-reader" "$app/pdf-reader"
 install -m755 "$runtime/libpdfium.so" "$app/"
 install -m644 assets/pdf-reader.png "$app/$id.png"
 cp -R "$runtime/licenses" "$app/"
 test -s "$app/licenses/BUILD_LICENSES/pdfium.txt"
-tar --owner=0 --group=0 --numeric-owner -czf "$stage/$archive" -C "$stage" "$name"
 
 # Keep private libraries next to the executable, outside the system library path.
 root="$stage/deb"
@@ -50,7 +55,7 @@ Package: pdf-reader
 Version: $version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $deb_arch
 Maintainer: Hunlongyu <Hunlongyu@users.noreply.github.com>
 Homepage: https://github.com/Hunlongyu/PDF-Reader
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
@@ -63,9 +68,9 @@ dpkg-deb --root-owner-group --build "$root" "$stage/$deb"
 # Use a private RPM tree and preserve the exact files shipped in the DEB.
 READER_ROOT="$root" rpmbuild -bb --define "_topdir $stage/rpmbuild" \
     --define "reader_version $version" scripts/pdf-reader.spec
-mv "$stage/rpmbuild/RPMS/x86_64/pdf-reader-$version-1.x86_64.rpm" "$stage/$rpm_file"
+mv "$stage/rpmbuild/RPMS/$arch/pdf-reader-$version-1.$arch.rpm" "$stage/$rpm_file"
 rpm -K "$stage/$rpm_file"
-test "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$stage/$rpm_file")" = "pdf-reader-$version-1.x86_64"
+test "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$stage/$rpm_file")" = "pdf-reader-$version-1.$arch"
 rpm -qp --requires "$stage/$rpm_file" > "$stage/requires"
 for dep in 'gtk4 >= 4.14' 'glibc >= 2.39' xdg-utils; do
     grep -Fx "$dep" "$stage/requires"
@@ -73,6 +78,27 @@ done
 mkdir "$stage/rpm"
 (cd "$stage/rpm" && rpm2cpio "$stage/$rpm_file" | cpio -idm --no-absolute-filenames)
 diff -r --no-dereference "$root/usr" "$stage/rpm/usr"
+
+# AppImage type 2: a pinned static runtime followed by the AppDir SquashFS.
+# The same private PDFium and host GTK/glibc dependencies apply to every format.
+appdir="$stage/AppDir"
+mkdir "$appdir"
+cp -a "$root/usr" "$appdir/"
+ln -s usr/bin/pdf-reader "$appdir/AppRun"
+ln -s "usr/share/applications/$id.desktop" "$appdir/$id.desktop"
+ln -s "usr/share/icons/hicolor/scalable/apps/$id.svg" "$appdir/$id.svg"
+ln -s "$id.svg" "$appdir/.DirIcon"
+curl -fsSL --retry 3 "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" -o "$stage/runtime"
+echo "$sha  $stage/runtime" | sha256sum --check
+curl -fsSL --retry 3 https://raw.githubusercontent.com/AppImage/type2-runtime/dd6cebedcbddde9c82f89b011e8e1d40b6e43868/LICENSE \
+    -o "$appdir/usr/lib/pdf-reader/licenses/type2-runtime.txt"
+echo "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1  $appdir/usr/lib/pdf-reader/licenses/type2-runtime.txt" | sha256sum --check
+mksquashfs "$appdir" "$stage/payload" -noappend -all-root -no-progress -comp gzip
+cat "$stage/runtime" "$stage/payload" > "$stage/$image"
+chmod 755 "$stage/$image"
+test "$("$stage/$image" --appimage-offset)" = "$(stat -c %s "$stage/runtime")"
+(cd "$stage" && "./$image" --appimage-extract >/dev/null)
+diff -r --no-dereference "$appdir" "$stage/squashfs-root"
 
 # Run GTK on its own display and session bus. Avoid reading or changing the
 # developer's preferences, recent documents or desktop file associations.
@@ -84,11 +110,10 @@ smoke() (
     export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GTK_A11Y=none
     xvfb-run -a dbus-run-session -- python3 scripts/smoke-reader.py "${@:2}"
 )
-mkdir "$stage/unpacked"
-tar -xzf "$stage/$archive" -C "$stage/unpacked"
-smoke tar "$stage/unpacked/$name/pdf-reader"
+smoke extracted "$stage/squashfs-root/AppRun" --handoff
+APPIMAGE_EXTRACT_AND_RUN=1 smoke portable "$stage/$image"
 dpkg-deb --extract "$stage/$deb" "$stage/installed"
 smoke deb "$stage/installed/usr/bin/pdf-reader" --handoff "$@"
 smoke rpm "$stage/rpm/usr/bin/pdf-reader" --handoff
-mv "$stage/$archive" "$stage/$deb" "$stage/$rpm_file" "$out/"
-sha256sum "$out/$archive" "$out/$deb" "$out/$rpm_file"
+mv "$stage/$image" "$stage/$deb" "$stage/$rpm_file" "$out/"
+sha256sum "$out/$image" "$out/$deb" "$out/$rpm_file"

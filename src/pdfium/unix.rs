@@ -60,7 +60,10 @@ impl Module {
             .ok_or("pdf.app_dir")?
             .join("Frameworks/libpdfium.dylib");
         #[cfg(all(test, target_os = "linux"))]
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/linux-x86_64/libpdfium.so");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "runtime/linux-{}/libpdfium.so",
+            std::env::consts::ARCH
+        ));
         #[cfg(all(test, target_os = "macos"))]
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/macos/libpdfium.dylib");
         if !path.is_absolute() {

@@ -11,14 +11,27 @@ permissions:
   contents: read
 
 env:
-  TARGET: x86_64-unknown-linux-gnu
   RUST_TOOLCHAIN: '1.100.1'
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            deb: amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            deb: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+      ARCH: ${{ matrix.arch }}
+      DEB_ARCH: ${{ matrix.deb }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +47,7 @@ jobs:
       - name: Install GTK and headless test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 desktop-file-utils dpkg-dev rpm rpm2cpio cpio fonts-noto-cjk python3-venv xdotool imagemagick
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 desktop-file-utils dpkg-dev rpm rpm2cpio cpio squashfs-tools curl fonts-noto-cjk python3-venv xdotool imagemagick
       - name: Select native Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
@@ -69,7 +82,7 @@ jobs:
       - name: Install the DEB and open a PDF on Debian 13
         timeout-minutes: 10
         run: |
-          files=("$PWD"/dist/*/PDF-Reader-*-linux-amd64.deb)
+          files=("$PWD"/dist/*/PDF-Reader-*-linux-$DEB_ARCH.deb)
           test "${#files[@]}" = 1
           test -s "${files[0]}"
           docker run --rm -i -v "${files[0]}:/tmp/reader.deb:ro" -v "$PWD/scripts:/scripts:ro" debian:13-slim bash -seu <<'DEBIAN_TEST'
@@ -84,10 +97,10 @@ jobs:
       - name: Install the RPM and open a PDF on Fedora 44
         timeout-minutes: 10
         env:
-          FEDORA: registry.fedoraproject.org/fedora:44@sha256:b08ebb1314a1e7e7b5bd967eacba8d2958497a757d4ced79578ae78436d220ab
+          FEDORA: registry.fedoraproject.org/fedora:44@sha256:d381f14286f97db2acefefdd60722eb7b9080f07aaf6a16ea4d495e4bb31a5d7
         run: |
           docker pull "$FEDORA" || { sleep 5; docker pull "$FEDORA"; } || { sleep 15; docker pull "$FEDORA"; }
-          files=("$PWD"/dist/*/PDF-Reader-*-linux-x86_64.rpm)
+          files=("$PWD"/dist/*/PDF-Reader-*-linux-$ARCH.rpm)
           test "${#files[@]}" = 1
           test -s "${files[0]}"
           docker run --rm --pull=never -i -v "${files[0]}:/tmp/reader.rpm:ro" -v "$PWD/scripts:/scripts:ro" "$FEDORA" bash -seu <<'FEDORA_TEST'
@@ -102,14 +115,17 @@ jobs:
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-ui
+          name: linux-ui-${{ matrix.arch }}
           path: target/linux-ui/*.png
           if-no-files-found: ignore
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-x86_64
-          path: dist/*/PDF-Reader-*-linux-*
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*/PDF-Reader-*-linux-${{ matrix.deb }}.deb
+            dist/*/PDF-Reader-*-linux-${{ matrix.arch }}.rpm
+            dist/*/PDF-Reader-*-linux-${{ matrix.arch }}.AppImage
           if-no-files-found: error
           compression-level: 0
 
@@ -131,6 +147,10 @@ jobs:
         with:
           name: linux-x86_64
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-aarch64
+          path: dist
       - name: Attach Linux packages to the release draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,7 +159,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          files=("dist/${tag#v}/PDF-Reader-${tag#v}-linux-amd64.deb" "dist/${tag#v}/PDF-Reader-${tag#v}-linux-x86_64.rpm" "dist/${tag#v}/PDF-Reader-${tag#v}-linux-x86_64.tar.gz")
+          prefix="dist/${tag#v}/PDF-Reader-${tag#v}-linux"
+          files=("$prefix"-{amd64,arm64}.deb "$prefix"-{x86_64,aarch64}.{rpm,AppImage})
           for file in "${files[@]}"; do test -s "$file"; done
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true
