@@ -5,6 +5,14 @@ import unittest
 from release_table import END, START, update_body
 
 
+PACKAGES = (
+    "setup.exe", "windows-x86_64.zip", "windows-arm64-setup.exe", "windows-arm64.zip",
+    "macos-arm64.dmg", "macos-arm64.zip", "macos-x86_64.dmg", "macos-x86_64.zip",
+    "linux-x86_64.AppImage", "linux-amd64.deb", "linux-x86_64.rpm",
+    "linux-aarch64.AppImage", "linux-arm64.deb", "linux-aarch64.rpm",
+)
+
+
 def asset(suffix, size=42, state="uploaded"):
     return {"name": f"PDF-Reader-1.2.3-{suffix}", "size": size, "state": state}
 
@@ -15,10 +23,7 @@ def render(assets, body=""):
 
 class TableTest(unittest.TestCase):
     def test_only_files_already_uploaded_are_linked(self):
-        packages = [asset(suffix) for suffix in (
-            "setup.exe", "windows-x86_64.zip", "macos-universal.zip",
-            "linux-amd64.deb", "linux-x86_64.rpm", "linux-x86_64.tar.gz",
-        )]
+        packages = [asset(suffix) for suffix in PACKAGES]
         for n in range(1, len(packages) + 1):
             for files in itertools.combinations(packages, n):
                 table = render(files)
@@ -31,16 +36,14 @@ class TableTest(unittest.TestCase):
                 self.assertEqual(render(files, table), table)
 
     def test_two_columns_with_one_vertical_stack_per_system(self):
-        table = render([asset(s) for s in (
-            "windows-x86_64.zip", "setup.exe", "macos-universal.zip",
-            "linux-x86_64.rpm", "linux-x86_64.tar.gz", "linux-amd64.deb",
-        )])
+        table = render([asset(s) for s in reversed(PACKAGES)])
         header, _, windows, mac, linux = [line for line in table.splitlines() if line.startswith("|")]
         self.assertEqual(header, "| 系统 | 下载 |")
         for row, system, buttons in (
-            (windows, "Windows", ["Setup-x64", "Portable-x64"]),
-            (mac, "macOS", ["ZIP-Apple%20Silicon%20%2B%20Intel"]),
-            (linux, "Linux", ["tar.gz-x64", "DebPackage-x64", "RpmPackage-x64"]),
+            (windows, "Windows", ["Setup-x64", "Portable-x64", "Setup-ARM64", "Portable-ARM64"]),
+            (mac, "macOS", ["DMG-Apple%20Silicon", "ZIP-Apple%20Silicon", "DMG-Intel%20x64", "ZIP-Intel%20x64"]),
+            (linux, "Linux", ["AppImage-x64", "DebPackage-x64", "RpmPackage-x64",
+                              "AppImage-ARM64", "DebPackage-ARM64", "RpmPackage-ARM64"]),
         ):
             _, label, cell, _ = row.split("|")
             self.assertEqual(label.strip(), system)
@@ -49,24 +52,15 @@ class TableTest(unittest.TestCase):
         for logo in ("apple", "debian", "redhat", "linux"):
             self.assertIn(f"?logo={logo}", table)
 
-    def test_preview_groups_formats_without_inventing_release_downloads(self):
-        release = {"tagName": "v1.2.3", "assets": [asset("setup.exe"), asset("linux-amd64.deb", size=0)]}
-        preview = update_body("owner/reader", release, linux_preview=True)
-        self.assertIn("测试版", preview)
-        self.assertEqual(preview.count("/actions/workflows/linux.yml"), 1)
-        self.assertEqual(preview.count("/releases/download/"), 1)
-        self.assertEqual(preview.count("/badge/"), 4)
-        release["assets"].append(asset("linux-x86_64.rpm"))
-        published = update_body("owner/reader", {**release, "body": preview}, linux_preview=True)
-        self.assertNotIn("/actions/", published)
-        self.assertNotIn("测试版", published)
-        self.assertNotIn("DebPackage", published)
-        self.assertIn("RpmPackage", published)
+    def test_obsolete_or_wrong_version_files_are_ignored(self):
+        other = {**asset("setup.exe"), "name": "PDF-Reader-1.2.30-setup.exe"}
+        with self.assertRaises(ValueError):
+            render([other, asset("macos-universal.zip"), asset("linux-x86_64.tar.gz")])
 
     def test_refresh_preserves_human_notes_and_ignores_metadata(self):
         old = render([asset("setup.exe")])
         body = "说明\n\n" + old + "\n\n## SHA-256\n校验值"
-        mac = asset("macos-universal.zip")
+        mac = asset("macos-arm64.dmg")
         new = render([mac, {**mac, "name": "latest.json"}, asset("setup.exe", size=0),
                       asset("linux-x86_64.rpm", state="starter")], body)
         self.assertEqual(new, body.replace(old, render([mac])))

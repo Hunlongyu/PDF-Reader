@@ -9,7 +9,7 @@ START = "<!-- pdf-reader:downloads -->"
 END = "<!-- /pdf-reader:downloads -->"
 
 
-def update_body(repository, release, linux_preview=False):
+def update_body(repository, release):
     tag = release["tagName"]
     if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
         raise ValueError("Expected a release tag vX.Y.Z")
@@ -22,35 +22,31 @@ def update_body(repository, release, linux_preview=False):
     download = f"{repo}/releases/download/{tag}/{prefix}"
     rows = []
 
-    def row(system, *buttons, preview=False):
+    def row(system, buttons):
         links = []
         for suffix, kind, arch, color, logo, description in buttons:
-            if suffix not in files and not preview:
+            if suffix not in files:
                 continue
             badge = f"https://img.shields.io/badge/{kind}-{quote(arch)}-{color}.svg?logo={logo}"
             image = f"![{description} {arch}]({badge})"
-            links.append(image if preview else f"[{image}]({download}{suffix})")
-        if not links:
-            return
-        downloads = "<br>".join(links)
-        if preview:
-            # The three Linux formats share a single Actions artifact.
-            system += "<br><sub>测试版</sub>"
-            downloads = f'[{downloads}]({repo}/actions/workflows/linux.yml "登录 GitHub 下载 Linux 合集")'
-        rows.append(f"| {system} | {downloads} |")
+            links.append(f"[{image}]({download}{suffix})")
+        if links:
+            rows.append(f"| {system} | {'<br>'.join(links)} |")
 
-    row("Windows",
-        ("setup.exe", "Setup", "x64", "2d7d9a", "windows", "Windows 安装版"),
-        ("windows-x86_64.zip", "Portable", "x64", "67b7d1", "windows", "Windows 便携版"))
-    row("macOS",
-        ("macos-universal.zip", "ZIP", "Apple Silicon + Intel", "111111", "apple", "macOS 14+ 通用版"))
-    linux = (
-        ("linux-x86_64.tar.gz", "tar.gz", "x64", "f84e29", "linux", "Linux 便携版"),
-        ("linux-amd64.deb", "DebPackage", "x64", "ff9966", "debian", "Ubuntu / Debian 安装版"),
-        ("linux-x86_64.rpm", "RpmPackage", "x64", "f1b42f", "redhat", "Fedora 安装版"),
-    )
-    has_linux = any(suffix in files for suffix, *_ in linux)
-    row("Linux", *linux, preview=linux_preview and not has_linux)
+    windows, mac, linux = [], [], []
+    for arch, cpu, setup in (("x64", "x86_64", "setup.exe"), ("ARM64", "arm64", "windows-arm64-setup.exe")):
+        windows.append((setup, "Setup", arch, "2d7d9a", "windows", "Windows 安装版"))
+        windows.append((f"windows-{cpu}.zip", "Portable", arch, "67b7d1", "windows", "Windows 便携版"))
+    for arch, cpu, color in (("Apple Silicon", "arm64", "111111"), ("Intel x64", "x86_64", "00a9e0")):
+        mac.append((f"macos-{cpu}.dmg", "DMG", arch, color, "apple", "macOS 14+ 安装版"))
+        mac.append((f"macos-{cpu}.zip", "ZIP", arch, color, "apple", "macOS 14+ 便携版"))
+    for arch, cpu, deb in (("x64", "x86_64", "amd64"), ("ARM64", "aarch64", "arm64")):
+        linux.append((f"linux-{cpu}.AppImage", "AppImage", arch, "f84e29", "linux", "Linux 便携版"))
+        linux.append((f"linux-{deb}.deb", "DebPackage", arch, "ff9966", "debian", "Ubuntu / Debian 安装版"))
+        linux.append((f"linux-{cpu}.rpm", "RpmPackage", arch, "f1b42f", "redhat", "Fedora 安装版"))
+    row("Windows", windows)
+    row("macOS", mac)
+    row("Linux", linux)
     if not rows:
         raise ValueError("No downloadable reader packages found")
     table = "\n".join([START, "**按操作系统下载**", "", "| 系统 | 下载 |", "| :--- | :--- |",

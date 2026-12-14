@@ -39,7 +39,11 @@ impl Module {
             .map_err(|e| PdfError::with_detail("pdf.app_path", e.to_string()))?
             .with_file_name("pdfium.dll");
         #[cfg(test)]
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/win-x64/pdfium.dll");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(if cfg!(target_arch = "aarch64") {
+            "runtime/win-arm64/pdfium.dll"
+        } else {
+            "runtime/win-x64/pdfium.dll"
+        });
         if !path.is_absolute() {
             return Err("pdf.app_dir".into());
         }

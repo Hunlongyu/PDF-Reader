@@ -1,7 +1,7 @@
 # Shared by build.ps1 and release.ps1. Never inventory a user's install for packaging.
 function Get-ReaderPackageFiles {
-    param([switch] $WithUpdater)
-    $runtime = Join-Path (Split-Path $PSScriptRoot) 'runtime\win-x64'
+    param([switch] $WithUpdater, [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64')
+    $runtime = Join-Path (Split-Path $PSScriptRoot) "runtime\win-$Architecture"
     $files = @('pdf-reader.exe', 'pdfium.dll', 'nsh/app.json')
     if ($WithUpdater) { $files += 'nsh/assets/nsh-updater.json' }
     $files += Get-ChildItem -LiteralPath "$runtime\licenses" -File -Recurse | ForEach-Object {
@@ -9,6 +9,22 @@ function Get-ReaderPackageFiles {
     }
     if ($files -notcontains 'licenses/BUILD_LICENSES/pdfium.txt') { throw 'Missing PDFium licenses.' }
     $files | Sort-Object
+}
+
+function Assert-ReaderMachine {
+    param([string] $Path, [ValidateSet('x64', 'arm64')][string] $Architecture)
+    $expected = if ($Architecture -eq 'arm64') { 0xaa64 } else { 0x8664 }
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Invalid Windows executable: $Path" }
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $expected) {
+            throw "Expected $Architecture binary: $Path"
+        }
+    } finally {
+        $reader.Dispose()
+    }
 }
 
 function Get-ReaderHttpsUrl {

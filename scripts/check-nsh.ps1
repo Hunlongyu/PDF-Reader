@@ -1,10 +1,14 @@
 # Inspect the resolved Windows runtime graph, including transitive features.
 [CmdletBinding()]
-param([switch] $Offline)
+param(
+    [switch] $Offline,
+    [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64'
+)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Directory]::GetParent($PSScriptRoot).FullName
+$target = if ($Architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 $flags = @('tree', '--locked', '--manifest-path', (Join-Path $root 'Cargo.toml'),
-           '--target', 'x86_64-pc-windows-msvc', '-e', 'normal', '--prefix', 'none',
+           '--target', $target, '-e', 'normal', '--prefix', 'none',
            '--format', '{p}|{f}')
 if ($Offline) { $flags += '--offline' }
 $tree = & cargo @flags

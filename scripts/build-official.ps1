@@ -4,18 +4,24 @@
 [CmdletBinding()]
 param(
     [switch] $Offline,
+    [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
     [ValidateSet('All', 'Prepare', 'Verify')]
     [string] $Phase = 'All',
     [string] $Python = 'python',
     [string] $SigningKeyFile = (Join-Path $env:USERPROFILE '.glyphly\signing\windows.secret')
 )
 $ErrorActionPreference = 'Stop'
-$release = @{
-    GitHub = 'Hunlongyu/PDF-Reader'
-    PublicKey = 'Md3kwbo1gIiNu3mjk6+3X0LKqj8PROtuGkN100bunM8='
-    SigningKeyFile = if ($Phase -eq 'All') { $SigningKeyFile } else { $null }
-    SigningPhase = $Phase
-    Python = $Python
+$release = @{ Architecture = $Architecture; Python = $Python }
+if ($Architecture -eq 'arm64') {
+    if ($Phase -ne 'All' -or $PSBoundParameters.ContainsKey('SigningKeyFile')) {
+        throw 'Windows ARM64 is distributed as a manual download.'
+    }
+    $release.DownloadPage = 'https://github.com/Hunlongyu/PDF-Reader/releases/latest'
+} else {
+    $release.GitHub = 'Hunlongyu/PDF-Reader'
+    $release.PublicKey = 'Md3kwbo1gIiNu3mjk6+3X0LKqj8PROtuGkN100bunM8='
+    $release.SigningKeyFile = if ($Phase -eq 'All') { $SigningKeyFile } else { $null }
+    $release.SigningPhase = $Phase
 }
 # Strip private workspace / Cargo registry paths from Rust panic locations.
 $original = $env:CARGO_ENCODED_RUSTFLAGS

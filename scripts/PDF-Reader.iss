@@ -10,11 +10,17 @@ DefaultDirName={localappdata}\Programs\Hunlongyu\PDF Reader
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+#ifdef Arm64Build
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+OutputBaseFilename=PDF-Reader-{#ReaderVersion}-windows-arm64-setup
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+OutputBaseFilename=PDF-Reader-{#ReaderVersion}-setup
+#endif
 SetupIconFile=..\assets\pdf-reader.ico
 UninstallDisplayIcon={app}\pdf-reader.exe
-OutputBaseFilename=PDF-Reader-{#ReaderVersion}-setup
 WizardStyle=modern
 Compression=lzma2/fast
 SolidCompression=yes
@@ -23,6 +29,9 @@ ChangesAssociations=yes
 
 [InstallDelete]
 ; Only retire the old files for a verified in-place upgrade.
+#ifdef Arm64Build
+Type: files; Name: "{app}\nsh\assets\nsh-updater.json"; Check: UpgradingFrom('pdf-reader.exe')
+#endif
 Type: files; Name: "{userprograms}\Leaf PDF.lnk"; Check: UpgradingFrom('leaf-reader.exe')
 Type: files; Name: "{app}\leaf-reader.exe"; Check: UpgradingFrom('leaf-reader.exe')
 Type: files; Name: "{userprograms}\Glyphly.lnk"; Check: UpgradingFrom('Glyphly.exe')

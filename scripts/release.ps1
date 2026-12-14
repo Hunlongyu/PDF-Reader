@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string] $PackageDir,
     [Parameter(Mandatory)][string] $OutputDir,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string] $Version,
+    [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
     [string] $GitHub,
     [string] $BaseUrl,
     [switch] $Installer
@@ -16,9 +17,10 @@ if (!$staged.PSIsContainer -or !$staged.Parent -or $staged.Attributes -band [IO.
 }
 $package = $staged.FullName.TrimEnd('\')
 $appId = 'org.hunlongyu.leafreader'
-$platform = 'windows-x86_64'
+$arm = $Architecture -eq 'arm64'
+$platform = if ($arm) { 'windows-arm64' } else { 'windows-x86_64' }
 $zipName = "PDF-Reader-$Version-$platform.zip"
-$setupName = "PDF-Reader-$Version-setup.exe"
+$setupName = if ($arm) { "PDF-Reader-$Version-$platform-setup.exe" } else { "PDF-Reader-$Version-setup.exe" }
 
 $assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version
 
@@ -36,7 +38,12 @@ if ($Installer) {
 
 # A reused staging folder must not silently publish personal files or stale assets.
 $withUpdater = Test-Path -LiteralPath "$package\nsh\assets\nsh-updater.json" -PathType Leaf
-$expected = @(Get-ReaderPackageFiles -WithUpdater:$withUpdater)
+if ($arm -and ($withUpdater -or $GitHub -or $BaseUrl)) {
+    throw 'Windows ARM64 does not use the x64 update channel.'
+}
+Assert-ReaderMachine "$package\pdf-reader.exe" $Architecture
+Assert-ReaderMachine "$package\pdfium.dll" $Architecture
+$expected = @(Get-ReaderPackageFiles -WithUpdater:$withUpdater -Architecture $Architecture)
 $metadata = @('nsh/app.json')
 if ($withUpdater) { $metadata += 'nsh/assets/nsh-updater.json' }
 $files = @(Get-ChildItem -LiteralPath $package -Recurse -Force | ForEach-Object {
@@ -75,11 +82,20 @@ try {
         $zip.Dispose()
     }
     if ($Installer) {
-        & $compiler '/Q' "/DPackageDir=$package" "/DReaderVersion=$Version" "/O$out" "$PSScriptRoot\PDF-Reader.iss"
+        $defines = @()
+        if ($arm) { $defines += '/DArm64Build' }
+        & $compiler '/Q' @defines "/DPackageDir=$package" "/DReaderVersion=$Version" "/O$out" "$PSScriptRoot\PDF-Reader.iss"
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out $setupName) -PathType Leaf)) {
             throw "Inno Setup failed with exit code $LASTEXITCODE."
         }
         Write-Output "Installer: $out\$setupName"
+    }
+    if ($arm) {
+        # A local ARM64 build may share this directory with a signed x64 release.
+        # Never replace its manifest or remove its signature.
+        Move-Item -LiteralPath $temp -Destination $zipPath -Force
+        Write-Output "Portable: $zipPath"
+        return
     }
     $manifest = [ordered]@{
         id = $appId

@@ -49,7 +49,13 @@ fn signature_identity_platform_and_version_must_all_match() {
         let signature = nsh_updater::sign(SEED, bytes).unwrap();
         offer(&config, bytes, Some(signature.as_bytes()))
     };
-    let target = "windows-x86_64";
+    let platform = nsh_updater::platform();
+    let target = platform.as_str();
+    let other = match target {
+        "windows-x86_64" => "windows-aarch64",
+        "windows-aarch64" => "windows-x86_64",
+        _ => panic!("unexpected Windows target: {target}"),
+    };
     let valid = make(APP_ID, "0.1.31", target);
     assert_eq!(
         signed(&valid).unwrap().unwrap().url,
@@ -64,10 +70,7 @@ fn signature_identity_platform_and_version_must_all_match() {
         signed(&make("unrelated", "0.1.31", target)),
         Err(Status::Invalid)
     );
-    assert_eq!(
-        signed(&make(APP_ID, "0.1.31", "windows-aarch64")),
-        Err(Status::Invalid)
-    );
+    assert_eq!(signed(&make(APP_ID, "0.1.31", other)), Err(Status::Invalid));
     for older in ["0.1.29", "0.1.30"] {
         assert_eq!(signed(&make(APP_ID, older, target)), Ok(None));
     }

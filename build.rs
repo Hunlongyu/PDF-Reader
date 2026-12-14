@@ -3,11 +3,21 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn resource_compiler() -> Option<PathBuf> {
     // scripts/build.ps1 sets this via vcvars64. A plain cargo build may
     // instead have only the Windows SDK's versioned installation folders.
-    if let Some(bin) = env::var_os("WindowsSdkVerBinPath") {
-        let rc = PathBuf::from(bin).join("x64/rc.exe");
-        if rc.is_file() {
-            return Some(rc);
-        }
+    let compiler = |bin: PathBuf| {
+        let native = if env::var("HOST").is_ok_and(|h| h.starts_with("aarch64-")) {
+            "arm64"
+        } else {
+            "x64"
+        };
+        [native, "x64"]
+            .into_iter()
+            .map(|dir| bin.join(dir).join("rc.exe"))
+            .find(|rc| rc.is_file())
+    };
+    if let Some(bin) = env::var_os("WindowsSdkVerBinPath")
+        && let Some(rc) = compiler(PathBuf::from(bin))
+    {
+        return Some(rc);
     }
     let sdk = match env::var_os("WindowsSdkDir") {
         Some(dir) => PathBuf::from(dir),
@@ -17,7 +27,7 @@ fn resource_compiler() -> Option<PathBuf> {
         .ok()?
         .flatten()
         .filter_map(|entry| {
-            let rc = entry.path().join("x64/rc.exe");
+            let rc = compiler(entry.path())?;
             let version = entry
                 .file_name()
                 .to_str()?
@@ -25,7 +35,7 @@ fn resource_compiler() -> Option<PathBuf> {
                 .map(str::parse::<u32>)
                 .collect::<Result<Vec<_>, _>>()
                 .ok()?;
-            rc.is_file().then_some((version, rc))
+            Some((version, rc))
         })
         .max()
         .map(|(_, rc)| rc)
@@ -81,7 +91,9 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/pdf-reader.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
-    if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

@@ -1,7 +1,11 @@
 # Copy the PDFium binary and notices from an installed Windows wheel, offline.
 # Usage: .\scripts\prepare-pdfium.ps1 [-Python C:\path\to\python.exe]
 [CmdletBinding()]
-param([string] $Python = 'python')
+param(
+    [string] $Python = 'python',
+    [string] $WheelDir,
+    [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64'
+)
 
 $ErrorActionPreference = 'Stop'
 $root = [System.IO.Directory]::GetParent($PSScriptRoot).FullName
@@ -18,13 +22,19 @@ import struct
 import sys
 import tempfile
 
+if len(sys.argv) == 4:
+    # CI can use an emulated x64 Python to create the test fixture while
+    # staging the separate, native ARM64 wheel without importing its DLL.
+    sys.path.insert(0, sys.argv[3])
 try:
     package = distribution('pypdfium2')
 except PackageNotFoundError:
     sys.exit('pypdfium2 is not installed in the selected Python environment.')
 
-if sys.platform != 'win32' or '-win_amd64' not in (package.read_text('WHEEL') or ''):
-    sys.exit('Expected an installed win_amd64 pypdfium2 wheel.')
+arch = sys.argv[2]
+wheel, machine = {'x64': ('win_amd64', 0x8664), 'arm64': ('win_arm64', 0xaa64)}[arch]
+if sys.platform != 'win32' or '-' + wheel not in (package.read_text('WHEEL') or ''):
+    sys.exit('Expected an installed ' + wheel + ' pypdfium2 wheel.')
 
 records = {str(item): item for item in package.files or []}
 
@@ -40,8 +50,8 @@ def verified(key):
 
 binary = verified('pypdfium2_raw/pdfium.dll')
 pe = struct.unpack_from('<I', binary, 0x3c)[0]
-if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
-    sys.exit('Expected an AMD64 PE binary.')
+if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00' + struct.pack('<H', machine):
+    sys.exit('Expected a ' + arch + ' PE binary.')
 info = json.loads(verified('pypdfium2_raw/version.json'))
 version = '.'.join(str(info[part]) for part in ('major', 'minor', 'build', 'patch'))
 files = {}
@@ -54,7 +64,7 @@ notices = len(files)
 files[Path('pdfium.dll')] = binary
 
 root = Path(sys.argv[1]).resolve(strict=True)
-target = root / 'runtime' / 'win-x64'
+target = root / 'runtime' / ('win-' + arch)
 for name, data in files.items():
     if name.anchor or '..' in name.parts or any(':' in part for part in name.parts):
         sys.exit('Unexpected output name.')
@@ -79,7 +89,9 @@ print('SHA256:', hashlib.sha256(binary).hexdigest())
 print('License files:', notices, 'in', target / 'licenses')
 '@
 
-& $Python -I -B -c $prepare $root
+$arguments = @($root, $Architecture)
+if ($WheelDir) { $arguments += (Resolve-Path -LiteralPath $WheelDir).Path }
+& $Python -I -B -c $prepare @arguments
 if ($LASTEXITCODE -ne 0) {
     throw "PDFium preparation failed (exit $LASTEXITCODE)."
 }
