@@ -1,5 +1,6 @@
 """Launch the packaged app and wait until the real viewport draws every visible tile."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -81,8 +82,27 @@ exit(1)
                    check=True, timeout=15)
 
 
+@contextmanager
+def smoke_directory():
+    temp = tempfile.TemporaryDirectory()
+    try:
+        yield temp.name
+    finally:
+        # The Windows renderer inherits the temporary working directory. After
+        # the main process exits, it needs a moment to see EOF and release it.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                temp.cleanup()
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+
 def check(executable, handoff, ui, mac_window):
-    with tempfile.TemporaryDirectory() as directory:
+    with smoke_directory() as directory:
         sample = Path(directory) / ("自然地理读本.pdf" if mac_window else "阅读 test.pdf")
         trace = sample.with_suffix(".jsonl")
         if ui or mac_window:
