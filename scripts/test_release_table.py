@@ -23,9 +23,45 @@ class TableTest(unittest.TestCase):
             for files in itertools.combinations(packages, n):
                 table = render(files)
                 self.assertEqual(table.count("/releases/download/"), n)
+                self.assertEqual(table.count("/badge/"), n)
+                for system in ("Windows", "macOS", "Linux"):
+                    self.assertLessEqual(table.count(f"| {system} |"), 1)
                 for item in files:
                     self.assertIn("/v1.2.3/" + item["name"] + ")", table)
                 self.assertEqual(render(files, table), table)
+
+    def test_two_columns_with_one_vertical_stack_per_system(self):
+        table = render([asset(s) for s in (
+            "windows-x86_64.zip", "setup.exe", "macos-universal.zip",
+            "linux-x86_64.rpm", "linux-x86_64.tar.gz", "linux-amd64.deb",
+        )])
+        header, _, windows, mac, linux = [line for line in table.splitlines() if line.startswith("|")]
+        self.assertEqual(header, "| 系统 | 下载 |")
+        for row, system, buttons in (
+            (windows, "Windows", ["Setup-x64", "Portable-x64"]),
+            (mac, "macOS", ["ZIP-Apple%20Silicon%20%2B%20Intel"]),
+            (linux, "Linux", ["tar.gz-x64", "DebPackage-x64", "RpmPackage-x64"]),
+        ):
+            _, label, cell, _ = row.split("|")
+            self.assertEqual(label.strip(), system)
+            for link, button in zip(cell.split("<br>"), buttons, strict=True):
+                self.assertIn(f"/badge/{button}-", link)
+        for logo in ("apple", "debian", "redhat", "linux"):
+            self.assertIn(f"?logo={logo}", table)
+
+    def test_preview_groups_formats_without_inventing_release_downloads(self):
+        release = {"tagName": "v1.2.3", "assets": [asset("setup.exe"), asset("linux-amd64.deb", size=0)]}
+        preview = update_body("owner/reader", release, linux_preview=True)
+        self.assertIn("测试版", preview)
+        self.assertEqual(preview.count("/actions/workflows/linux.yml"), 1)
+        self.assertEqual(preview.count("/releases/download/"), 1)
+        self.assertEqual(preview.count("/badge/"), 4)
+        release["assets"].append(asset("linux-x86_64.rpm"))
+        published = update_body("owner/reader", {**release, "body": preview}, linux_preview=True)
+        self.assertNotIn("/actions/", published)
+        self.assertNotIn("测试版", published)
+        self.assertNotIn("DebPackage", published)
+        self.assertIn("RpmPackage", published)
 
     def test_refresh_preserves_human_notes_and_ignores_metadata(self):
         old = render([asset("setup.exe")])
