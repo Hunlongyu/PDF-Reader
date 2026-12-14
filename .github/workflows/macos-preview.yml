@@ -21,11 +21,18 @@ jobs:
         run: |
           tag=$(gh release view --json tagName --jq .tagName)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          file="PDF-Reader-${tag#v}-macos-universal.zip"
-          hash=$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$file\") | .digest")
+          prefix="PDF-Reader-${tag#v}-macos"
+          assets=$(gh release view "$tag" --json assets)
+          file="$prefix-$(uname -m).zip"
+          # Support older releases that only shipped the universal app.
+          if ! jq -e --arg f "$file" 'any(.assets[]; .name == $f)' <<<"$assets" >/dev/null; then
+            file="$prefix-universal.zip"
+          fi
+          hash=$(jq -er --arg f "$file" '.assets[] | select(.name == $f) | .digest' <<<"$assets")
           gh release download "$tag" --pattern "$file"
           echo "${hash#sha256:}  $file" | shasum -a 256 --check
           ditto -x -k "$file" target/preview
+          lipo "target/preview/PDF Reader.app/Contents/MacOS/pdf-reader" -verify_arch "$(uname -m)"
           codesign --verify --deep --strict --all-architectures "target/preview/PDF Reader.app"
       - name: Prepare the Chinese reading fixture
         run: |

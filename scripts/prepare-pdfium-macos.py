@@ -1,9 +1,9 @@
-"""Build a universal PDFium dylib from pinned macOS wheels without installing them."""
+"""Extract the native PDFium dylib from a pinned macOS wheel without installing it."""
 
 import argparse
 from pathlib import Path
+import platform
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -38,15 +38,10 @@ def read_slice(arch):
     return binary, version, notices
 
 
-def prepare(check_only):
-    if not check_only and sys.platform != "darwin":
-        sys.exit("Building the universal dylib requires macOS. Use --check-only to verify the inputs.")
-    arm, version, notices = read_slice("arm64")
-    intel, other_version, other_notices = read_slice("x86_64")
-    if version != other_version or notices != other_notices:
-        sys.exit("PDFium builds or license files differ between the two architectures")
+def prepare(arch, check_only):
+    binary, version, notices = read_slice(arch)
     number = ".".join(str(version[k]) for k in ("major", "minor", "build", "patch"))
-    print(f"PDFium {number}, {len(notices)} matching license files")
+    print(f"macOS {arch} PDFium {number}, {len(notices)} license files")
     if check_only:
         return
 
@@ -55,14 +50,7 @@ def prepare(check_only):
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
         stage = Path(tmp)
-        (stage / "arm64.dylib").write_bytes(arm)
-        (stage / "x86_64.dylib").write_bytes(intel)
-        subprocess.run(
-            ["lipo", "-create", "arm64.dylib", "x86_64.dylib", "-output", LIBRARY],
-            cwd=stage,
-            check=True,
-        )
-        subprocess.run(["lipo", LIBRARY, "-verify_arch", *WHEELS], cwd=stage, check=True)
+        (stage / LIBRARY).write_bytes(binary)
         write_notices(OUTPUT, notices)
         (stage / LIBRARY).chmod(0o755)
         (stage / LIBRARY).replace(OUTPUT / LIBRARY)
@@ -74,6 +62,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--check-only",
         action="store_true",
-        help="Verify both wheels without writing files or running lipo.",
+        help="Verify both wheels without writing files.",
     )
-    prepare(parser.parse_args().check_only)
+    if parser.parse_args().check_only:
+        for architecture in WHEELS:
+            prepare(architecture, True)
+    else:
+        native = platform.machine()
+        if sys.platform != "darwin" or native not in WHEELS:
+            sys.exit("Run on an Apple silicon or Intel Mac, or use --check-only to verify both wheels.")
+        prepare(native, False)

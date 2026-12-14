@@ -936,12 +936,26 @@ fn about(update: Updater) -> View {
             .child(text(move || t!(title)).text_size(px(BODY)).text_color(INK))
             .child(value.text_size(px(BODY)).text_color(MUTED))
     };
+    let arm = cfg!(target_arch = "aarch64");
     #[cfg(target_os = "linux")]
-    let (platform, framework) = ("Linux x86_64", "NSH  ·  GTK 4  ·  Cairo");
+    let (platform, framework) = (
+        if arm { "Linux ARM64" } else { "Linux x64" },
+        "NSH  ·  GTK 4  ·  Cairo",
+    );
     #[cfg(target_os = "macos")]
-    let (platform, framework) = ("macOS Universal", "NSH  ·  Core Graphics");
+    let (platform, framework) = (
+        if arm {
+            "macOS Apple Silicon"
+        } else {
+            "macOS Intel"
+        },
+        "NSH  ·  Core Graphics",
+    );
     #[cfg(windows)]
-    let (platform, framework) = ("Windows x64", "NSH  ·  Direct2D");
+    let (platform, framework) = (
+        if arm { "Windows ARM64" } else { "Windows x64" },
+        "NSH  ·  Direct2D",
+    );
     let version = env!("CARGO_PKG_VERSION");
     view()
         .child(

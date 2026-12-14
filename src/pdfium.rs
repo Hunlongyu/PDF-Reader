@@ -70,7 +70,7 @@ unsafe extern "C" fn should_pause(pause: *mut Pause) -> i32 {
     unsafe { (*(*pause).user).load(Ordering::Relaxed) as i32 }
 }
 
-// PDFium's unsigned long is 32 bits on Windows x64 and 64 bits on macOS.
+// PDFium's unsigned long is 32 bits on Windows and 64 bits on our Unix targets.
 #[repr(C)]
 struct FileAccess {
     length: c_ulong,
