@@ -7,7 +7,8 @@ param(
     [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
     [string] $GitHub,
     [string] $BaseUrl,
-    [switch] $Installer
+    [switch] $Installer,
+    [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\release-common.ps1"
@@ -16,13 +17,18 @@ if (!$staged.PSIsContainer -or !$staged.Parent -or $staged.Attributes -band [IO.
     throw 'PackageDir must be a dedicated local directory.'
 }
 $package = $staged.FullName.TrimEnd('\')
-$appId = 'org.hunlongyu.leafreader'
+$product = Get-ReaderProduct $Edition
+$appId = $product.Id
+$folder = $product.Folder
+$manifestName = $product.Manifest
+$pro = $Edition -eq 'Pro'
 $arm = $Architecture -eq 'arm64'
 $platform = if ($arm) { 'windows-arm64' } else { 'windows-x86_64' }
-$zipName = "PDF-Reader-$Version-$platform.zip"
-$setupName = if ($arm) { "PDF-Reader-$Version-$platform-setup.exe" } else { "PDF-Reader-$Version-setup.exe" }
+$zipName = "$folder-$Version-$platform.zip"
+$setupBase = if ($arm) { "$folder-$Version-$platform-setup" } else { "$folder-$Version-setup" }
+$setupName = "$setupBase.exe"
 
-$assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version
+$assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version -Edition $Edition
 
 if ($Installer) {
     $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
@@ -41,9 +47,14 @@ $withUpdater = Test-Path -LiteralPath "$package\nsh\assets\nsh-updater.json" -Pa
 if ($arm -and ($withUpdater -or $GitHub -or $BaseUrl)) {
     throw 'Windows ARM64 does not use the x64 update channel.'
 }
-Assert-ReaderMachine "$package\pdf-reader.exe" $Architecture
+if ($pro -and !$withUpdater -and ($GitHub -or $BaseUrl)) {
+    throw 'Pro updates require a signed feed configuration.'
+}
+$exe = Join-Path $package $product.Exe
+Assert-ReaderMachine $exe $Architecture
+Assert-ReaderProduct $exe $product $Version
 Assert-ReaderMachine "$package\pdfium.dll" $Architecture
-$expected = @(Get-ReaderPackageFiles -WithUpdater:$withUpdater -Architecture $Architecture)
+$expected = @(Get-ReaderPackageFiles -WithUpdater:$withUpdater -Architecture $Architecture -Edition $Edition)
 $metadata = @('nsh/app.json')
 if ($withUpdater) { $metadata += 'nsh/assets/nsh-updater.json' }
 $files = @(Get-ChildItem -LiteralPath $package -Recurse -Force | ForEach-Object {
@@ -54,11 +65,22 @@ $mismatch = Compare-Object -ReferenceObject $expected -DifferenceObject $files -
 if ($mismatch) { throw "Unexpected or missing release files: $($mismatch.InputObject -join ', ')" }
 foreach ($file in $metadata) {
     $info = Get-Content -LiteralPath (Join-Path $package $file) -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($info.id -cne $appId -or $info.version -cne $Version -or $info.name -cne 'PDF Reader') {
+    if ($info.id -cne $appId -or $info.version -cne $Version -or $info.name -cne $product.Name) {
         throw "Mismatched $file for $appId $Version."
     }
     if ($file -eq 'nsh/app.json' -and (Compare-Object $expected @($info.files) -CaseSensitive)) {
         throw 'nsh/app.json does not describe the packaged files.'
+    }
+    if ($file -eq 'nsh/assets/nsh-updater.json') {
+        if ($info.url) {
+            $url = Get-ReaderFeedUrl $info.url -Edition $Edition
+            if (!$info.publicKey -or $info.github -or
+                ($GitHub -and $url -cne "https://github.com/$GitHub/releases/latest/download/$manifestName")) {
+                throw "Mismatched signed feed for $Edition."
+            }
+        } elseif ($pro -or !$info.github -or ($GitHub -and $info.github -cne $GitHub)) {
+            throw "Unexpected GitHub update source for $Edition."
+        }
     }
 }
 
@@ -76,13 +98,17 @@ try {
     try {
         foreach ($relative in ($files | Sort-Object)) {
             [void] [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip, (Join-Path $package $relative), "PDF-Reader/$relative")
+                $zip, (Join-Path $package $relative), "$folder/$relative")
         }
     } finally {
         $zip.Dispose()
     }
     if ($Installer) {
-        $defines = @()
+        $defines = @(
+            "/DReaderId=$appId", "/DReaderName=$($product.Name)", "/DReaderExe=$($product.Exe)",
+            "/DReaderKey=$($product.RegistryKey)", "/DSetupBase=$setupBase"
+        )
+        if ($pro) { $defines += '/DProBuild' }
         if ($arm) { $defines += '/DArm64Build' }
         & $compiler '/Q' @defines "/DPackageDir=$package" "/DReaderVersion=$Version" "/O$out" "$PSScriptRoot\PDF-Reader.iss"
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $out $setupName) -PathType Leaf)) {
@@ -91,8 +117,7 @@ try {
         Write-Output "Installer: $out\$setupName"
     }
     if ($arm) {
-        # A local ARM64 build may share this directory with a signed x64 release.
-        # Never replace its manifest or remove its signature.
+        # Both manual ARM64 builds may share this directory with signed x64 builds.
         Move-Item -LiteralPath $temp -Destination $zipPath -Force
         Write-Output "Portable: $zipPath"
         return
@@ -108,13 +133,13 @@ try {
     }
     Move-Item -LiteralPath $temp -Destination $zipPath -Force
     # A signature from an older build is invalid, even at the same version.
-    $previousSignature = Join-Path $out 'latest.json.sig'
+    $previousSignature = Join-Path $out "$manifestName.sig"
     if (Test-Path -LiteralPath $previousSignature -PathType Leaf) {
         Remove-Item -LiteralPath $previousSignature
     }
-    [IO.File]::WriteAllText((Join-Path $out 'latest.json'), ($manifest | ConvertTo-Json -Depth 5),
+    [IO.File]::WriteAllText((Join-Path $out $manifestName), ($manifest | ConvertTo-Json -Depth 5),
         [Text.UTF8Encoding]::new($false))
-    Write-Output "Update: $zipPath and $out\latest.json"
+    Write-Output "Update: $zipPath and $out\$manifestName"
 } finally {
     if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp }
 }

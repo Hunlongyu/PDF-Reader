@@ -210,7 +210,10 @@ impl ReaderView {
         reader.tabs.current()?;
         // Scroll and touchpad pinch events have no position in GTK 4.
         Some(if reader.mouse == (-1., -1.) {
-            ((reader.size.0 + reader.rail()) / 2., reader.size.1 / 2.)
+            (
+                (reader.columns().end() + reader.rail()) / 2.,
+                reader.size.1 / 2.,
+            )
         } else {
             reader.mouse
         })

@@ -290,6 +290,13 @@ fn session(
     redraw: &(impl Fn() + Sync),
 ) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
+    // A pending profile change must not affect a renderer restarted before
+    // the main application exits. Use its active directory for this session.
+    #[cfg(feature = "pro")]
+    command.env(
+        crate::ocr::MODEL_DIR,
+        crate::shell::ocr_dir().unwrap_or_default(),
+    );
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

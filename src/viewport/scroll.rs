@@ -81,7 +81,12 @@ impl Reader {
     pub(super) fn scroll_bar(&self) -> Option<Bar> {
         let l = self.layout.as_ref()?;
         Bar::new(
-            (self.size.0 - SCROLL_TRACK, 0., SCROLL_TRACK, l.view.1),
+            (
+                self.columns().end() - SCROLL_TRACK,
+                0.,
+                SCROLL_TRACK,
+                l.view.1,
+            ),
             false,
             l.y,
             l.max_y(),

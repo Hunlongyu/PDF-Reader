@@ -1,4 +1,8 @@
 //! All PDFium calls, including destruction, run on this one thread.
+#[cfg(feature = "pro")]
+mod context;
+#[cfg(feature = "pro")]
+mod recognition;
 mod source;
 use crate::{
     pdfium::{Document, Engine},
@@ -109,6 +113,27 @@ fn run(
                 }
             }
             _ if awaiting_resume => continue,
+            #[cfg(feature = "pro")]
+            Request::ProText(range) => {
+                if let Some(session) = &mut active {
+                    if session.contexts.len() < 4 {
+                        session.contexts.push_back(context::Read::new(range));
+                    } else {
+                        let event = Event::ProText {
+                            id: range.id,
+                            page: range.page,
+                            result: Err("pdf.read_text".into()),
+                        };
+                        publish(
+                            Reply {
+                                epoch: session.epoch,
+                                event,
+                            },
+                            Some(session),
+                        )?;
+                    }
+                }
+            }
             Request::ImageAt {
                 token,
                 page,
@@ -157,13 +182,27 @@ fn run(
                     continue;
                 }
                 match candidate {
-                    Ok((next, Event::Ready { count, size, .. })) => {
+                    Ok((
+                        next,
+                        Event::Ready {
+                            count,
+                            size,
+                            #[cfg(feature = "pro")]
+                            revision,
+                            ..
+                        },
+                    )) => {
                         active = Some(next);
                         awaiting_resume = true;
                         publish(
                             Reply {
                                 epoch,
-                                event: Event::Refreshed { count, size },
+                                event: Event::Refreshed {
+                                    count,
+                                    size,
+                                    #[cfg(feature = "pro")]
+                                    revision,
+                                },
                             },
                             active.as_ref(),
                         )?;
@@ -216,6 +255,10 @@ struct Search {
     remaining: usize,
     batch: SearchBatch,
     no_text: bool,
+    #[cfg(feature = "pro")]
+    image: bool,
+    #[cfg(feature = "pro")]
+    reported_error: bool,
 }
 
 // Keep the first hit immediate. A dense search would otherwise block on the
@@ -313,6 +356,10 @@ struct Session<'a> {
     renders: VecDeque<(Tile, Arc<AtomicBool>, bool)>,
     selection_boxes: Option<usize>,
     read_range: Option<(ReadRange, String, usize)>,
+    #[cfg(feature = "pro")]
+    contexts: VecDeque<context::Read>,
+    #[cfg(feature = "pro")]
+    ocr: recognition::Pages,
     yield_copy: bool,
     word: Option<(u64, usize, Point, bool)>,
     end_boxes: Option<usize>,
@@ -358,6 +405,10 @@ impl<'a> Session<'a> {
             renders: VecDeque::new(),
             selection_boxes: None,
             read_range: None,
+            #[cfg(feature = "pro")]
+            contexts: VecDeque::new(),
+            #[cfg(feature = "pro")]
+            ocr: recognition::Pages::new(),
             yield_copy: false,
             word: None,
             end_boxes: None,
@@ -374,6 +425,8 @@ impl<'a> Session<'a> {
             size_scan: SizeScan::new(page, size),
         };
         let recent = recent.then(|| session.watch.path.clone());
+        #[cfg(feature = "pro")]
+        let revision = session.watch.revision();
         Ok((
             session,
             Event::Ready {
@@ -381,6 +434,8 @@ impl<'a> Session<'a> {
                 page,
                 size,
                 recent,
+                #[cfg(feature = "pro")]
+                revision,
             },
         ))
     }
@@ -415,10 +470,16 @@ impl<'a> Session<'a> {
                     remaining: if invalid { 0 } else { count },
                     batch: SearchBatch::default(),
                     no_text: !invalid,
+                    #[cfg(feature = "pro")]
+                    image: false,
+                    #[cfg(feature = "pro")]
+                    reported_error: false,
                 });
                 self.searched_last = false;
             }
             Request::Previews(req) => self.previews = Some(req),
+            #[cfg(feature = "pro")]
+            Request::ProText(_) => unreachable!(),
             Request::SelectionBoxes { page } => self.selection_boxes = Some(page),
             Request::ReadRange(range) => {
                 self.read_range = Some((range, String::new(), 0));
@@ -532,7 +593,7 @@ impl<'a> Session<'a> {
             return reply(Event::RangeText {
                 token: range.token,
                 action: range.action,
-                result: result.map(|_| text),
+                result: result.map(|_| range.action.prepare(text)),
             });
         }
         if let Some(page) = self.selection_boxes.take() {
@@ -596,6 +657,21 @@ impl<'a> Session<'a> {
             });
         }
 
+        // A selection change or a Ctrl+C must not cancel a submitted source
+        // snapshot. Yield to UI requests and rendering between pages.
+        #[cfg(feature = "pro")]
+        if let Some(mut read) = self.contexts.pop_front() {
+            if let Some(event) = read.step(&self.doc, &mut self.ocr) {
+                return reply(event);
+            }
+            let waiting = read.waiting_for_image();
+            self.contexts.push_back(read);
+            if waiting {
+                return Step::Wait(idle.min(recognition::POLL));
+            }
+            return Step::Continue;
+        }
+
         // Never delay the first bitmap or user interactions for URL detection.
         if let Some(page) = self.text_links.pop_front() {
             let links = self.doc.text_links(page);
@@ -606,6 +682,23 @@ impl<'a> Session<'a> {
             };
         }
         if let Some(req) = self.previews.take() {
+            // Negative keys address OCR text, including hits on a page whose
+            // bounded cache entry has since been evicted.
+            #[cfg(feature = "pro")]
+            if req.starts.first().is_some_and(|&i| i < 0) {
+                let Some(result) = self.ocr.read(&self.doc, req.page) else {
+                    self.previews = Some(req);
+                    return Step::Wait(idle.min(recognition::POLL));
+                };
+                let lines = result
+                    .map(|lines| crate::ocr::search::previews(lines, &req.starts))
+                    .unwrap_or_else(|_| vec![Default::default(); req.starts.len()]);
+                return reply(Event::Previews {
+                    token: req.token,
+                    first: req.first,
+                    lines,
+                });
+            }
             let lines = self
                 .doc
                 .previews(req.page, &req.starts)
@@ -640,10 +733,53 @@ impl<'a> Session<'a> {
             }
             if !self.searched_last || (!self.need_outline && self.size_scan.next == count) {
                 let page = search.next;
+                #[cfg(not(feature = "pro"))]
+                let result = self.doc.find(page, &search.query, search.options);
+                #[cfg(feature = "pro")]
+                let result = if search.image {
+                    self.ocr.select(search.options.tier);
+                    let Some(result) = self.ocr.read(&self.doc, page) else {
+                        return Step::Wait(idle.min(recognition::POLL));
+                    };
+                    search.image = false;
+                    if let Err(error) = &result {
+                        if matches!(
+                            error.key(),
+                            "pro.ocr.missing" | "pro.ocr.invalid" | "pdf.no_copy"
+                        ) {
+                            search.options.ocr = false;
+                        }
+                        if !search.reported_error {
+                            search.reported_error = true;
+                            search.next = (page + 1) % count;
+                            search.remaining -= 1;
+                            return reply(Event::OcrError {
+                                token,
+                                error: error.clone(),
+                            });
+                        }
+                    }
+                    result
+                        .map(|lines| crate::ocr::search::find(lines, &search.query, search.options))
+                } else {
+                    let result = self.doc.find(page, &search.query, search.options);
+                    if search.options.ocr && result.as_ref().is_ok_and(|m| !m.has_text) {
+                        search.image = true;
+                        if self.ocr.cached(page) {
+                            return Step::Continue;
+                        }
+                        return reply(Event::OcrProgress {
+                            token,
+                            processed: count - search.remaining + 1,
+                            total: count,
+                        });
+                    }
+                    result
+                };
                 search.next = (page + 1) % count;
                 search.remaining -= 1;
                 self.searched_last = true;
-                let Ok(matches) = self.doc.find(page, &search.query, search.options) else {
+                let Ok(matches) = result else {
                     // A failed extraction is not evidence of an image-only document.
                     search.no_text = false;
                     return Step::Continue;
@@ -808,7 +944,14 @@ mod tests {
         assert!(matches!(receive(1), Event::SourceChanged));
         refresh();
         cancel(7);
-        assert!(matches!(receive(1), Event::Refreshed { count: 5, .. }));
+        let refreshed = receive(1);
+        assert!(matches!(refreshed, Event::Refreshed { count: 5, .. }));
+        #[cfg(feature = "pro")]
+        assert!(matches!(
+            refreshed,
+            Event::Refreshed { revision: Some(id), .. }
+                if Watch::new(path.clone()).revision() == Some(id)
+        ));
         tx.send(Request::Resume { epoch: 2 }).unwrap();
         cancel(8);
         // In-flight requests for the old session cannot affect the replacement.
@@ -920,9 +1063,13 @@ mod tests {
                 page,
                 size,
                 recent,
+                #[cfg(feature = "pro")]
+                revision,
             } => {
                 assert_eq!((count, page, size), (5, 2, (612., 792.)));
                 assert_eq!(recent.as_ref(), Some(&path));
+                #[cfg(feature = "pro")]
+                assert!(revision.is_some());
             }
             Event::Failed(error) => panic!("{error:?}"),
             _ => panic!("expected the requested page's size first"),
@@ -1067,6 +1214,7 @@ mod tests {
             (20, SelectionAction::Copy, end, "等高线"),
             (21, SelectionAction::Copy, start, "等"),
             (22, SelectionAction::Search, end, "等高线"),
+            (23, SelectionAction::SmartCopy, end, "等高线"),
         ] {
             send(Request::ReadRange(ReadRange {
                 token,
@@ -1106,6 +1254,59 @@ mod tests {
         let third = content.find("FOLLOW THE STREAM").unwrap();
         let fourth = content.find("ELEVATION PROFILE").unwrap();
         assert!(second < third && third < fourth);
+        send(Request::ReadRange(ReadRange {
+            token: 24,
+            action: SelectionAction::SmartCopy,
+            page: 0,
+            start,
+            last_page: 4,
+            end: 0,
+        }));
+        let Event::RangeText {
+            token: 24,
+            action: SelectionAction::SmartCopy,
+            result,
+        } = next(1)
+        else {
+            panic!("missing smart copy reply")
+        };
+        assert_eq!(result.unwrap(), crate::smart_copy::clean(&content));
+        #[cfg(feature = "pro")]
+        {
+            use crate::protocol::ProTextRange;
+            // A submitted selection and a page request are independent of
+            // each other and of the next pointer gesture.
+            for (id, page, start, last_page, end) in [
+                (31, 0, start, 4, Some(0)),
+                (32, 2, 0, 2, None),
+                (33, 0, start, 0, Some(end)),
+                (34, 4, 0, 4, None),
+            ] {
+                send(Request::ProText(ProTextRange {
+                    id,
+                    ocr: crate::protocol::OcrMode::Off,
+                    tier: Default::default(),
+                    page,
+                    start,
+                    last_page,
+                    end,
+                }));
+            }
+            send(Request::CancelSelection);
+            let mut replies = std::collections::HashMap::new();
+            for _ in 0..4 {
+                let Event::ProText { id, page, result } = next(1) else {
+                    panic!("missing context reply")
+                };
+                replies.insert(id, (page, result.unwrap()));
+            }
+            assert_eq!(replies[&31], (0, content));
+            let (page, text) = &replies[&32];
+            assert_eq!(*page, 2);
+            assert!(text.contains("FOLLOW THE STREAM") && !text.contains("RIDGES AND SADDLES"));
+            assert_eq!(replies[&33], (0, "等高线".into()));
+            assert_eq!(replies[&34], (4, String::new()));
+        }
         send(Request::Part {
             token: 22,
             page: 2,

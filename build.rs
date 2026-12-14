@@ -42,6 +42,11 @@ fn resource_compiler() -> Option<PathBuf> {
 }
 
 fn windows_resources() -> String {
+    let (product, executable) = if cfg!(feature = "pro") {
+        ("PDF Reader Pro", "pdf-reader-pro")
+    } else {
+        ("PDF Reader", "pdf-reader")
+    };
     let version = env!("CARGO_PKG_VERSION");
     let [major, minor, patch] = [
         env!("CARGO_PKG_VERSION_MAJOR"),
@@ -70,11 +75,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "PDF Reader"
+            VALUE "FileDescription", "{product}"
             VALUE "FileVersion", "{version}"
-            VALUE "InternalName", "pdf-reader"
-            VALUE "OriginalFilename", "pdf-reader.exe"
-            VALUE "ProductName", "PDF Reader"
+            VALUE "InternalName", "{executable}"
+            VALUE "OriginalFilename", "{executable}.exe"
+            VALUE "ProductName", "{product}"
             VALUE "ProductVersion", "{version}"
         END
     END

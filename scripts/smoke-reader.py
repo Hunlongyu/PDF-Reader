@@ -25,9 +25,9 @@ def wait_for_draw(app, trace, after=0, action="open"):
     sys.exit(f"Timed out waiting for PDF rendering after sequence {after}")
 
 
-def check_ui(app, trace, after):
+def check_ui(app, trace, after, executable):
     # Only requested on the Linux package's private Xvfb display.
-    out = Path("target/linux-ui").resolve()
+    out = Path("target/linux-ui-pro" if executable.name == "pdf-reader-pro" else "target/linux-ui").resolve()
     out.mkdir(exist_ok=True)
     windows = subprocess.check_output(
         ["xdotool", "search", "--onlyvisible", "--pid", str(app.pid)], text=True, timeout=10)
@@ -38,7 +38,7 @@ def check_ui(app, trace, after):
     # Allow GTK a frame to present the finished tiles before capturing the window.
     time.sleep(0.3)
     subprocess.run(["import", "-window", window, out / "reading.png"], check=True, timeout=10)
-    subprocess.run(["xdotool", "key", "ctrl+f", "sleep", "0.4", "type", "CONTOUR"],
+    subprocess.run(["xdotool", "key", "ctrl+shift+f", "sleep", "0.4", "type", "CONTOUR"],
                    check=True, timeout=10)
     time.sleep(0.8)
     subprocess.run(["import", "-window", window, out / "find.png"], check=True, timeout=10)
@@ -100,7 +100,7 @@ def check(executable, handoff, ui, mac_window):
                 if mac_window:
                     capture_mac(app, executable)
                 if ui:
-                    first = check_ui(app, trace, first)
+                    first = check_ui(app, trace, first, executable)
                 if handoff:
                     # The second launch must exit, and the original process must
                     # open the relative path using the second process's directory.

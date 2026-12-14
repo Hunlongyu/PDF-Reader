@@ -17,11 +17,20 @@ env:
 
 jobs:
   build:
+    name: macOS ${{ matrix.edition }} ${{ matrix.arch }}
     if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
     strategy:
       fail-fast: false
       matrix:
+        edition: [Lite, Pro]
+        arch: [arm64, x86_64]
         include:
+          - edition: Lite
+            profile: release
+            prefix: PDF-Reader
+          - edition: Pro
+            profile: release-pro
+            prefix: pro/PDF-Reader-Pro
           - runner: macos-15
             arch: arm64
             target: aarch64-apple-darwin
@@ -29,9 +38,11 @@ jobs:
             arch: x86_64
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
+      EDITION: ${{ matrix.edition }}
+      PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,25 +62,31 @@ jobs:
         with:
           path: |
             ~/.cargo/registry
-            target/release
-            target/${{ matrix.target }}/release
-          key: macos-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: macos-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-
+            target/${{ matrix.profile }}
+            target/${{ matrix.target }}/${{ matrix.profile }}
+          key: macos-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ matrix.edition }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: macos-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ matrix.edition }}-
       - name: Build and test with native PDFium
         run: |
           python3 scripts/prepare-pdfium-macos.py
           codesign --force --sign - --timestamp=none runtime/macos/libpdfium.dylib
-          cargo test --locked --release --target "$TARGET" --bin pdf-reader
-          cargo test --locked --release --target "$TARGET" --bin pdf-reader pdfium::tests::renders_pdf_with_native_library -- --ignored --exact
-          cargo build --locked --release --target "$TARGET" --bin pdf-reader
+          flags=(--locked --profile "$PROFILE" --target "$TARGET" --bin pdf-reader --no-default-features)
+          if [[ "$EDITION" == Pro ]]; then flags+=(--features pro); fi
+          cargo test "${flags[@]}"
+          cargo test "${flags[@]}" pdfium::tests::renders_pdf_with_native_library -- --ignored --exact
       - name: Verify the portable app and mounted disk image on this Mac
-        run: bash scripts/package-macos.sh
+        run: |
+          if [[ "$EDITION" == Pro ]]; then
+            bash scripts/package-macos.sh --pro
+          else
+            bash scripts/package-macos.sh
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos-${{ matrix.edition }}-${{ matrix.arch }}
           path: |
-            dist/*/PDF-Reader-*-macos-${{ matrix.arch }}.dmg
-            dist/*/PDF-Reader-*-macos-${{ matrix.arch }}.zip
+            dist/*/${{ matrix.prefix }}-*-macos-${{ matrix.arch }}.dmg
+            dist/*/${{ matrix.prefix }}-*-macos-${{ matrix.arch }}.zip
           if-no-files-found: error
           compression-level: 0
 
@@ -92,7 +109,7 @@ jobs:
           pattern: macos-*
           merge-multiple: true
           path: dist
-      - name: Attach both Mac architectures and package formats to the shared release draft
+      - name: Attach Lite and Pro for both Mac architectures to the shared release draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -100,8 +117,11 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          name="dist/${tag#v}/PDF-Reader-${tag#v}-macos"
-          files=("$name"-{arm64,x86_64}.{dmg,zip})
+          version="${tag#v}"
+          files=(
+            "dist/$version/PDF-Reader-$version-macos"-{arm64,x86_64}.{dmg,zip}
+            "dist/$version/pro/PDF-Reader-Pro-$version-macos"-{arm64,x86_64}.{dmg,zip}
+          )
           for file in "${files[@]}"; do test -s "$file"; done
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true

@@ -9,6 +9,7 @@ pub(crate) mod linux;
 pub(crate) mod macos;
 mod marks;
 mod navigation;
+mod panels;
 mod results;
 mod scroll;
 mod selection;
@@ -16,6 +17,7 @@ mod thumbnails;
 pub(crate) mod words;
 pub(crate) use input::alt_pan;
 use marks::Marks;
+use panels::{DEFAULT_PANEL, MAX_PANEL, MIN_PANEL, RESULT_ROW, Side};
 use scroll::Bar;
 use selection::Selection;
 use thumbnails::ThumbSlot;
@@ -372,6 +374,8 @@ struct Search {
     options: crate::protocol::FindOptions,
     hits: Vec<(usize, Rect)>,
     first_in_document: usize,
+    scroll: f32,
+    selected_row: Option<usize>,
     starts: Vec<i32>,
     tails: HashMap<usize, Box<[Rect]>>,
     geometry: usize,
@@ -383,6 +387,10 @@ struct Search {
     index: usize,
     preserve_position: bool,
     no_text: bool,
+    #[cfg(feature = "pro")]
+    ocr_progress: Option<(usize, usize)>,
+    #[cfg(feature = "pro")]
+    ocr_failed: bool,
     done: bool,
 }
 impl Search {
@@ -403,6 +411,16 @@ impl Search {
             return String::new();
         }
         let Some(row) = self.order().row(self.index) else {
+            #[cfg(feature = "pro")]
+            if !self.done
+                && let Some((n, total)) = self.ocr_progress
+            {
+                return format!("{n}/{total}");
+            }
+            #[cfg(feature = "pro")]
+            if self.ocr_failed && self.done {
+                return TRANSLATIONS.translate(locale.as_str(), "pro.ocr.incomplete", &[]);
+            }
             let key = if self.no_text {
                 "find.no_text"
             } else if self.done {
@@ -438,7 +456,9 @@ enum Drag {
     },
     Horizontal(f32),
     Rail(f32),
+    Results(f32),
     Resize {
+        side: Side,
         grab: f32,
         width: f32,
     },
@@ -481,6 +501,13 @@ impl ZoomBurst {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Closed,
+    Search,
+    Tool,
+}
+
 struct Reader {
     cx: ComponentContext,
     worker: Option<(Sender<Request>, Receiver<Reply>)>,
@@ -492,8 +519,11 @@ struct Reader {
     last_position: Option<Position>,
     started: bool,
     layout: Option<Layout>,
+    #[cfg(feature = "pro")]
+    revision: Option<[u8; 32]>,
     outline: navigation::Tree,
-    results_open: bool,
+    panel: Panel,
+    compact_side: Side,
     search: Search,
     selection: Selection,
     image_copy: image_copy::ImageCopy,
@@ -515,6 +545,7 @@ struct Reader {
     sidebar: Sidebar,
     default_sidebar: Sidebar,
     preferred_rail: f32,
+    preferred_panel: f32,
     rail_scroll: f32,
     rail_current: Option<usize>,
     rail_row: f32,
@@ -533,8 +564,11 @@ impl Viewport {
             last_position: None,
             started: false,
             layout: None,
+            #[cfg(feature = "pro")]
+            revision: None,
             outline: navigation::Tree::default(),
-            results_open: false,
+            panel: Panel::Closed,
+            compact_side: Side::Right,
             search: Search::default(),
             selection: Selection::default(),
             image_copy: image_copy::ImageCopy::default(),
@@ -556,6 +590,7 @@ impl Viewport {
             sidebar: Sidebar::default(),
             default_sidebar: Sidebar::default(),
             preferred_rail: DEFAULT_RAIL,
+            preferred_panel: DEFAULT_PANEL,
             rail_scroll: 0.,
             rail_current: None,
             rail_row: 0.,
@@ -599,6 +634,13 @@ impl Viewport {
         if name == "defaultZoom" {
             s.tabs
                 .set_default_zoom(value.and_then(Value::as_str).unwrap_or("auto"));
+            return;
+        }
+        if name == "panelWidth" {
+            if let Some(width) = value.and_then(Value::as_u64) {
+                s.preferred_panel = (width as f32).clamp(MIN_PANEL, MAX_PANEL);
+                s.cx.redraw();
+            }
             return;
         }
         if name == "sidebarWidth" {
@@ -665,6 +707,8 @@ impl Viewport {
             s.draw(&mut c);
             s.sync_link_hover();
             s.publish();
+            #[cfg(feature = "pro")]
+            s.publish_selection();
             s.publish_position();
         }
     }
@@ -683,6 +727,8 @@ impl Viewport {
         if s.pointer(e) {
             s.cx.redraw()
         }
+        #[cfg(feature = "pro")]
+        s.selection.track_release(&e.kind);
         s.sync_link_hover();
     }
 }
@@ -751,23 +797,9 @@ impl Reader {
             let _ = tx.send(r);
         }
     }
-    fn rail(&self) -> f32 {
-        if (self.sidebar.open || self.results_open) && self.layout.is_some() {
-            let preferred = match self.drag {
-                Drag::Resize { width, .. } => width,
-                _ => self.preferred_rail,
-            };
-            rail_width(preferred, self.size.0)
-        } else {
-            0.
-        }
-    }
-    fn splitter_active(&self, x: f32) -> bool {
-        matches!(self.drag, Drag::Resize { .. })
-            || (matches!(self.drag, Drag::None) && splitter_hit(self.rail(), x))
-    }
     fn area(&self) -> Point {
-        let outer = ((self.size.0 - self.rail()).max(1.), self.size.1.max(1.));
+        let columns = self.columns();
+        let outer = ((columns.end() - columns.left).max(1.), self.size.1.max(1.));
         self.layout
             .as_ref()
             .map_or(outer, |l| l.reading_area(outer, SCROLL_TRACK))
@@ -787,18 +819,22 @@ impl Reader {
                 )
             })
             .unwrap_or((0, 0, 100, false));
+        let columns = self.columns();
         let mut state = State {
             tabs: None,
             active: self.tabs.active,
+            #[cfg(feature = "pro")]
+            revision: self.layout.as_ref().and(self.revision),
             page,
             count,
             zoom,
             next_fit_page,
-            sidebar: self.sidebar.open || self.results_open,
-            rail_width: self.rail() as u32,
-            outline_open: self.rail() > 0. && !self.results_open && self.sidebar.chapters,
+            sidebar: columns.left > 0.,
+            rail_width: columns.left as u32,
+            panel_width: columns.right as u32,
+            outline_open: columns.left > 0. && self.sidebar.chapters,
             outline_folding: self.outline.folding(),
-            results_open: self.results_open,
+            results_open: columns.right > 0. && self.panel == Panel::Search,
             search: self.search.status(self.locale),
             has_matches: !self.search.hits.is_empty(),
             can_back: active.is_some_and(|t| !t.back.is_empty()),
@@ -844,11 +880,15 @@ impl Reader {
         self.cancel_all();
         self.zoom_burst = ZoomBurst::default();
         self.layout = None;
+        #[cfg(feature = "pro")]
+        {
+            self.revision = None;
+        }
         self.rail_scroll = 0.;
         self.rail_current = None;
         self.rail_row = 0.;
         self.outline = navigation::Tree::default();
-        self.results_open = false;
+        self.panel = Panel::Closed;
         self.cache = Cache::default();
         self.errors.clear();
         self.selection = Selection::default();
@@ -971,9 +1011,6 @@ impl Reader {
             return;
         };
         let start = layout.current();
-        if self.results_open {
-            self.reset_rail();
-        }
         self.search = Search {
             token: self.search.token + 1,
             query: query.to_string(),
@@ -1058,7 +1095,7 @@ impl Reader {
         self.drag = Drag::None;
         self.zoom_burst = ZoomBurst::default();
         self.install_layout(count, size, scale, place);
-        self.cx.emit("refreshed", Value::Null);
+        self.cx.emit("refreshed", Value::Bool(true));
         let query = std::mem::take(&mut self.search.query);
         if !query.is_empty() {
             self.find(&query, self.search.options);
@@ -1073,16 +1110,16 @@ impl Reader {
     }
 
     fn reload_current(&mut self, load: Load) {
-        let (query, options, results) = (
+        let (query, options, panel) = (
             std::mem::take(&mut self.search.query),
             self.search.options,
-            self.results_open,
+            self.panel,
         );
         let filter = self.outline.take_filter();
         self.load(load);
         self.search.query = query;
         self.search.options = options;
-        self.results_open = results;
+        self.panel = panel;
         self.outline.set_filter(&filter);
     }
 
@@ -1107,6 +1144,10 @@ impl Reader {
             self.epoch += 1;
             self.cancel_all();
             self.layout = None;
+            #[cfg(feature = "pro")]
+            {
+                self.revision = None;
+            }
             self.cache = Cache::default();
             self.selection = Selection::default();
             self.search = Search {
@@ -1119,10 +1160,14 @@ impl Reader {
     }
 
     fn receive(&mut self, event: Event, c: &Canvas) {
+        #[cfg(feature = "pro")]
+        if let Event::Ready { revision, .. } | Event::Refreshed { revision, .. } = &event {
+            self.revision = *revision;
+        }
         match event {
             Event::RendererLost => self.restart_renderer(false),
             Event::SourceChanged => self.request_refresh(None),
-            Event::Refreshed { count, size } => self.refreshed(count, size),
+            Event::Refreshed { count, size, .. } => self.refreshed(count, size),
             Event::Ready {
                 count, page, size, ..
             } => {
@@ -1198,17 +1243,15 @@ impl Reader {
                         break;
                     }
                 }
-                if self.results_open {
-                    let height = self.row_height();
-                    let view = (self.size.1 - self.list_top()).max(1.);
-                    self.search.order().anchor(
-                        old,
-                        &mut self.rail_scroll,
-                        &mut self.rail_current,
-                        height,
-                        view,
-                    );
-                }
+                // A collapsed list may still receive earlier pages. Keep its
+                // scroll anchor independent of outline and thumbnail navigation.
+                self.search.order().anchor(
+                    old,
+                    &mut self.search.scroll,
+                    &mut self.search.selected_row,
+                    RESULT_ROW,
+                    (self.size.1 - HEAD).max(1.),
+                );
                 if first && !self.search.preserve_position {
                     self.show_hit(0)
                 }
@@ -1221,9 +1264,26 @@ impl Reader {
                     })
                 }
             }
+            #[cfg(feature = "pro")]
+            Event::OcrProgress {
+                token,
+                processed,
+                total,
+            } if token == self.search.token => {
+                self.search.ocr_progress = Some((processed, total));
+            }
+            #[cfg(feature = "pro")]
+            Event::OcrError { token, error } if token == self.search.token => {
+                self.search.ocr_failed = true;
+                self.cx.emit("ocrError", json!(error.key()));
+            }
             Event::NoText(token) if token == self.search.token => {
                 self.search.done = true;
                 self.search.no_text = true;
+                #[cfg(feature = "pro")]
+                if self.search.options.ocr {
+                    self.search.no_text = false;
+                }
             }
             Event::SearchDone(token) if token == self.search.token => self.search.done = true,
             Event::SelectionBoxes { page, result } => self.selection_boxes(page, result),
@@ -1244,6 +1304,8 @@ impl Reader {
                 page,
                 result,
             } => self.selection_reply(token, page, result),
+            #[cfg(feature = "pro")]
+            Event::ProText { id, page, result } => self.pro_text_reply(id, page, result.as_deref()),
             Event::RangeText {
                 token,
                 action,
@@ -1619,6 +1681,8 @@ mod tests {
                 page: 0,
                 size: (100., 100.),
                 recent: Some(path),
+                #[cfg(feature = "pro")]
+                revision: None,
             },
         };
         tabs.open(file(r"C:\a.pdf"));
@@ -1667,6 +1731,8 @@ mod tests {
                 page: 0,
                 size: (100., 100.),
                 recent: Some(PathBuf::from("file.pdf")),
+                #[cfg(feature = "pro")]
+                revision: None,
             },
         };
         assert!(recent_open(&mut tabs, &success).is_some());

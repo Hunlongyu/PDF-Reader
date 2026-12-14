@@ -2,12 +2,21 @@
 
 mod i18n;
 mod layout;
+#[cfg(feature = "pro")]
+mod ocr;
 mod paint;
 mod pdfium;
 mod perf;
+#[cfg(feature = "pro")]
+mod pro_keys;
+#[cfg(feature = "pro")]
+mod pro_service;
 mod protocol;
+#[cfg(feature = "pro")]
+mod proxy;
 mod renderer;
 mod shell;
+mod smart_copy;
 mod typography;
 #[cfg(windows)]
 mod update;

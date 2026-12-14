@@ -1,8 +1,40 @@
-# Shared by build.ps1 and release.ps1. Never inventory a user's install for packaging.
+# Lite keeps all names used by existing installations and the signed update feed.
+function Get-ReaderProduct {
+    param([ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
+    if ($Edition -eq 'Pro') {
+        return [pscustomobject]@{
+            Id = 'org.hunlongyu.leafreader.pro'; Name = 'PDF Reader Pro'
+            Exe = 'pdf-reader-pro.exe'; Folder = 'PDF-Reader-Pro'; RegistryKey = 'PDFReaderPro'
+            Manifest = 'latest-pro.json'
+            Profile = 'release-pro'; Features = @('--no-default-features', '--features', 'pro')
+        }
+    }
+    [pscustomobject]@{
+        Id = 'org.hunlongyu.leafreader'; Name = 'PDF Reader'
+        Exe = 'pdf-reader.exe'; Folder = 'PDF-Reader'; RegistryKey = 'PDFReader'
+        Manifest = 'latest.json'
+        Profile = 'release'; Features = @('--no-default-features')
+    }
+}
+
+# Verify the actual compiled edition even when a staging directory is reused.
+function Assert-ReaderProduct {
+    param([string] $Path, $Product, [string] $Version)
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($info.ProductName -cne $Product.Name -or $info.OriginalFilename -cne $Product.Exe) {
+        throw "Expected $($Product.Name) executable: $Path"
+    }
+    if ($Version -and $info.ProductVersion -cne $Version) {
+        throw "Expected $($Product.Name) $Version, found $($info.ProductVersion): $Path"
+    }
+}
+
+# Never inventory a user's install for packaging.
 function Get-ReaderPackageFiles {
-    param([switch] $WithUpdater, [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64')
+    param([switch] $WithUpdater, [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
+          [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
     $runtime = Join-Path (Split-Path $PSScriptRoot) "runtime\win-$Architecture"
-    $files = @('pdf-reader.exe', 'pdfium.dll', 'nsh/app.json')
+    $files = @((Get-ReaderProduct $Edition).Exe, 'pdfium.dll', 'nsh/app.json')
     if ($WithUpdater) { $files += 'nsh/assets/nsh-updater.json' }
     $files += Get-ChildItem -LiteralPath "$runtime\licenses" -File -Recurse | ForEach-Object {
         $_.FullName.Substring($runtime.Length + 1).Replace('\', '/')
@@ -38,15 +70,26 @@ function Get-ReaderHttpsUrl {
 }
 
 function Get-ReaderAssetUrl {
-    param([string] $GitHub, [string] $BaseUrl, [string] $Version)
+    param([string] $GitHub, [string] $BaseUrl, [string] $Version,
+          [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
     if ($GitHub -and $GitHub -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*/(?!\.{1,2}$)[a-zA-Z0-9_.-]+$') {
         throw 'GitHub must be owner/repo.'
     }
-    $zipName = "PDF-Reader-$Version-windows-x86_64.zip"
+    $zipName = "$((Get-ReaderProduct $Edition).Folder)-$Version-windows-x86_64.zip"
     if ($BaseUrl) {
         return (Get-ReaderHttpsUrl $BaseUrl 'BaseUrl').TrimEnd('/') + '/' + $zipName
     }
     # Pin the download to the checked version, even if latest changes.
     if ($GitHub) { return "https://github.com/$GitHub/releases/download/v$Version/$zipName" }
     $zipName
+}
+
+function Get-ReaderFeedUrl {
+    param([string] $UpdateUrl, [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
+    $manifest = (Get-ReaderProduct $Edition).Manifest
+    $url = Get-ReaderHttpsUrl $UpdateUrl 'UpdateUrl'
+    if (!$url.EndsWith("/$manifest", [StringComparison]::Ordinal)) {
+        throw "UpdateUrl must point to /$manifest for $Edition."
+    }
+    $url
 }

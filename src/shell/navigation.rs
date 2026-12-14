@@ -37,6 +37,8 @@ pub(super) fn outline(ui: Ui) -> View {
                 .child(
                     input()
                         .element_ref(&ui.outline_ref)
+                        .on_focus(move || ui.outline_focused.set(true))
+                        .on_blur(move || ui.outline_focused.set(false))
                         .flex_1()
                         .min_w(px(0.))
                         .h(px(28.))
@@ -81,30 +83,6 @@ pub(super) fn outline(ui: Ui) -> View {
         ))
 }
 
-pub(super) fn results(ui: Ui) -> View {
-    row()
-        .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .h(px(crate::viewport::HEAD))
-        .w(move || px(ui.state.with(|s| s.rail_width as f32)))
-        .pl(px(16.))
-        .pr(px(8.))
-        .child(
-            text(|| t!("find.results"))
-                .flex_1()
-                .text_color(INK)
-                .text_size(px(BODY)),
-        )
-        .child(
-            action(
-                || t!("find.hide_results"),
-                move || ui.viewport.command("showResults", json!(false)),
-            )
-            .child(icon(Icon::Close, 16., SUBTLE)),
-        )
-}
-
 pub(super) fn option(ui: Ui, flag: Signal<bool>, label: &'static str, short: &'static str) -> View {
     let color = move || if flag.get() { ACCENT } else { SUBTLE };
     action(
@@ -133,12 +111,13 @@ pub(super) fn option(ui: Ui, flag: Signal<bool>, label: &'static str, short: &'s
 
 pub(super) fn find_width(ui: Ui) -> f32 {
     let available = window().width.0
-        - ui.state.with(|s| s.rail_width as f32)
+        - ui.state.with(|s| (s.rail_width + s.panel_width) as f32)
         - crate::viewport::SCROLL_TRACK
         - 10.;
-    available.clamp(324., 470.)
+    available.clamp(324., if cfg!(feature = "pro") { 510. } else { 470. })
 }
 
 pub(super) fn control_size(ui: Ui) -> f32 {
-    ((find_width(ui) - 130.) / 7.).clamp(26., 34.)
+    let controls = if cfg!(feature = "pro") { 8. } else { 7. };
+    ((find_width(ui) - 130.) / controls).clamp(26., 34.)
 }

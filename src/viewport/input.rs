@@ -175,20 +175,20 @@ impl Reader {
             }
             _ if self.tabs.current().is_none() => {}
             "properties" => {
-                if let (Some(token), Some(layout)) = (arg.as_u64(), &self.layout) {
-                    self.send(Request::Properties {
-                        token,
-                        page: layout.current(),
-                    });
+                if let Ok((token, page)) = <(u64, usize)>::deserialize(arg)
+                    && self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|layout| page < layout.pages.len())
+                {
+                    self.send(Request::Properties { token, page });
                 }
             }
             "sidebar" => {
                 self.cancel_resize();
-                if self.results_open {
-                    self.results(false);
-                    self.sidebar.open = false;
-                } else {
-                    self.sidebar.open = !self.sidebar.open;
+                self.sidebar.open = self.rail() == 0.;
+                if self.sidebar.open {
+                    self.compact_side = Side::Left;
                 }
                 self.reset_rail()
             }
@@ -205,7 +205,25 @@ impl Reader {
                     self.jump(page)
                 }
             }
-            "showResults" => self.results(arg.as_bool().unwrap_or(false)),
+            "showResults" => {
+                self.cancel_resize();
+                self.panel = if arg.as_bool().unwrap_or(false) {
+                    self.compact_side = Side::Right;
+                    Panel::Search
+                } else {
+                    Panel::Closed
+                };
+            }
+            "closeHiddenResults" => {
+                if self.panel == Panel::Search {
+                    self.panel = Panel::Closed;
+                }
+            }
+            "showTool" => {
+                self.cancel_resize();
+                self.panel = Panel::Tool;
+                self.compact_side = Side::Right;
+            }
             "back" | "forward" => self.history(name == "back"),
             "search" => {
                 let query = arg.get("query").and_then(Value::as_str).unwrap_or_default();
@@ -220,7 +238,8 @@ impl Reader {
                 if let Ok([x, y, page_x, page_y]) = <[f32; 4]>::deserialize(arg)
                     && matches!(self.drag, Drag::None)
                     && x >= self.rail()
-                    && !splitter_hit(self.rail(), x)
+                    && self.columns().divider(x).is_none()
+                    && x < self.columns().end()
                     && !self.in_gutter((x, y))
                     && let Some((page, at)) = self.page_point((x, y))
                 {
@@ -232,12 +251,15 @@ impl Reader {
                 }
             }
             "copyImage" => self.copy_image(),
+            #[cfg(feature = "pro")]
+            "proText" => self.pro_text(arg),
             "findSelection" => {
                 if let Some(id) = arg.as_u64() {
                     self.selection_action(SelectionAction::Find(id));
                 }
             }
             "copy" => self.selection_action(SelectionAction::Copy),
+            "smartCopy" => self.selection_action(SelectionAction::SmartCopy),
             "searchSelection" => self.selection_action(SelectionAction::Search),
             "escape" if matches!(self.drag, Drag::Resize { .. }) => self.cancel_resize(),
             "escape" => {
@@ -307,9 +329,14 @@ impl Reader {
         if matches!(self.drag, Drag::Resize { .. }) {
             return;
         }
-        let rail = self.rail();
+        let columns = self.columns();
+        let rail = columns.left;
         if e.x < rail {
             self.rail_scroll = (self.rail_scroll + e.dy).clamp(0., self.rail_max());
+        } else if columns.right > 0. && e.x >= columns.end() {
+            if self.panel == Panel::Search {
+                self.search.scroll = (self.search.scroll + e.dy).clamp(0., self.results_max());
+            }
         } else if let Some(l) = &mut self.layout {
             if wheel_zooms(
                 self.wheel_zoom,
@@ -361,7 +388,7 @@ impl Reader {
                 Cursor::Default
             };
         }
-        if self.splitter_active(p.0) {
+        if self.active_divider(p.0).is_some() {
             return Cursor::EwResize;
         }
         if let Drag::Pan { until_alt_up, .. } = self.drag {
@@ -373,7 +400,7 @@ impl Reader {
         }
         if matches!(
             self.drag,
-            Drag::Scroll(_) | Drag::Horizontal(_) | Drag::Rail(_)
+            Drag::Scroll(_) | Drag::Horizontal(_) | Drag::Rail(_) | Drag::Results(_)
         ) {
             return Cursor::Default;
         }
@@ -387,6 +414,16 @@ impl Reader {
                 return Cursor::Default;
             }
             return Cursor::Pointer;
+        }
+        let columns = self.columns();
+        if columns.right > 0. && p.0 >= columns.end() {
+            return if self.result_at(p.1).is_some()
+                && !self.results_bar().is_some_and(|bar| contains(bar.track, p))
+            {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            };
         }
         if self.in_gutter(p) {
             if matches!(self.drag, Drag::None)
@@ -415,6 +452,7 @@ impl Reader {
     pub(super) fn sync_link_hover(&mut self) {
         let hover = self.layout.is_some()
             && self.mouse.0 >= self.rail()
+            && self.mouse.0 < self.columns().end()
             && matches!(self.cursor(self.mouse), Cursor::Pointer);
         if self.link_hover != hover {
             self.link_hover = hover;
@@ -446,17 +484,22 @@ impl Reader {
             self.zoom_burst.wait_until = None;
         }
     }
-    fn save_rail_width(&mut self, width: f32) {
-        if self.preferred_rail != width {
-            self.preferred_rail = width;
-            self.cx.emit("sidebarWidth", json!(width as u32));
+    fn save_width(&mut self, side: Side, width: f32) {
+        let (preference, event) = match side {
+            Side::Left => (&mut self.preferred_rail, "sidebarWidth"),
+            Side::Right => (&mut self.preferred_panel, "panelWidth"),
+        };
+        if *preference != width {
+            *preference = width;
+            self.cx.emit(event, json!(width as u32));
         }
     }
     pub(super) fn pointer(&mut self, e: &Pointer) -> bool {
         let pos = (e.x, e.y);
         let old = self.mouse;
         self.mouse = pos;
-        let rail = self.rail();
+        let columns = self.columns();
+        let rail = columns.left;
         match e.kind {
             PointerKind::Leave => {
                 // Leave carries a sentinel. Captured moves keep reporting the
@@ -486,13 +529,14 @@ impl Reader {
                     }
                     return true;
                 }
-                if splitter_hit(rail, e.x) {
+                if let Some(side) = columns.divider(e.x) {
                     if e.clicks == 2 {
-                        self.save_rail_width(DEFAULT_RAIL);
+                        self.save_width(side, side.default_width());
                     } else {
                         self.drag = Drag::Resize {
-                            grab: e.x - rail,
-                            width: rail,
+                            side,
+                            grab: side.distance(e.x, self.size.0) - columns.width(side),
+                            width: columns.width(side),
                         };
                     }
                     return true;
@@ -505,6 +549,21 @@ impl Reader {
                         self.drag_to(pos);
                     } else {
                         self.rail_click(e.x, e.y);
+                    }
+                    return true;
+                }
+                if columns.right > 0. && e.x >= columns.end() {
+                    if self.panel != Panel::Search {
+                        return true;
+                    }
+                    if let Some(bar) = self.results_bar()
+                        && contains(bar.track, pos)
+                    {
+                        self.drag = Drag::Results(bar.grab(e.y));
+                        self.drag_to(pos);
+                    } else if let Some(hit) = self.result_at(e.y) {
+                        self.search.index = hit;
+                        self.show_hit(0);
                     }
                     return true;
                 }
@@ -558,6 +617,7 @@ impl Reader {
                     return self.layout.is_none()
                         || (rail > 0.
                             && (old.0 <= rail + SPLITTER_OUTER || e.x <= rail + SPLITTER_OUTER))
+                        || (columns.right > 0. && old.0.max(e.x) >= columns.end() - SCROLL_INSET)
                         || self.gutter_axes(old) != self.gutter_axes(pos);
                 }
                 if let Drag::Select { start, origin, .. } = self.drag {
@@ -571,7 +631,7 @@ impl Reader {
                 }
                 self.drag_to(pos);
                 // No redraw while the pointer keeps travelling past a width limit.
-                return !matches!(self.drag, Drag::Resize { .. }) || self.rail() != rail;
+                return !matches!(self.drag, Drag::Resize { .. }) || self.columns() != columns;
             }
             PointerKind::Up => {
                 if let Drag::Mark {
@@ -591,12 +651,12 @@ impl Reader {
                     }
                     return true;
                 }
-                if let Drag::Resize { grab, .. } = self.drag {
-                    let width = rail_width(e.x - grab, self.size.0);
+                if let Drag::Resize { side, grab, .. } = self.drag {
+                    let width = self.resize_width(side, e.x, grab);
                     self.cancel_resize();
                     // Clicking a clamped divider must not replace the saved wider setting.
-                    if width != self.rail() {
-                        self.save_rail_width(width);
+                    if width != self.columns().width(side) {
+                        self.save_width(side, width);
                     }
                     return true;
                 }
@@ -637,15 +697,19 @@ impl Reader {
         true
     }
     fn drag_to(&mut self, (x, y): Point) {
-        let rail = self.rail();
         match self.drag {
-            Drag::Resize { grab, .. } => {
-                let width = rail_width(x - grab, self.size.0);
-                if width != rail {
-                    self.drag = Drag::Resize { grab, width };
+            Drag::Resize { side, grab, .. } => {
+                let width = self.resize_width(side, x, grab);
+                if width != self.columns().width(side) {
+                    self.drag = Drag::Resize { side, grab, width };
                     // Reuse the scaled preview during a drag and render sharply
                     // on a pause or immediately on release.
                     self.zoom_burst.wait_until = Some(Instant::now() + Duration::from_millis(65));
+                }
+            }
+            Drag::Results(grab) => {
+                if let Some(bar) = self.results_bar() {
+                    self.search.scroll = bar.fraction(y, grab) * self.results_max();
                 }
             }
             Drag::Rail(grab) => {

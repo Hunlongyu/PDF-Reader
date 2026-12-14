@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package one native build as a drag-to-install DMG and a portable ZIP.
+# Build a native drag-to-install DMG and portable ZIP. Option: [--pro].
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$(uname -m)
@@ -8,11 +8,8 @@ case "$arch" in
     x86_64) target=x86_64-apple-darwin ;;
     *) echo "Unsupported Mac architecture: $arch" >&2; exit 1 ;;
 esac
-version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid package version" >&2; exit 1; }
-out="$PWD/dist/$version"
-mkdir -p "$out"
-stage=$(mktemp -d "$out/stage.XXXXXXXX")
+export MACOSX_DEPLOYMENT_TARGET=14.0
+source scripts/package-common.sh
 mount="$stage/volume"
 mounted=false
 cleanup() {
@@ -22,13 +19,13 @@ cleanup() {
     rm -rf "$stage"
 }
 trap cleanup EXIT
-app="$stage/image/PDF Reader.app"
+app="$stage/image/$product.app"
 contents="$app/Contents"
-bin="$contents/MacOS/pdf-reader"
+bin="$contents/MacOS/$exe"
 lib="$contents/Frameworks/libpdfium.dylib"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$resources"
-cp "target/$target/release/pdf-reader" "$bin"
+cp "$binary" "$bin"
 cp runtime/macos/libpdfium.dylib "$lib"
 cp -R runtime/macos/licenses "$resources/"
 test -s "$resources/licenses/BUILD_LICENSES/pdfium.txt"
@@ -46,17 +43,17 @@ for size in 16 32 128 256 512; do
     sips -z "$double" "$double" assets/pdf-reader.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$resources/Reader.icns"
-python3 - "$contents/Info.plist" "$version" <<'PY'
+python3 - "$contents/Info.plist" "$version" "$id" "$product" "$exe" <<'PY'
 import plistlib
 import sys
 
 with open(sys.argv[1], "wb") as stream:
     plistlib.dump({
-        "CFBundleIdentifier": "org.hunlongyu.leafreader",
-        "CFBundleDisplayName": "PDF Reader",
-        "CFBundleName": "PDF Reader",
+        "CFBundleIdentifier": sys.argv[3],
+        "CFBundleDisplayName": sys.argv[4],
+        "CFBundleName": sys.argv[4],
         "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "pdf-reader",
+        "CFBundleExecutable": sys.argv[5],
         "CFBundleIconFile": "Reader.icns",
         "CFBundleShortVersionString": sys.argv[2],
         "CFBundleVersion": sys.argv[2],
@@ -78,21 +75,26 @@ PY
 plutil -lint "$contents/Info.plist"
 codesign --force --sign - --timestamp=none "$lib"
 codesign --force --sign - --timestamp=none "$app"
-name="PDF-Reader-$version-macos-$arch"
+name="$prefix-macos-$arch"
 check_app() {
-    local bundle="$1/PDF Reader.app"
+    local bundle="$1/$product.app"
+    local info="$bundle/Contents/Info.plist"
     codesign --verify --deep --strict --verbose=2 "$bundle"
-    test "$(lipo -archs "$bundle/Contents/MacOS/pdf-reader")" = "$arch"
+    test "$(plutil -extract CFBundleIdentifier raw "$info")" = "$id"
+    test "$(plutil -extract CFBundleExecutable raw "$info")" = "$exe"
+    test "$(plutil -extract CFBundleDisplayName raw "$info")" = "$product"
+    test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$version"
+    test "$(lipo -archs "$bundle/Contents/MacOS/$exe")" = "$arch"
     test "$(lipo -archs "$bundle/Contents/Frameworks/libpdfium.dylib")" = "$arch"
     test -s "$bundle/Contents/Resources/licenses/BUILD_LICENSES/pdfium.txt"
-    python3 scripts/smoke-reader.py "$bundle/Contents/MacOS/pdf-reader"
+    python3 scripts/smoke-reader.py "$bundle/Contents/MacOS/$exe"
 }
 ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$name.zip"
 ditto -x -k "$stage/$name.zip" "$stage/unpacked"
 check_app "$stage/unpacked"
 
 ln -s /Applications "$stage/image/Applications"
-hdiutil create -volname "PDF Reader" -srcfolder "$stage/image" -fs HFS+ -format UDZO "$stage/$name.dmg"
+hdiutil create -volname "$product" -srcfolder "$stage/image" -fs HFS+ -format UDZO "$stage/$name.dmg"
 hdiutil verify "$stage/$name.dmg"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$stage/$name.dmg"
 mounted=true

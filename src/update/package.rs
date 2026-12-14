@@ -1,6 +1,6 @@
-//! NSH replaces every entry of a Windows app except Inno Setup's
-//! uninstaller. A portable copy may share a folder with personal documents.
-use super::{APP_ID, Available, Config, Status, Transfer, VERSION, http};
+//! NSH replaces every entry except Inno Setup's uninstaller. When the
+//! directory holds reader data or personal files, exchange only package files.
+use super::{APP_ID, Available, Config, Status, Transfer, VERSION, http, matches_channel};
 mod portable;
 #[cfg(test)]
 mod tests;
@@ -22,11 +22,37 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
-const ARCHIVE_ROOT: &str = "PDF-Reader";
+const ARCHIVE_ROOT: &str = if cfg!(feature = "pro") {
+    "PDF-Reader-Pro"
+} else {
+    "PDF-Reader"
+};
 const APP: &str = "nsh/app.json";
 const FEED: &str = "nsh/assets/nsh-updater.json";
-const EXE: &str = "pdf-reader.exe";
+const LITE_EXE: &str = "pdf-reader.exe";
+const PRO_EXE: &str = "pdf-reader-pro.exe";
+const EXE: &str = if cfg!(feature = "pro") {
+    PRO_EXE
+} else {
+    LITE_EXE
+};
+const OTHER_EXE: &str = if cfg!(feature = "pro") {
+    LITE_EXE
+} else {
+    PRO_EXE
+};
+const LOCAL_DATA: &str = if cfg!(feature = "pro") {
+    "Data/Pro"
+} else {
+    "Data/Lite"
+};
 const DLL: &str = "pdfium.dll";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Swap {
+    Directory,
+    Files,
+}
 
 #[derive(Deserialize, PartialEq)]
 struct Package {
@@ -62,8 +88,9 @@ impl Package {
         Some(app)
     }
 
-    // The installed build still uses NSH's whole-directory swap.
-    fn clean(&self, root: &Path, remove_old: bool) -> bool {
+    // An installed copy can keep its data locally, even after switching back
+    // to AppData. Never include the retained profile in an NSH directory swap.
+    fn installed_swap(&self, root: &Path, remove_old: bool) -> Result<Swap, Status> {
         fn visit(
             dir: &Path,
             prefix: &str,
@@ -103,7 +130,32 @@ impl Package {
             }
             Ok(true)
         }
-        visit(root, "", &self.files, remove_old).unwrap_or(false)
+        let mut allowed = self.files.clone();
+        let swap = if root.join(LOCAL_DATA).is_dir() {
+            for name in [
+                "storage.json",
+                "storage.json.tmp",
+                "storage.json.corrupt",
+                "portable.flag",
+            ] {
+                allowed.insert(format!("{LOCAL_DATA}/{name}"));
+            }
+            // These are retained user downloads. Allow only exact model paths
+            // in the installed inventory, never in the ZIP or the swap list.
+            #[cfg(feature = "pro")]
+            for tier in crate::ocr::Tier::ALL {
+                for name in ["det.onnx", "rec.onnx", "dict.txt"] {
+                    allowed.insert(format!("{LOCAL_DATA}/ocr/ppocr-v6/{}/{name}", tier.key()));
+                }
+            }
+            Swap::Files
+        } else {
+            Swap::Directory
+        };
+        visit(root, "", &allowed, remove_old)
+            .unwrap_or(false)
+            .then_some(swap)
+            .ok_or(Status::Manual)
     }
 }
 
@@ -130,6 +182,7 @@ pub(super) struct Installation {
     package: Package,
     config: &'static str,
     portable: bool,
+    swap: Swap,
 }
 
 impl Installation {
@@ -145,6 +198,10 @@ impl Installation {
     }
 
     fn at(exe: &Path, raw: &'static str) -> Result<Self, Status> {
+        let config = Config::parse(raw.as_bytes()).map_err(|_| Status::Manual)?;
+        if config.version != VERSION || !matches_channel(&config) {
+            return Err(Status::Manual);
+        }
         let root = exe.parent().ok_or(Status::Manual)?.to_owned();
         let nsh = NshInstallation::of(exe, APP_ID, raw.as_bytes()).ok_or(Status::Manual)?;
         let package = fs::read(root.join(APP))
@@ -155,12 +212,18 @@ impl Installation {
         if !exe
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(EXE))
-            || if portable {
-                !portable::writable(&root)
-            } else {
-                !nsh.can_install() || !package.clean(&root, true)
-            }
         {
+            return Err(Status::Manual);
+        }
+        let swap = if portable {
+            Swap::Files
+        } else {
+            if !nsh.can_install() {
+                return Err(Status::Manual);
+            }
+            package.installed_swap(&root, true)?
+        };
+        if swap == Swap::Files && !portable::writable(&root) {
             return Err(Status::Manual);
         }
         Ok(Self {
@@ -169,12 +232,13 @@ impl Installation {
             package,
             config: raw,
             portable,
+            swap,
         })
     }
 
     pub(super) fn download(self, asset: &Available, job: &Transfer) -> Result<Pending, Status> {
         self.download_from(asset, job, |sink| {
-            http::get(&asset.url, ARCHIVE_LIMIT, sink)
+            http::get(job, &asset.url, ARCHIVE_LIMIT, sink).map_err(|_| ())
         })
     }
 
@@ -225,12 +289,12 @@ impl Installation {
         }
         verify.finish().map_err(|_| Status::Invalid)?;
         let next = valid_archive(&path, &asset.version).ok_or(Status::Invalid)?;
-        let staged = if self.portable {
-            // Keep the verified ZIP locked against writes and deletion until
-            // exit. Never leave an unpacked executable editable for hours.
-            Payload::Portable { file, next }
-        } else {
-            Payload::Installed(self.nsh.stage(&path).map_err(|_| Status::Manual)?)
+        let staged = match self.swap {
+            // Hold the verified ZIP locked until the per-file exchange.
+            Swap::Files => Payload::Files { file, next },
+            Swap::Directory => {
+                Payload::Installed(self.nsh.stage(&path).map_err(|_| Status::Manual)?)
+            }
         };
         Ok(Pending {
             current: self,
@@ -257,7 +321,7 @@ fn valid_archive(path: &Path, version: &str) -> Option<Package> {
     };
     let package = Package::parse(&read(APP)?, version)?;
     let config = Config::parse(&read(FEED)?).ok()?;
-    if config.version != version || config.id != APP_ID || zip.len() != package.files.len() {
+    if config.version != version || !matches_channel(&config) || zip.len() != package.files.len() {
         return None;
     }
     let mut remaining = 512 * 1024 * 1024_u64;
@@ -272,7 +336,7 @@ fn valid_archive(path: &Path, version: &str) -> Option<Package> {
 }
 
 enum Payload {
-    Portable { file: File, next: Package },
+    Files { file: File, next: Package },
     Installed(Staged),
 }
 
@@ -283,7 +347,8 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn portable(&self) -> bool {
-        matches!(self.staged, Payload::Portable { .. })
+        // The installer, not the location of preferences, determines consent.
+        self.current.portable
     }
 
     pub fn finish(self) -> Result<(), Status> {
@@ -296,17 +361,16 @@ impl Pending {
                 .as_ref()
                 != Some(&old.package)
             || portable::detect(&old.root, false).ok() != Some(old.portable)
+            // A newly created local profile invalidates a staged directory swap.
+            || (!old.portable && old.package.installed_swap(&old.root, false)? != old.swap)
         {
             return Err(Status::Manual);
         }
         match self.staged {
-            Payload::Portable { file, next } => {
-                portable::install(&old.root, file, &old.package, &next)
+            Payload::Files { file, next } => {
+                portable::install(&old.root, file, &old.package, &next, !old.portable)
             }
-            Payload::Installed(staged) if old.package.clean(&old.root, false) => {
-                staged.finish().map(|_| ()).map_err(|_| Status::Manual)
-            }
-            Payload::Installed(_) => Err(Status::Manual),
+            Payload::Installed(staged) => staged.finish().map(|_| ()).map_err(|_| Status::Manual),
         }
     }
 }

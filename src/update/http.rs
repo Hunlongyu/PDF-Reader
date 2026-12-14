@@ -59,12 +59,52 @@ fn stream(
     }
 }
 
+#[derive(Debug)]
+pub(super) enum Error {
+    NotFound,
+    Network,
+}
+
+impl From<()> for Error {
+    fn from(_: ()) -> Self {
+        Self::Network
+    }
+}
+
+fn proxy_settings(
+    job: &super::Transfer,
+    url: &Url,
+) -> Result<(WINHTTP_ACCESS_TYPE, Option<HSTRING>), Error> {
+    #[cfg(feature = "pro")]
+    {
+        use crate::proxy::{Proxy, is_loopback, manual_address};
+        match &job.proxy {
+            Proxy::Direct => return Ok((WINHTTP_ACCESS_TYPE_NO_PROXY, None)),
+            Proxy::Manual(value) => {
+                if is_loopback(url) {
+                    return Ok((WINHTTP_ACCESS_TYPE_NO_PROXY, None));
+                }
+                // WinHTTP expects a server:port pair, with no URL scheme.
+                let address = manual_address(value).map_err(|_| Error::Network)?;
+                let server = address.strip_prefix("http://").ok_or(Error::Network)?;
+                return Ok((WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(HSTRING::from(server))));
+            }
+            Proxy::System => {}
+        }
+    }
+    #[cfg(not(feature = "pro"))]
+    let _ = (job, url);
+    Ok((WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None))
+}
+
 pub(super) fn get(
+    job: &super::Transfer,
     url: &str,
     limit: u64,
     write: impl FnMut(&[u8]) -> Result<(), ()>,
-) -> Result<(), ()> {
+) -> Result<(), Error> {
     let url = endpoint(url)?;
+    let (access, proxy) = proxy_settings(job, &url)?;
     let host = HSTRING::from(url.host_str().ok_or(())?);
     let path = HSTRING::from(&url[Position::BeforePath..Position::AfterQuery]);
     let started = Instant::now();
@@ -73,8 +113,10 @@ pub(super) fn get(
     unsafe {
         let session = Handle::new(WinHttpOpen(
             w!("PDF Reader Updater"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
+            access,
+            proxy
+                .as_ref()
+                .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
             PCWSTR::null(),
             0,
         ))?;
@@ -121,8 +163,10 @@ pub(super) fn get(
             null_mut(),
         )
         .map_err(|_| ())?;
-        if status != 200 {
-            return Err(());
+        match status {
+            200 => {}
+            404 => return Err(Error::NotFound),
+            _ => return Err(Error::Network),
         }
         stream(
             limit,
@@ -143,6 +187,7 @@ pub(super) fn get(
             },
             write,
         )
+        .map_err(Error::from)
     }
 }
 
@@ -150,6 +195,35 @@ pub(super) fn get(
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[cfg(feature = "pro")]
+    #[test]
+    fn pro_updates_apply_the_saved_proxy_to_feed_and_package_requests() {
+        use crate::proxy::Proxy;
+        let url = endpoint("https://github.com/test/latest-pro.json").unwrap();
+        let mut job = super::super::Transfer::default();
+        assert_eq!(
+            proxy_settings(&job, &url).unwrap().0,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        );
+        job.proxy = Proxy::Direct;
+        assert_eq!(
+            proxy_settings(&job, &url).unwrap().0,
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        );
+        job.proxy = Proxy::manual("http://127.0.0.1:7890").unwrap();
+        let (access, server) = proxy_settings(&job, &url).unwrap();
+        assert_eq!(access, WINHTTP_ACCESS_TYPE_NAMED_PROXY);
+        assert_eq!(server.unwrap().to_string_lossy(), "127.0.0.1:7890");
+        assert_eq!(
+            proxy_settings(&job, &endpoint("https://localhost/").unwrap())
+                .unwrap()
+                .0,
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        );
+        job.proxy = Proxy::Manual("invalid".into());
+        assert!(proxy_settings(&job, &url).is_err());
+    }
 
     #[test]
     fn updater_accepts_only_https_and_preserves_signed_queries() {

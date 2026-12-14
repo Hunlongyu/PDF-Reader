@@ -785,7 +785,7 @@ impl Document<'_> {
             .collect())
     }
 
-    fn check_copy_permission(&self) -> Result<(), PdfError> {
+    pub(crate) fn check_copy_permission(&self) -> Result<(), PdfError> {
         if unsafe { (self.api.FPDF_GetDocPermissions)(self.raw.0) } & 0x10 == 0 {
             return Err("pdf.no_copy".into());
         }

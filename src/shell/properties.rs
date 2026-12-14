@@ -1,90 +1,86 @@
-//! File details are requested from the active PDF worker only while this dialog is open.
+//! Request metadata only for the visible properties tab and its current page.
 use super::*;
 use crate::protocol::DocumentProperties;
 use nsh_core::{EllipsizeMode, element::Text};
 
-pub(super) const PANEL_HEIGHT: f32 = 396.;
-const MIN_HEIGHT: f32 = 310.;
-
-// Keep all ten values visible at the minimum reader size without shrinking text.
-struct Spacing {
-    header: f32,
-    file: f32,
-    gap: f32,
-    row: f32,
-    bottom: f32,
-}
-
-fn spacing_for(height: f32) -> Spacing {
-    let height = height.clamp(MIN_HEIGHT, PANEL_HEIGHT);
-    let t = (height - MIN_HEIGHT) / (PANEL_HEIGHT - MIN_HEIGHT);
-    let fit = |min: f32, max: f32| (min + (max - min) * t).round();
-    let header = fit(44., popup::HEADER_HEIGHT);
-    let file = fit(46., 56.);
-    let gap = fit(4., 8.);
-    let bottom = fit(8., 12.);
-    // Two borders, two rules with a gap on each side, and eight detail rows.
-    let row = (height - header - file - bottom - 4. - 4. * gap) / 8.;
-    Spacing {
-        header,
-        file,
-        gap,
-        row,
-        bottom,
-    }
-}
-
-fn spacing() -> Spacing {
-    spacing_for(popup::available_height())
-}
-
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Panel {
     token: u64,
-    open: bool,
+    page: Option<usize>,
     data: Option<DocumentProperties>,
+    failed: bool,
+}
+
+impl Panel {
+    fn target(&mut self, page: Option<usize>) {
+        self.token = self.token.wrapping_add(1);
+        self.page = page;
+        self.failed = false;
+        if let Some(page) = page {
+            // Keep stable document fields and the scroll position during page turns.
+            if let Some(data) = &mut self.data {
+                data.page = page;
+                data.size = None;
+            }
+        } else {
+            self.data = None;
+        }
+    }
+
+    fn accept(&mut self, token: u64, data: Option<DocumentProperties>) {
+        if self.token == token && self.page.is_some() {
+            self.data = data.filter(|d| Some(d.page) == self.page);
+            self.failed = self.data.is_none();
+        }
+    }
 }
 
 impl Ui {
-    pub(super) fn properties_open(self) -> bool {
-        self.properties.with(|p| p.open)
+    pub(super) fn reset_properties(self) {
+        self.properties.update(|p| p.target(None));
+        self.properties_revision.update(|r| *r = r.wrapping_add(1));
     }
 
-    pub(super) fn show_properties(self) {
-        if self.state.with(|s| s.count == 0) || !self.prepare_dialog() {
-            return;
-        }
-        let token = self.properties.with(|p| p.token.wrapping_add(1));
-        self.properties.set(Panel {
-            token,
-            open: true,
-            data: None,
+    pub(super) fn watch_properties(self) {
+        // A switch between two shell tools does not change viewport geometry.
+        // The same file may also be replaced without changing the page number.
+        let target = computed(move || {
+            let revision = self.properties_revision.get();
+            if self.panel.active() != Some(panel::Tab::Properties)
+                || self.password.with(Option::is_some)
+            {
+                return None;
+            }
+            self.state.with(|s| {
+                (s.panel_width > 0 && !s.results_open && s.page > 0 && s.page <= s.count)
+                    .then(|| (revision, s.page - 1))
+            })
         });
-        self.viewport.command("properties", json!(token));
-    }
-
-    pub(super) fn hide_properties(self) {
-        if self.properties_open() {
-            let token = self.properties.with(|p| p.token);
-            self.properties.set(Panel {
-                token,
-                ..Default::default()
-            });
-        }
+        effect(move || {
+            let page = target.get().map(|(_, page)| page);
+            let turning = self.properties.with_untracked(|p| p.data.is_some());
+            self.properties.update(|p| p.target(page));
+            let Some(page) = page else { return };
+            let token = self.properties.with_untracked(|p| p.token);
+            // Coalesce quick scrolls before asking PDFium for the exact size.
+            set_timeout(
+                Duration::from_millis(if turning { 80 } else { 0 }),
+                move || {
+                    if self.properties.with_untracked(|p| p.token == token) {
+                        self.viewport.command("properties", json!([token, page]));
+                    }
+                },
+            );
+        });
     }
 
     pub(super) fn receive_properties(self, value: &Value) {
-        let Ok((token, data)) = <(u64, DocumentProperties)>::deserialize(value) else {
-            self.hide_properties();
+        let Some(token) = value[0].as_u64() else {
             return;
         };
-        // A closed dialog must not reappear on a late reply, even on the same tab.
-        if self.properties.with(|p| p.open && p.token == token) {
-            self.properties.set(Panel {
-                token,
-                open: true,
-                data: Some(data),
-            });
+        if self.properties.with_untracked(|p| p.token == token) {
+            let data = DocumentProperties::deserialize(&value[1]).ok();
+            self.properties.update(move |p| p.accept(token, data));
         }
     }
 }
@@ -175,43 +171,47 @@ fn property_rows(ui: Ui) -> Option<[(String, String); 10]> {
 fn value_text(value: String) -> Text {
     text(value.clone())
         .min_w(px(0.))
-        .number_of_lines(1u32)
-        .text_overflow(EllipsizeMode::Middle)
         .text_size(px(BODY))
         .text_color(INK)
-        .tooltip(tabs::tab_hint(value))
+        .tooltip(hint(value).max_w(px(420.)))
 }
 
-fn group(rows: [(String, String); 4]) -> View {
+fn group(rows: [(String, String); 4], stacked: bool) -> View {
     view()
         .flex_none()
-        .child(view().h(px(1.)).my(|| px(spacing().gap)).bg(popup::RULE))
+        .gap(px(12.))
+        .child(view().h(px(1.)).bg(popup::RULE))
         .children(rows.into_iter().map(|(label, value)| {
+            let label = text(label).text_size(px(CONTROL)).text_color(SUBTLE);
             let value = if value.is_empty() {
                 text("—").text_size(px(BODY)).text_color(SUBTLE)
             } else {
-                value_text(value)
+                value_text(value).number_of_lines(4u32)
             };
-            row()
-                .flex_none()
-                .h(|| px(spacing().row))
-                .child(
-                    text(label)
-                        .w(px(120.))
-                        .flex_none()
-                        .text_size(px(BODY))
-                        .text_color(SUBTLE),
-                )
-                .child(value.flex_1())
+            if stacked {
+                view().gap(px(3.)).child(label).child(value)
+            } else {
+                view()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(label.w(px(96.)).flex_none())
+                    .child(value.flex_1())
+            }
         }))
 }
 
-fn details(ui: Ui) -> View {
+fn details(ui: Ui, stacked: bool) -> View {
     let Some(rows) = property_rows(ui) else {
         return view().py(px(40.)).items_center().child(
-            text(|| t!("reader.loading"))
-                .text_color(SUBTLE)
-                .text_size(px(BODY)),
+            text(move || {
+                t!(if ui.properties.with(|p| p.failed) {
+                    "properties.failed"
+                } else {
+                    "reader.loading"
+                })
+            })
+            .text_color(SUBTLE)
+            .text_size(px(BODY)),
         );
     };
     let [
@@ -228,64 +228,65 @@ fn details(ui: Ui) -> View {
     ] = rows;
     view()
         .selectable(true)
-        .px(px(popup::INSET))
-        .pb(|| px(spacing().bottom))
+        .px(px(14.))
+        .pt(px(10.))
+        .pb(px(18.))
+        .gap(px(15.))
         .child(
-            row()
-                .flex_none()
-                .h(|| px(spacing().file))
-                .gap(px(12.))
-                .child(icon(Icon::Document, 28., ACCENT))
+            view()
+                .gap(px(4.))
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(4.))
+                    row()
+                        .gap(px(7.))
+                        .child(icon(Icon::Document, 21., ACCENT))
                         .child(
                             value_text(name)
+                                .flex_1()
+                                .number_of_lines(1u32)
+                                .text_overflow(EllipsizeMode::Middle)
                                 .text_size(px(HEADING))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(value_text(path).text_color(SUBTLE)),
+                        .child(
+                            action(|| t!("properties.copy"), move || copy(ui))
+                                .size(px(28.))
+                                .child(icon(Icon::Copy, 16., SUBTLE)),
+                        ),
+                )
+                .child(
+                    value_text(path)
+                        .number_of_lines(3u32)
+                        .text_size(px(CONTROL))
+                        .text_color(SUBTLE),
                 ),
         )
-        .child(group([bytes, version, count, size]))
-        .child(group([title, author, created, modified]))
+        .child(group([bytes, version, count, size], stacked))
+        .child(group([title, author, created, modified], stacked))
 }
 
-fn copy(ui: Ui) {
-    let Some(rows) = property_rows(ui) else {
-        return;
-    };
-    let text = rows
-        .into_iter()
+fn clipboard_text(rows: impl IntoIterator<Item = (String, String)>) -> String {
+    rows.into_iter()
         .filter(|(_, value)| !value.is_empty())
         .map(|(key, value)| format!("{key}\t{value}"))
         .collect::<Vec<_>>()
-        .join("\r\n");
-    drop(set_clipboard_text(text));
+        .join("\r\n")
 }
 
-pub(super) fn dialog(ui: Ui) -> Dialog {
-    let close = move || ui.hide_properties();
-    let header = popup::header(|| t!("properties.title"))
-        .h(|| px(spacing().header))
-        .child(
-            popup::icon_button(Icon::Copy, || t!("properties.copy"), move || copy(ui))
-                .disabled(move || ui.properties.with(|p| p.data.is_none())),
-        )
-        .child(popup::icon_button(
-            Icon::Close,
-            || t!("properties.close"),
-            close,
-        ));
-    let panel = popup::surface().max_w(px(520.)).child(header).child(
+fn copy(ui: Ui) {
+    if let Some(rows) = property_rows(ui) {
+        drop(set_clipboard_text(clipboard_text(rows)));
+    }
+}
+
+pub(super) fn content(ui: Ui) -> View {
+    // A narrow panel needs the whole line for timestamps and long titles.
+    let stacked = computed(move || ui.state.with(|s| s.panel_width < 360));
+    view().flex_1().min_h(px(0.)).child(
         scroll()
             .flex_1()
             .min_h(px(0.))
-            .child(dynamic(move || details(ui))),
-    );
-    popup::dialog("properties.title", PANEL_HEIGHT, close, panel)
+            .child(dynamic(move || details(ui, stacked.get()))),
+    )
 }
 
 #[cfg(test)]
@@ -293,14 +294,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_groups_fit_without_clipping_the_last_row() {
-        for height in 310..=520 {
-            let height = height as f32;
-            let s = spacing_for(height);
-            let used = s.header + s.file + 2. * (1. + 2. * s.gap + 4. * s.row) + s.bottom + 2.;
-            assert_eq!(used, height.min(PANEL_HEIGHT));
-            assert!(s.row >= 24. && s.header >= 44. && s.file >= 46.);
-        }
+    fn late_property_replies_cannot_replace_another_page_or_document() {
+        let reply = |page| {
+            Some(DocumentProperties {
+                bytes: 2048,
+                title: "Example".into(),
+                author: String::new(),
+                created: String::new(),
+                modified: String::new(),
+                version: Some(14),
+                page,
+                count: 3,
+                size: Some((612., 792.)),
+            })
+        };
+        let mut panel = Panel::default();
+        panel.target(Some(1));
+        let first = panel.token;
+        panel.accept(first, reply(1));
+        assert!(panel.data.as_ref().unwrap().size.is_some());
+        panel.target(Some(2));
+        let second = panel.token;
+        panel.accept(first, reply(1));
+        assert_eq!(panel.data.as_ref().unwrap().page, 2);
+        assert_eq!(panel.data.as_ref().unwrap().size, None);
+        panel.accept(second, reply(2));
+        assert_eq!(panel.data.as_ref().unwrap().size, Some((612., 792.)));
+        panel.target(None);
+        panel.target(Some(2));
+        panel.accept(second, reply(2));
+        assert!(panel.data.is_none());
+        panel.accept(panel.token, reply(1));
+        assert!(panel.data.is_none() && panel.failed);
+    }
+
+    #[test]
+    fn clipboard_preserves_long_values_and_omits_missing_metadata() {
+        let path = format!("/docs/{}/report.pdf", "research/".repeat(28));
+        let rows = [
+            ("Path".into(), path.clone()),
+            ("Author".into(), String::new()),
+            ("Pages".into(), "42".into()),
+        ];
+        assert_eq!(clipboard_text(rows), format!("Path\t{path}\r\nPages\t42"));
     }
 
     #[test]

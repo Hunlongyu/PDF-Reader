@@ -8,10 +8,11 @@ param(
     [ValidateSet('All', 'Prepare', 'Verify')]
     [string] $Phase = 'All',
     [string] $Python = 'python',
-    [string] $SigningKeyFile = (Join-Path $env:USERPROFILE '.glyphly\signing\windows.secret')
+    [string] $SigningKeyFile = (Join-Path $env:USERPROFILE '.glyphly\signing\windows.secret'),
+    [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite'
 )
 $ErrorActionPreference = 'Stop'
-$release = @{ Architecture = $Architecture; Python = $Python }
+$release = @{ Architecture = $Architecture; Python = $Python; Edition = $Edition }
 if ($Architecture -eq 'arm64') {
     if ($Phase -ne 'All' -or $PSBoundParameters.ContainsKey('SigningKeyFile')) {
         throw 'Windows ARM64 is distributed as a manual download.'
@@ -19,7 +20,7 @@ if ($Architecture -eq 'arm64') {
     $release.DownloadPage = 'https://github.com/Hunlongyu/PDF-Reader/releases/latest'
 } else {
     $release.GitHub = 'Hunlongyu/PDF-Reader'
-    $release.PublicKey = 'Md3kwbo1gIiNu3mjk6+3X0LKqj8PROtuGkN100bunM8='
+    $release.PublicKey = (Get-Content -LiteralPath "$PSScriptRoot\..\assets\windows-update.pub" -Raw).Trim()
     $release.SigningKeyFile = if ($Phase -eq 'All') { $SigningKeyFile } else { $null }
     $release.SigningPhase = $Phase
 }

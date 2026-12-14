@@ -31,14 +31,14 @@ const GRID: f32 = 20.;
 
 // Each symbol has one lazily parsed path, shared by tabs, menus and history.
 macro_rules! symbols {
-    ($($name:ident ($width:literal) => $data:literal),+ $(,)?) => {
+    ($($(#[$attr:meta])* $name:ident ($width:literal) => $data:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug)]
-        pub(super) enum Icon { $($name),+ }
+        pub(super) enum Icon { $($(#[$attr])* $name),+ }
 
         impl Icon {
             fn geometry(self) -> (&'static Path, f32) {
                 match self {
-                    $(Self::$name => {
+                    $($(#[$attr])* Self::$name => {
                         static PATH: LazyLock<Path> = LazyLock::new(|| svg_path($data));
                         (&PATH, $width)
                     }),+
@@ -47,14 +47,31 @@ macro_rules! symbols {
         }
 
         #[cfg(test)]
-        const SOURCES: &[(Icon, &str)] = &[$((Icon::$name, $data)),+];
+        const SOURCES: &[(Icon, &str)] = &[$($(#[$attr])* (Icon::$name, $data)),+];
     }
 }
 
 symbols! {
+    #[cfg(feature = "pro")]
+    Proxy(1.55) => "M8 2H12Q13 2 13 3V6Q13 7 12 7H8Q7 7 7 6V3Q7 2 8 2Z M10 7V10 M4.5 13V10H15.5V13 M2 13H7V18H2Z M13 13H18V18H13Z",
     Back(1.9) => "M17 10H3 M9.3 3.7L3 10L9.3 16.3",
     Forward(1.9) => "M3 10H17 M10.7 3.7L17 10L10.7 16.3",
     Sidebar(1.7) => "M4 3H16Q18 3 18 5V15Q18 17 16 17H4Q2 17 2 15V5Q2 3 4 3Z M7 3V17",
+    #[cfg(feature = "pro")]
+    Bookmark(1.7) => "M4.5 4.2Q4.5 2.4 6.3 2.4H13.7Q15.5 2.4 15.5 4.2V17.6L10 14L4.5 17.6Z",
+    #[cfg(feature = "pro")]
+    Edit(1.65) => "M3 13.4L13.7 2.7Q14.8 1.6 15.9 2.7L17.3 4.1Q18.4 5.2 17.3 6.3L6.6 17L2.4 17.6Z M11.9 4.5L15.5 8.1",
+    #[cfg(feature = "pro")]
+    Trash(1.65) => "M2.8 5H17.2 M7.3 5V3.5Q7.3 2.2 8.6 2.2H11.4Q12.7 2.2 12.7 3.5V5 M4.5 5L5.3 16Q5.4 17.8 7.2 17.8H12.8Q14.6 17.8 14.7 16L15.5 5 M8.2 8.3V14.4 M11.8 8.3V14.4",
+    #[cfg(feature = "pro")]
+    Prompt(1.65) => "M11.4 1.8L3.5 11H9.5L8.6 18.2L16.5 9H10.5Z",
+    #[cfg(feature = "pro")]
+    Sparkles(1.55) => "M8.5 3Q9.5 10 15.5 11Q9.5 12 8.5 18Q7.5 12 1.5 11Q7.5 10 8.5 3Z M15.5 1.5V6.5 M13 4H18",
+    #[cfg(feature = "pro")]
+    Translate(1.55) => "M2 5H12 M7 2V5 M10 5Q9 11 3 14 M4.5 8Q6 11.5 9.5 13 M10.5 18L14.5 8L18.5 18 M12 15H17",
+    #[cfg(feature = "pro")]
+    Ocr(1.65) => "M2 6V4Q2 2 4 2H6 M14 2H16Q18 2 18 4V6 M18 14V16Q18 18 16 18H14 M6 18H4Q2 18 2 16V14 M6.5 6.5H13.5 M10 6.5V14",
+    RightPanel(1.7) => "M4 3H16Q18 3 18 5V15Q18 17 16 17H4Q2 17 2 15V5Q2 3 4 3Z M13 3V17",
     Results(1.8) => "M3 5H4 M8 5H17 M3 10H4 M8 10H17 M3 15H4 M8 15H17",
     Collapse(1.7) => "M5 3L10 8L15 3 M5 17L10 12L15 17",
     Expand(1.7) => "M5 8L10 3L15 8 M5 12L10 17L15 12",
@@ -65,6 +82,7 @@ symbols! {
     Close(1.9) => "M4.5 4.5L15.5 15.5 M15.5 4.5L4.5 15.5",
     Check(2.0) => "M3.5 10.5L8 15L16.5 5.5",
     Copy(1.65) => "M6 13H4Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4V6 M9 6.5H16Q18 6.5 18 8.5V16Q18 18 16 18H9Q7 18 7 16V8.5Q7 6.5 9 6.5Z",
+    SmartCopy(1.55) => "M6 13H4Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4 M9 6.5H16Q18 6.5 18 8.5V16Q18 18 16 18H9Q7 18 7 16V8.5Q7 6.5 9 6.5Z M10 10.5H15 M10 14H13.5",
     External(1.8) => "M5 15L15 5 M6.5 5H15V13.5",
     FitWidth(1.6) => "M2 4V16 M18 4V16 M5 10H15 M8 7L5 10L8 13 M12 7L15 10L12 13",
     FitPage(1.6) => "M4 2H16 M4 18H16 M6 5H14V15H6Z",

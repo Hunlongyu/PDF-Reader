@@ -4,6 +4,9 @@ use super::*;
 use serde::Serialize;
 
 const KEY: &str = "reader.toolbar.v1";
+const BASE_TOOLS: usize = 10;
+const TOOL_COUNT: usize = BASE_TOOLS + if cfg!(feature = "pro") { 4 } else { 0 };
+const FIXED_RIGHT_BUTTONS: f32 = 2.; // Panel toggle and settings
 const SLASH_WIDTH: f32 = 16.;
 const ZOOM_STEP_WIDTH: f32 = 32.;
 // Reserve space for 1000% without moving either button while zooming.
@@ -29,9 +32,21 @@ pub(super) enum Tool {
     RotateLeft,
     Properties,
     Find,
+    #[cfg(feature = "pro")]
+    Bookmarks,
+    #[cfg(feature = "pro")]
+    Chat,
+    #[cfg(feature = "pro")]
+    Translate,
+    #[cfg(feature = "pro")]
+    Ocr,
 }
 
 impl Tool {
+    pub(super) fn always_visible(self) -> bool {
+        self == Self::Sidebar
+    }
+
     pub(super) fn zone(self) -> Zone {
         match self {
             Self::Sidebar | Self::History | Self::Open => Zone::Left,
@@ -39,12 +54,14 @@ impl Tool {
                 Zone::Center
             }
             Self::Properties | Self::Find => Zone::Right,
+            #[cfg(feature = "pro")]
+            Self::Bookmarks | Self::Chat | Self::Translate | Self::Ocr => Zone::Right,
         }
     }
 
     pub(super) fn label(self) -> (Icon, &'static str) {
         match self {
-            Self::Sidebar => (Icon::Sidebar, "settings.shortcuts.sidebar"),
+            Self::Sidebar => (Icon::Sidebar, "settings.toolbar.sidebar"),
             Self::History => (Icon::Back, "settings.toolbar.history"),
             Self::Open => (Icon::Open, "settings.shortcuts.open"),
             Self::Zoom => (Icon::Plus, "settings.toolbar.zoom"),
@@ -54,6 +71,14 @@ impl Tool {
             Self::RotateLeft => (Icon::RotateLeft, "settings.toolbar.rotate_left"),
             Self::Properties => (Icon::Info, "properties.title"),
             Self::Find => (Icon::Search, "settings.shortcuts.find"),
+            #[cfg(feature = "pro")]
+            Self::Bookmarks => (Icon::Bookmark, "pro.bookmarks.title"),
+            #[cfg(feature = "pro")]
+            Self::Chat => (Icon::Sparkles, "pro.chat"),
+            #[cfg(feature = "pro")]
+            Self::Translate => (Icon::Translate, "pro.translate"),
+            #[cfg(feature = "pro")]
+            Self::Ocr => (Icon::Ocr, "pro.ocr.title"),
         }
     }
 
@@ -67,7 +92,7 @@ impl Tool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct Profile(pub(super) [(Tool, bool); 10]);
+pub(super) struct Profile(pub(super) [(Tool, bool); TOOL_COUNT]);
 
 impl Default for Profile {
     fn default() -> Self {
@@ -82,17 +107,46 @@ impl Default for Profile {
             (Tool::RotateLeft, false),
             (Tool::Properties, true),
             (Tool::Find, true),
+            #[cfg(feature = "pro")]
+            (Tool::Bookmarks, true),
+            #[cfg(feature = "pro")]
+            (Tool::Chat, true),
+            #[cfg(feature = "pro")]
+            (Tool::Translate, true),
+            #[cfg(feature = "pro")]
+            (Tool::Ocr, true),
         ])
     }
 }
 
 impl Profile {
     fn parse(json: &str) -> Option<Self> {
-        let value: Self = serde_json::from_str(json).ok()?;
         let default = Self::default();
-        for (i, (tool, _)) in value.0.iter().enumerate() {
-            if tool.zone() != default.0[i].0.zone() || value.0[..i].iter().any(|(t, _)| t == tool) {
+        let value = serde_json::from_str::<Self>(json).ok();
+        // Upgrade each previous Pro layout in order. Keep existing visibility
+        // and positions, including Bookmarks in a customized toolbar.
+        #[cfg(feature = "pro")]
+        let value = value.or_else(|| {
+            let mut old: Vec<(Tool, bool)> = serde_json::from_str(json).ok()?;
+            if old.len() == BASE_TOOLS {
+                old.extend([(Tool::Chat, true), (Tool::Translate, true)]);
+            }
+            if old.len() == BASE_TOOLS + 2 {
+                let find = old.iter().position(|(t, _)| *t == Tool::Find)?;
+                old.insert(find + 1, (Tool::Bookmarks, true));
+            }
+            old.push((Tool::Ocr, true));
+            Some(Self(old.try_into().ok()?))
+        });
+        let mut value = value?;
+        for (i, (tool, _)) in value.0.into_iter().enumerate() {
+            if tool.zone() != default.0[i].0.zone() || value.0[..i].iter().any(|(t, _)| *t == tool)
+            {
                 return None;
+            }
+            // Older profiles could hide the sidebar button in any left-hand slot.
+            if tool.always_visible() {
+                value.0[i].1 = true;
             }
         }
         Some(value)
@@ -125,7 +179,7 @@ impl Profile {
         let mut previous = None;
         self.0
             .into_iter()
-            .filter(move |(tool, show)| *show && tool.zone() == zone)
+            .filter(move |(tool, show)| tool.zone() == zone && (*show || tool.always_visible()))
             .map(move |(tool, _)| {
                 let divider = match previous {
                     None => zone == Zone::Center,
@@ -159,12 +213,16 @@ impl Layout {
         };
         // These are temporary layout decisions. No preference is lost on resize.
         if layout.needed() > width {
-            layout.inset = 2.;
+            layout.inset = if cfg!(feature = "pro") { 1. } else { 2. };
             for tool in [
                 Tool::Open,
                 Tool::RotateLeft,
                 Tool::RotateRight,
                 Tool::Properties,
+                Tool::Fullscreen,
+                Tool::Fit,
+                #[cfg(feature = "pro")]
+                Tool::History,
             ] {
                 if layout.needed() <= width {
                     break;
@@ -190,7 +248,7 @@ impl Layout {
         match zone {
             Zone::Left => width,
             Zone::Center => width + self.page_width(),
-            Zone::Right => width + TOOL_BUTTON + if width > 0. { divider } else { 0. },
+            Zone::Right => width + FIXED_RIGHT_BUTTONS * TOOL_BUTTON + divider,
         }
     }
 
@@ -205,19 +263,24 @@ impl Layout {
             Zone::Center => row().flex_none(),
             Zone::Right => row().flex_1().min_w(px(self.width(zone))).justify_end(),
         };
-        let mut any = false;
         for (tool, separate) in self.profile.items(zone) {
             if separate {
                 group = group.child(divider());
             }
             group = group.child(control(ui, tool));
-            any = true;
         }
         if zone == Zone::Right {
-            if any {
-                group = group.child(divider());
-            }
-            group = group.child(settings_button(ui));
+            group = group.child(
+                toggle(
+                    Icon::RightPanel,
+                    || t!("panel.toggle"),
+                    move || ui.state.with(|s| s.panel_width > 0),
+                    move || ui.toggle_tools(),
+                )
+                .disabled(move || ui.state.with(|s| s.count == 0)),
+            );
+            // Keep the divider even when all configurable tools are hidden.
+            group = group.child(divider()).child(settings_button(ui));
         }
         group
     }
@@ -321,13 +384,15 @@ fn control(ui: Ui, tool: Tool) -> View {
             move || ui.send("rotateLeft"),
         )
         .disabled(empty),
-        Tool::Properties => toggle(
-            Icon::Info,
-            || t!("properties.hint"),
-            move || ui.properties_open(),
-            move || ui.show_properties(),
-        )
-        .disabled(empty),
+        Tool::Properties => panel::tool(ui, panel::Tab::Properties),
+        #[cfg(feature = "pro")]
+        Tool::Bookmarks => panel::tool(ui, panel::Tab::Bookmarks),
+        #[cfg(feature = "pro")]
+        Tool::Chat => panel::tool(ui, panel::Tab::Chat),
+        #[cfg(feature = "pro")]
+        Tool::Translate => panel::tool(ui, panel::Tab::Translate),
+        #[cfg(feature = "pro")]
+        Tool::Ocr => panel::tool(ui, panel::Tab::Ocr),
         Tool::Find => toggle(
             Icon::Search,
             || t!("toolbar.find"),
@@ -476,8 +541,147 @@ mod tests {
     }
 
     #[test]
+    fn hidden_sidebar_is_restored_in_its_saved_position() {
+        let mut profile = Profile::default();
+        profile.0.swap(0, 2);
+        profile.0[1].1 = false;
+        profile.0[2].1 = false;
+        for len in [BASE_TOOLS, TOOL_COUNT] {
+            let json = serde_json::to_string(&profile.0[..len]).unwrap();
+            let loaded = Profile::parse(&json).unwrap();
+            let mut expected = profile;
+            expected.0[2].1 = true;
+            assert_eq!(loaded, expected);
+            assert_eq!(loaded.neighbor(2, -1), Some(1));
+            assert_eq!(
+                loaded.items(Zone::Left).collect::<Vec<_>>(),
+                [(Tool::Sidebar, false)]
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn previous_pro_profile_keeps_order_and_visibility() {
+        let mut shared = Profile::default().0[..BASE_TOOLS].to_vec();
+        shared.swap(0, 2);
+        shared.swap(8, 9);
+        shared[8].1 = false;
+        let old = serde_json::to_string(&shared).unwrap();
+        let loaded = Profile::parse(&old).unwrap();
+        assert_eq!(loaded.0[..9], shared[..9]);
+        assert_eq!(
+            &loaded.0[9..],
+            &[
+                (Tool::Bookmarks, true),
+                (Tool::Properties, true),
+                (Tool::Chat, true),
+                (Tool::Translate, true),
+                (Tool::Ocr, true),
+            ]
+        );
+        shared[9] = shared[8];
+        let invalid = serde_json::to_string(&shared).unwrap();
+        assert!(Profile::parse(&invalid).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn bookmarks_follow_find_in_an_existing_custom_pro_toolbar() {
+        let mut old = Profile::default().0[..BASE_TOOLS].to_vec();
+        old.extend([(Tool::Translate, false), (Tool::Chat, true)]);
+        old.swap(8, 10);
+        old.swap(9, 11);
+        let loaded = Profile::parse(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(loaded.0[..old.len()], old[..]);
+        assert_eq!(loaded.0[old.len()], (Tool::Bookmarks, true));
+        assert_eq!(loaded.0[old.len() + 1], (Tool::Ocr, true));
+        old.pop();
+        assert!(Profile::parse(&serde_json::to_string(&old).unwrap()).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn ocr_is_appended_once_without_resetting_custom_bookmarks() {
+        let mut old = Profile::default().0[..TOOL_COUNT - 1].to_vec();
+        old[10].1 = false;
+        old.swap(8, 10);
+        let mut loaded = Profile::parse(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(loaded.0[..old.len()], old[..]);
+        assert_eq!(loaded.0[old.len()], (Tool::Ocr, true));
+        loaded.0[old.len()].1 = false;
+        loaded.0.swap(9, old.len());
+        assert_eq!(
+            Profile::parse(&serde_json::to_string(&loaded).unwrap()),
+            Some(loaded)
+        );
+        assert!(!loaded.items(Zone::Right).any(|(tool, _)| tool == Tool::Ocr));
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn pro_buttons_reorder_and_hide_independently() {
+        let mut profile = Profile::default();
+        let right = |p: Profile| {
+            p.items(Zone::Right)
+                .map(|(tool, _)| tool)
+                .collect::<Vec<_>>()
+        };
+        let width = |p| Layout::new(1200., 1, p).width(Zone::Right);
+        let full = width(profile);
+        assert_eq!(
+            right(profile),
+            [
+                Tool::Properties,
+                Tool::Find,
+                Tool::Bookmarks,
+                Tool::Chat,
+                Tool::Translate,
+                Tool::Ocr
+            ]
+        );
+        assert_eq!(profile.neighbor(10, -1), Some(9));
+        assert_eq!(profile.neighbor(12, 1), Some(13));
+        assert_eq!(profile.neighbor(13, 1), None);
+        profile.0.swap(9, 10);
+        profile.0[12].1 = false;
+        assert_eq!(
+            right(profile),
+            [
+                Tool::Properties,
+                Tool::Bookmarks,
+                Tool::Find,
+                Tool::Chat,
+                Tool::Ocr
+            ]
+        );
+        assert_eq!(width(profile), full - TOOL_BUTTON);
+        profile.0[12].1 = true;
+        profile.0[9].1 = false;
+        assert_eq!(
+            right(profile),
+            [
+                Tool::Properties,
+                Tool::Find,
+                Tool::Chat,
+                Tool::Translate,
+                Tool::Ocr
+            ]
+        );
+        assert_eq!(
+            Profile::parse(&serde_json::to_string(&profile).unwrap()),
+            Some(profile)
+        );
+        profile.0[11].1 = false;
+        assert_eq!(width(profile), full - 2. * TOOL_BUTTON);
+    }
+
+    #[test]
     fn toolbar_fits_at_minimum_and_breakpoints_without_shrinking_buttons() {
-        for width in [578., 580., 619., 620., 639., 640., 665., 666., 760., 1200.] {
+        let right_tools = Profile::default().items(Zone::Right).count() as f32;
+        for width in [
+            578., 580., 612., 613., 619., 620., 639., 640., 665., 666., 760., 840., 880., 1200.,
+        ] {
             for count in [1, 999, 1000, 9999, 10_000, 200_000] {
                 let layout = Layout::new(width, count, Profile::default());
                 assert!(
@@ -485,9 +689,21 @@ mod tests {
                     "{} > {width} for {count} pages",
                     layout.needed()
                 );
-                if width >= 760. {
+                #[cfg(feature = "pro")]
+                for expected in [Tool::Bookmarks, Tool::Ocr] {
+                    assert!(
+                        layout
+                            .profile
+                            .items(Zone::Right)
+                            .any(|(tool, _)| tool == expected)
+                    );
+                }
+                if width >= 760. + (right_tools - 2.) * TOOL_BUTTON {
                     assert_eq!(layout.profile, Profile::default());
-                    assert_eq!(layout.width(Zone::Left), layout.width(Zone::Right));
+                    assert_eq!(
+                        layout.width(Zone::Left) + (right_tools - 1.) * TOOL_BUTTON,
+                        layout.width(Zone::Right)
+                    );
                 }
             }
         }
@@ -504,7 +720,16 @@ mod tests {
             }
             let layout = Layout::new(578., 200_000, profile);
             assert!(layout.needed() <= 578.);
-            assert!(layout.width(Zone::Right) >= TOOL_BUTTON);
+            assert!(
+                layout
+                    .profile
+                    .items(Zone::Left)
+                    .any(|(tool, _)| tool == Tool::Sidebar)
+            );
+            let settings_divider = 1. + 2. * layout.inset;
+            assert!(
+                layout.width(Zone::Right) >= FIXED_RIGHT_BUTTONS * TOOL_BUTTON + settings_divider
+            );
             assert!(layout.width(Zone::Center) >= layout.page_width());
             assert_eq!(Layout::new(1200., 200_000, profile).profile, profile);
         }

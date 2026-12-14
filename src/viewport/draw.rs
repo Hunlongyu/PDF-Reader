@@ -32,18 +32,14 @@ impl Reader {
         )
     }
     pub(super) fn row_height(&self) -> f32 {
-        if self.results_open {
-            58.
-        } else if self.sidebar.chapters {
+        if self.sidebar.chapters {
             ENTRY
         } else {
             self.thumb_slot().row()
         }
     }
     pub(super) fn rail_max(&self) -> f32 {
-        let n = if self.results_open {
-            self.search.hits.len()
-        } else if self.sidebar.chapters {
+        let n = if self.sidebar.chapters {
             self.outline.visible.len()
         } else {
             self.layout.as_ref().map_or(0, |l| l.pages.len())
@@ -159,6 +155,9 @@ impl Reader {
         if rail > 0. {
             self.draw_rail(c, &mut needed, current)
         }
+        if self.columns().right > 0. {
+            self.draw_panel(c);
+        }
         // Queue at most one cheap, ordinary page after every visible item.
         // No prefetch on posters, or while searching a large document.
         if let Some(i) = next
@@ -214,7 +213,7 @@ impl Reader {
                 layout,
                 c.dpi,
                 &needed[..visible],
-                rail > 0. && !self.sidebar.chapters && !self.results_open,
+                rail > 0. && !self.sidebar.chapters,
                 drawn == visible,
             )
         {
@@ -247,7 +246,7 @@ impl Reader {
             self.tone(0x697284, 0xb7bdc8)
         } else if matches!(self.drag, Drag::None)
             && contains(bar.track, self.mouse)
-            && !self.splitter_active(self.mouse.0)
+            && self.active_divider(self.mouse.0).is_none()
         {
             self.tone(0x858d9c, 0xa0a7b3)
         } else if sidebar {
@@ -361,6 +360,131 @@ impl Reader {
             true,
         );
     }
+    fn draw_divider(&self, c: &Canvas, side: Side, x: f32) {
+        let h = self.size.1;
+        if self.active_divider(self.mouse.0) == Some(side) {
+            let grip = 34_f32.min(h);
+            let accent = self.tone(0x4056c5, 0xb5c1ff);
+            c.fill((x - 1., 0., 2., h), accent);
+            c.round((x - 2., (h - grip) * 0.5, 4., grip), 2., accent);
+        } else {
+            let edge = if side == Side::Left { x - 1. } else { x };
+            c.fill((edge, 0., 1., h), self.tone(0xdce1ea, 0x414652));
+        }
+    }
+
+    fn draw_panel(&mut self, c: &mut Canvas) {
+        let columns = self.columns();
+        let (x, w, h) = (columns.end(), columns.right, self.size.1);
+        c.fill((x, 0., w, h), self.tone(0xf9fafc, 0x21242c));
+        c.fill((x, HEAD - 1., w, 1.), self.tone(0xdce1ea, 0x414652));
+        self.draw_divider(c, Side::Right, x);
+        if self.panel != Panel::Search || h <= HEAD || w <= RAIL_TRACK {
+            return;
+        }
+        let muted = self.tone(0x58647a, 0xb2bcd0);
+        let len = self.search.hits.len();
+        let view = h - HEAD;
+        if len == 0 {
+            let key = if self.search.query.is_empty() {
+                "find.enter"
+            } else if !self.search.done {
+                "find.searching"
+            } else if self.search.no_text {
+                "find.no_layer"
+            } else {
+                "find.none"
+            };
+            #[cfg(feature = "pro")]
+            let key = if self.search.ocr_failed && self.search.done {
+                "pro.ocr.incomplete"
+            } else if self.search.no_text {
+                "pro.ocr.suggest"
+            } else if !self.search.done && self.search.ocr_progress.is_some() {
+                "pro.ocr.running"
+            } else {
+                key
+            };
+            c.text(
+                &label(self.locale, key),
+                (x + 6., HEAD + 16., w - 12., 28.),
+                muted,
+                CONTROL as u32,
+                true,
+            );
+            return;
+        }
+        let order = self.search.order();
+        let selected = order.row(self.search.index);
+        if let Some(row) = selected {
+            self.search.scroll = thumbnails::scroll_offset(
+                self.search.scroll,
+                RESULT_ROW,
+                RESULT_ROW,
+                view,
+                self.search.selected_row,
+                row,
+            );
+        }
+        self.search.selected_row = selected;
+        self.search.scroll = self.search.scroll.clamp(0., self.results_max());
+        let scroll = self.search.scroll;
+        let first = (scroll / RESULT_ROW) as usize;
+        let end = (((view + scroll) / RESULT_ROW).ceil() as usize).min(len);
+        if let Some(request) = self.search.previews(first, end) {
+            self.send(request);
+        }
+        let bar = self.results_bar();
+        let width = w - if bar.is_some() { RAIL_TRACK } else { 8. };
+        c.clip((x, HEAD, w, view));
+        for row in first..end {
+            let top = HEAD + RESULT_ROW * row as f32 - scroll;
+            let focus = selected == Some(row);
+            let r = (x + 8., top + 3., width - 8., RESULT_ROW - 6.);
+            let hovered = matches!(self.drag, Drag::None) && contains(r, self.mouse);
+            if focus || hovered {
+                c.round(
+                    r,
+                    7.,
+                    if focus {
+                        self.tone(0xe9eeff, 0x363e63)
+                    } else {
+                        self.tone(0xeef1f6, 0x303641)
+                    },
+                );
+            }
+            let Some(hit) = order.hit(row) else { continue };
+            let title = TRANSLATIONS.translate(
+                self.locale.as_str(),
+                "find.page",
+                &[("page", (self.search.hits[hit].0 + 1).to_string())],
+            );
+            c.text(
+                &title,
+                (x + 18., top + 5., width - 28., 21.),
+                if focus {
+                    self.tone(0x4056c5, 0xb5c1ff)
+                } else {
+                    muted
+                },
+                CONTROL as u32,
+                false,
+            );
+            let line = self.search.lines.get(&hit).filter(|s| !s.text.is_empty());
+            c.excerpt(
+                line.map_or(&self.search.query, |s| &s.text),
+                (x + 18., top + 24., width - 28., 26.),
+                self.tone(0x252d41, 0xebeef5),
+                line.map_or(0, |s| s.offset),
+                self.search.highlight_len,
+            );
+        }
+        if let Some(bar) = bar {
+            self.draw_thumb(c, &bar, matches!(self.drag, Drag::Results(_)), true);
+        }
+        c.end_clip();
+    }
+
     fn draw_rail(&mut self, c: &mut Canvas, list: &mut Vec<Tile>, current: usize) {
         let rail = self.rail();
         let h = self.size.1;
@@ -380,16 +504,13 @@ impl Reader {
         let Some(l) = self.layout.as_ref() else {
             return;
         };
-        let order = self.search.order();
-        let selected = if self.results_open {
-            order.row(self.search.index)
-        } else if self.sidebar.chapters {
+        let selected = if self.sidebar.chapters {
             self.outline.selected(current)
         } else {
             Some(current)
         };
         if let Some(selected) = selected
-            && (self.results_open || !self.sidebar.chapters || !self.outline.filtering())
+            && (!self.sidebar.chapters || !self.outline.filtering())
         {
             self.rail_scroll = thumbnails::scroll_offset(
                 self.rail_scroll,
@@ -405,52 +526,32 @@ impl Reader {
         self.rail_current = selected;
         c.fill((0., 0., rail, h), panel);
         c.fill((0., HEAD - 1., rail, 1.), border);
-        if self.splitter_active(self.mouse.0) {
-            let grip = 34_f32.min(h);
-            c.fill((rail - 1., 0., 2., h), accent);
-            c.round((rail - 2., (h - grip) * 0.5, 4., grip), 2., accent);
-        } else {
-            c.fill((rail - 1., 0., 1., h), border);
-        }
-        if !self.results_open {
-            for (idx, (chapters, key)) in SIDEBAR_VIEWS.into_iter().enumerate() {
-                let selected = chapters == self.sidebar.chapters;
-                let x = idx as f32 * tab_width;
-                if selected {
-                    c.fill((x, HEAD - 2., tab_width, 2.), accent);
-                }
-                c.text(
-                    &label(self.locale, key),
-                    (x, 0., tab_width, HEAD),
-                    if selected { accent } else { muted },
-                    CONTROL as u32,
-                    true,
-                );
+        self.draw_divider(c, Side::Left, rail);
+        for (idx, (chapters, key)) in SIDEBAR_VIEWS.into_iter().enumerate() {
+            let selected = chapters == self.sidebar.chapters;
+            let x = idx as f32 * tab_width;
+            if selected {
+                c.fill((x, HEAD - 2., tab_width, 2.), accent);
             }
+            c.text(
+                &label(self.locale, key),
+                (x, 0., tab_width, HEAD),
+                if selected { accent } else { muted },
+                CONTROL as u32,
+                true,
+            );
         }
         if h <= list_top {
             return;
         }
         c.clip((0., list_top, rail - SCROLL_INSET, h - list_top));
-        let len = if self.results_open {
-            self.search.hits.len()
-        } else if self.sidebar.chapters {
+        let len = if self.sidebar.chapters {
             self.outline.visible.len()
         } else {
             l.pages.len()
         };
         if len == 0 {
-            let key = if self.results_open {
-                if self.search.query.is_empty() {
-                    "find.enter"
-                } else if !self.search.done {
-                    "find.searching"
-                } else if self.search.no_text {
-                    "find.no_layer"
-                } else {
-                    "find.none"
-                }
-            } else if self.outline.filtering() {
+            let key = if self.outline.filtering() {
                 "find.none"
             } else {
                 "reader.no_outline"
@@ -465,11 +566,6 @@ impl Reader {
         }
         let first = (self.rail_scroll / row) as usize;
         let end = (((view + self.rail_scroll) / row).ceil() as usize).min(len);
-        if self.results_open
-            && let Some(request) = self.search.previews(first, end)
-        {
-            self.send(request);
-        }
         let right = if max > 0. {
             rail - RAIL_TRACK
         } else {
@@ -480,33 +576,7 @@ impl Reader {
             let focus = selected == Some(i);
             let r = (8., top + 3., right - 8., row - 6.);
             let hovered = matches!(self.drag, Drag::None) && contains(r, self.mouse);
-            if self.results_open {
-                if focus || hovered {
-                    c.round(r, 7., if focus { tint } else { hover });
-                }
-                let Some(hit) = order.hit(i) else { continue };
-                let page = self.search.hits[hit].0 + 1;
-                let title = TRANSLATIONS.translate(
-                    self.locale.as_str(),
-                    "find.page",
-                    &[("page", page.to_string())],
-                );
-                c.text(
-                    &title,
-                    (18., top + 5., right - 28., 21.),
-                    if focus { accent } else { muted },
-                    CONTROL as u32,
-                    false,
-                );
-                let line = self.search.lines.get(&hit).filter(|s| !s.text.is_empty());
-                c.excerpt(
-                    line.map_or(&self.search.query, |s| &s.text),
-                    (18., top + 24., right - 28., 26.),
-                    self.tone(0x252d41, 0xebeef5),
-                    line.map_or(0, |s| s.offset),
-                    self.search.highlight_len,
-                );
-            } else if self.sidebar.chapters {
+            if self.sidebar.chapters {
                 let index = self.outline.visible[i];
                 let (p, title, _) = &self.outline.rows[index];
                 let base = self.outline.inset(index, rail);

@@ -154,16 +154,15 @@ mod tests {
 
     #[test]
     fn dialogs_clear_caption_buttons_and_center_when_space_permits() {
-        for limit in [properties::PANEL_HEIGHT, settings::PANEL_HEIGHT] {
-            for height in [368., 436., 518., 530., 552., 720., 1200.] {
-                let bottom = bottom_space(height, limit);
-                let panel = (height - TOP - bottom).min(limit);
-                let y = TOP + (height - TOP - bottom - panel) / 2.;
-                assert!(y > tab_layout::STRIP_HEIGHT && height - y - panel >= BOTTOM);
-                assert!(panel >= 310.);
-                if height >= limit + 2. * TOP {
-                    assert_eq!(y, (height - panel) / 2.);
-                }
+        let limit = settings::PANEL_HEIGHT;
+        for height in [368., 436., 518., 530., 552., 720., 1200.] {
+            let bottom = bottom_space(height, limit);
+            let panel = (height - TOP - bottom).min(limit);
+            let y = TOP + (height - TOP - bottom - panel) / 2.;
+            assert!(y > tab_layout::STRIP_HEIGHT && height - y - panel >= BOTTOM);
+            assert!(panel >= 310.);
+            if height >= limit + 2. * TOP {
+                assert_eq!(y, (height - panel) / 2.);
             }
         }
     }

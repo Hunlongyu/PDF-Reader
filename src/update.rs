@@ -21,12 +21,24 @@ use std::{
 // a command-line URL or a replacement JSON file next to a portable copy.
 const CONFIG: Option<&str> = option_env!("LEAF_UPDATE_CONFIG");
 const PAGE: Option<&str> = option_env!("LEAF_DOWNLOAD_PAGE");
+const MANIFEST_NAME: &str = if cfg!(feature = "pro") {
+    "latest-pro.json"
+} else {
+    "latest.json"
+};
+// A developer build may query and verify the official feed on demand. It
+// must never schedule an update or replace the executable being debugged.
+const DEBUG_CHECK: bool =
+    cfg!(all(debug_assertions, target_arch = "x86_64")) && CONFIG.is_none() && PAGE.is_none();
+const CAN_CHECK: bool = cfg!(target_arch = "x86_64") && (CONFIG.is_some() || DEBUG_CHECK);
+const CAN_INSTALL: bool = CAN_CHECK && !cfg!(debug_assertions) && CONFIG.is_some();
+const RELEASES: &str = "https://github.com/Hunlongyu/PDF-Reader/releases/latest";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ENABLED: &str = "reader.auto_update";
 const LAST_CHECK: &str = "reader.update_last_check";
 const DAY: u64 = 86_400;
 
-// The portable and installed copies share reading preferences. Checking one
+// Portable and installed copies can share AppData preferences. Checking one
 // must not suppress the check for a different executable for the whole day.
 fn check_key() -> String {
     std::env::current_exe().map_or_else(
@@ -45,6 +57,7 @@ pub enum Status {
     Unconfigured,
     Idle,
     Checking,
+    NoManifest,
     Current,
     Available(String),
     Downloading,
@@ -57,7 +70,10 @@ pub enum Status {
 
 impl Status {
     pub fn failed(&self) -> bool {
-        matches!(self, Self::Failed | Self::Network | Self::Invalid)
+        matches!(
+            self,
+            Self::Failed | Self::Network | Self::Invalid | Self::NoManifest
+        )
     }
 }
 
@@ -67,9 +83,20 @@ impl Status {
 struct Transfer {
     cancelled: AtomicBool,
     bytes: AtomicU64,
+    #[cfg(feature = "pro")]
+    proxy: crate::proxy::Proxy,
 }
 
 impl Transfer {
+    fn start() -> Arc<Self> {
+        // Snapshot preferences on the UI thread before the worker starts.
+        Arc::new(Self {
+            #[cfg(feature = "pro")]
+            proxy: crate::proxy::Proxy::saved(),
+            ..Self::default()
+        })
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -96,7 +123,8 @@ impl Transfer {
 }
 
 fn page() -> Option<&'static str> {
-    PAGE.filter(|url| url.starts_with("https://") && WebUrl::parse(url).is_some())
+    PAGE.or(DEBUG_CHECK.then_some(RELEASES))
+        .filter(|url| url.starts_with("https://") && WebUrl::parse(url).is_some())
 }
 
 fn now() -> u64 {
@@ -115,15 +143,53 @@ fn fetch(url: &str, limit: u64, job: &Transfer) -> Result<Vec<u8>, Status> {
         return Err(Status::Idle);
     }
     let mut bytes = Vec::new();
-    http::get(url, limit, |part| {
+    http::get(job, url, limit, |part| {
         if !job.active() {
             return Err(());
         }
         bytes.extend_from_slice(part);
         Ok(())
     })
-    .map_err(|_| Status::Network)?;
+    .map_err(|error| match error {
+        http::Error::NotFound => Status::NoManifest,
+        http::Error::Network => Status::Network,
+    })?;
     Ok(bytes)
+}
+
+fn matches_channel(config: &Config) -> bool {
+    let url = config.manifest_url();
+    config.id == APP_ID
+        && url.starts_with("https://")
+        && url
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == MANIFEST_NAME)
+        && (!cfg!(feature = "pro") || config.public_key.is_some())
+}
+
+fn signature_url(config: &Config) -> Option<String> {
+    // NSH 0.9 resolves signatures to latest.json.sig even for a custom URL.
+    config.public_key.as_ref()?;
+    Some(format!("{}.sig", config.manifest_url()))
+}
+
+fn feed() -> Result<Config, Status> {
+    let config = if DEBUG_CHECK {
+        let raw = serde_json::json!({
+            "id": APP_ID,
+            "version": VERSION,
+            "url": format!("{RELEASES}/download/{MANIFEST_NAME}"),
+            "publicKey": include_str!("../assets/windows-update.pub").trim()
+        });
+        Config::parse(raw.to_string().as_bytes())
+    } else {
+        Config::parse(CONFIG.ok_or(Status::Unconfigured)?.as_bytes())
+    }
+    .map_err(|_| Status::Failed)?;
+    if !matches_channel(&config) || config.version != VERSION {
+        return Err(Status::Failed);
+    }
+    Ok(config)
 }
 
 fn offer(
@@ -131,6 +197,9 @@ fn offer(
     manifest: &[u8],
     signature: Option<&[u8]>,
 ) -> Result<Option<Available>, Status> {
+    if !matches_channel(config) {
+        return Err(Status::Invalid);
+    }
     let update = config
         .check(manifest, signature, &nsh_updater::platform())
         .map_err(|_| Status::Invalid)?;
@@ -155,17 +224,18 @@ fn offer(
 }
 
 fn check(job: &Transfer) -> Result<Option<Available>, Status> {
-    let raw = CONFIG.ok_or(Status::Unconfigured)?;
-    let config = Config::parse(raw.as_bytes()).map_err(|_| Status::Failed)?;
-    if config.id != APP_ID || config.version != VERSION {
-        return Err(Status::Failed);
+    let config = feed()?;
+    if CAN_INSTALL {
+        Installation::current(CONFIG.ok_or(Status::Unconfigured)?)?;
     }
-    Installation::current(raw)?;
     let manifest = fetch(&config.manifest_url(), 1024 * 1024, job)?;
-    let signature = config
-        .signature_url()
+    let signature = signature_url(&config)
         .map(|url| fetch(&url, 4096, job))
-        .transpose()?;
+        .transpose()
+        .map_err(|status| match status {
+            Status::NoManifest => Status::Invalid,
+            other => other,
+        })?;
     offer(&config, &manifest, signature.as_deref())
 }
 
@@ -184,7 +254,7 @@ pub struct Updater {
 
 impl Updater {
     pub fn new() -> Self {
-        let state = if CONFIG.is_some() {
+        let state = if CAN_CHECK {
             Status::Idle
         } else if page().is_some() {
             Status::Manual
@@ -200,11 +270,11 @@ impl Updater {
             offer: stored(None),
             staged: stored(None),
             auto_job: stored(false),
-            signed_portable: CONFIG
-                .and_then(|raw| Config::parse(raw.as_bytes()).ok())
-                .is_some_and(|config| config.public_key.is_some() && Installation::is_portable()),
+            signed_portable: CAN_INSTALL
+                && feed()
+                    .is_ok_and(|config| config.public_key.is_some() && Installation::is_portable()),
         };
-        if CONFIG.is_some() {
+        if CAN_INSTALL {
             // This owner outlives the About pane and the main window.
             desktop::on_app_quit(move || {
                 if let Some(job) = this.running.replace(None) {
@@ -248,7 +318,7 @@ impl Updater {
             // explicit Cancel instead leaves the offer for manual download.
             self.offer.replace(None);
             self.cancel();
-        } else if enabled && CONFIG.is_some() {
+        } else if enabled && CAN_INSTALL {
             self.check_if_due();
         }
     }
@@ -297,7 +367,11 @@ impl Updater {
     }
 
     pub fn can_check(self) -> bool {
-        CONFIG.is_some()
+        CAN_CHECK
+    }
+
+    pub fn can_install(self) -> bool {
+        CAN_INSTALL
     }
 
     pub fn open_download_page(self) {
@@ -315,8 +389,13 @@ impl Updater {
 
     pub fn act(self) {
         match self.status.get_untracked() {
-            Status::Idle | Status::Current | Status::Network | Status::Invalid | Status::Failed
-                if CONFIG.is_some() =>
+            Status::Idle
+            | Status::Current
+            | Status::NoManifest
+            | Status::Network
+            | Status::Invalid
+            | Status::Failed
+                if CAN_CHECK =>
             {
                 self.check(false)
             }
@@ -324,7 +403,8 @@ impl Updater {
                 self.auto_job.replace(false);
                 self.cancel();
             }
-            Status::Available(_) => self.download(false),
+            Status::Available(_) if CAN_INSTALL => self.download(false),
+            Status::Available(_) => self.open_download_page(),
             Status::Ready(_) => {
                 if let Some(pending) = self.staged.replace(None) {
                     nsh_core::restart::remember_program();
@@ -340,7 +420,7 @@ impl Updater {
     }
 
     fn check(self, automatic: bool) {
-        let job = Arc::new(Transfer::default());
+        let job = Transfer::start();
         self.running.replace(Some(job.clone()));
         self.auto_job.replace(automatic);
         self.offer.replace(None);
@@ -357,8 +437,13 @@ impl Updater {
                 self.running.replace(None);
                 match result {
                     Ok(None) => {
-                        let _ = Storage::set_item(check_key(), now().to_string());
+                        if CAN_INSTALL {
+                            let _ = Storage::set_item(check_key(), now().to_string());
+                        }
                         self.status.set(Status::Current);
+                    }
+                    Ok(Some(asset)) if !CAN_INSTALL => {
+                        self.status.set(Status::Available(asset.version));
                     }
                     Ok(Some(asset)) => {
                         // Do not wait a day to retry an interrupted download or
@@ -382,7 +467,7 @@ impl Updater {
         let Some(asset) = self.offer.get() else {
             return;
         };
-        let job = Arc::new(Transfer::default());
+        let job = Transfer::start();
         self.running.replace(Some(job.clone()));
         self.progress.set(job.progress(asset.size));
         self.status.set(Status::Downloading);

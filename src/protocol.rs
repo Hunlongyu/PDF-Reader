@@ -21,6 +21,12 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
 pub struct FindOptions {
     pub match_case: bool,
     pub whole_word: bool,
+    #[cfg(feature = "pro")]
+    #[serde(default)]
+    pub ocr: bool,
+    #[cfg(feature = "pro")]
+    #[serde(default)]
+    pub tier: crate::ocr::Tier,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -135,12 +141,16 @@ pub struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Vec<Option<PathBuf>>>,
     pub active: usize,
+    /// Present only for an opened, stable revision of the active PDF.
+    #[cfg(feature = "pro")]
+    pub revision: Option<[u8; 32]>,
     pub page: usize,
     pub count: usize,
     pub zoom: u32,
     pub next_fit_page: bool,
     pub sidebar: bool,
     pub rail_width: u32,
+    pub panel_width: u32,
     pub outline_open: bool,
     pub outline_folding: Option<bool>,
     pub results_open: bool,
@@ -161,7 +171,7 @@ pub struct Tile {
 }
 
 /// Read only on demand. Keep document metadata out of frequent State updates.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct DocumentProperties {
     pub bytes: u64,
     pub title: String,
@@ -177,8 +187,19 @@ pub struct DocumentProperties {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SelectionAction {
     Copy,
+    SmartCopy,
     Search,
     Find(u64),
+}
+
+impl SelectionAction {
+    /// Normalize only the final selection, after permission and size checks.
+    pub fn prepare(self, text: String) -> String {
+        match self {
+            Self::SmartCopy => crate::smart_copy::clean(&text),
+            _ => text,
+        }
+    }
 }
 
 // Keep an extracted bitmap inside one bounded IPC payload. Both the decoder
@@ -209,6 +230,31 @@ pub struct ReadRange {
     pub last_page: usize,
     pub end: usize,
 }
+
+/// A snapshot of the range the user chose. Indices are inclusive and zero-based.
+#[cfg(feature = "pro")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ProTextRange {
+    pub id: u64,
+    pub page: usize,
+    pub start: usize,
+    pub last_page: usize,
+    /// None only for the explicit whole-page action.
+    pub end: Option<usize>,
+    pub ocr: OcrMode,
+    pub tier: crate::ocr::Tier,
+}
+
+#[cfg(feature = "pro")]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum OcrMode {
+    Off,
+    IfEmpty,
+    Image,
+}
+
+#[cfg(feature = "pro")]
+pub const MAX_PRO_TEXT_CHARS: usize = 12_000;
 
 /// The complete pages between the two endpoints need line highlights only.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -262,6 +308,8 @@ pub enum Request {
         page: usize,
     },
     ReadRange(ReadRange),
+    #[cfg(feature = "pro")]
+    ProText(ProTextRange),
     Word {
         token: u64,
         page: usize,
@@ -310,6 +358,8 @@ pub enum Event {
     Refreshed {
         count: usize,
         size: Point,
+        #[cfg(feature = "pro")]
+        revision: Option<[u8; 32]>,
     },
     Ready {
         count: usize,
@@ -317,6 +367,8 @@ pub enum Event {
         size: Point,
         /// Original path for an explicit open, independent of the active tab.
         recent: Option<PathBuf>,
+        #[cfg(feature = "pro")]
+        revision: Option<[u8; 32]>,
     },
     Failed(PdfError),
     Properties {
@@ -351,6 +403,17 @@ pub enum Event {
         lines: Vec<Preview>,
     },
     SearchDone(u64),
+    #[cfg(feature = "pro")]
+    OcrProgress {
+        token: u64,
+        processed: usize,
+        total: usize,
+    },
+    #[cfg(feature = "pro")]
+    OcrError {
+        token: u64,
+        error: PdfError,
+    },
     SelectionBoxes {
         page: usize,
         /// None asks the viewport to fall back to worker-side selection.
@@ -359,6 +422,12 @@ pub enum Event {
     RangeText {
         token: u64,
         action: SelectionAction,
+        result: Result<String, PdfError>,
+    },
+    #[cfg(feature = "pro")]
+    ProText {
+        id: u64,
+        page: usize,
         result: Result<String, PdfError>,
     },
     Word {
@@ -387,6 +456,20 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::PdfError;
+
+    #[test]
+    fn only_pro_publishes_the_open_document_revision() {
+        let state = super::State {
+            count: 1,
+            page: 1,
+            #[cfg(feature = "pro")]
+            revision: Some([0xAB; 32]),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value.get("revision").is_some(), cfg!(feature = "pro"));
+        assert!(serde_json::from_value::<super::State>(value).unwrap() == state);
+    }
 
     #[test]
     fn only_password_failures_request_an_unlock_dialog() {

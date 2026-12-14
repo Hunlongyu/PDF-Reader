@@ -11,16 +11,74 @@ fn checks_are_delayed_a_day_but_recover_from_clock_changes() {
 
 #[test]
 fn build_config_is_consistent_with_this_binary() {
-    if let Some(raw) = CONFIG {
-        let config = Config::parse(raw.as_bytes()).unwrap();
+    if CONFIG.is_some() || DEBUG_CHECK {
+        let config = feed().unwrap();
         assert_eq!(config.version, VERSION);
         assert_eq!(config.id, APP_ID);
-        assert!(config.manifest_url().starts_with("https://"));
+        assert!(matches_channel(&config));
         assert!(page().is_some());
     } else {
         assert_eq!(check(&Transfer::default()), Err(Status::Unconfigured));
     }
-    assert_eq!(PAGE, page());
+    assert_eq!(PAGE.or(DEBUG_CHECK.then_some(RELEASES)), page());
+}
+
+#[cfg(all(debug_assertions, target_arch = "x86_64"))]
+#[test]
+fn unconfigured_debug_uses_manual_checks_only() {
+    if CONFIG.is_some() || PAGE.is_some() {
+        return;
+    }
+    assert_eq!((CAN_CHECK, CAN_INSTALL), (true, false));
+    let config = feed().unwrap();
+    assert_eq!(
+        config.manifest_url(),
+        format!("{RELEASES}/download/{MANIFEST_NAME}")
+    );
+    assert_eq!(
+        signature_url(&config),
+        Some(format!("{RELEASES}/download/{MANIFEST_NAME}.sig"))
+    );
+    let job = Transfer::default();
+    job.cancel();
+    assert_eq!(check(&job), Err(Status::Idle));
+}
+
+#[test]
+fn edition_selects_its_own_manifest_and_signature() {
+    let source = |name| {
+        Config::parse(
+            json!({
+                "id": APP_ID, "version": VERSION,
+                "url": format!("https://updates.invalid/{name}"),
+                "publicKey": include_str!("../../assets/windows-update.pub").trim()
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let (expected, other) = if cfg!(feature = "pro") {
+        ("latest-pro.json", "latest.json")
+    } else {
+        ("latest.json", "latest-pro.json")
+    };
+    assert_eq!(MANIFEST_NAME, expected);
+    assert!(matches_channel(&source(expected)));
+    assert_eq!(
+        signature_url(&source(expected)),
+        Some(format!("https://updates.invalid/{expected}.sig"))
+    );
+    assert!(!matches_channel(&source(other)));
+    let github = Config::parse(
+        json!({
+            "id": APP_ID, "version": VERSION, "github": "test/reader"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(matches_channel(&github), !cfg!(feature = "pro"));
 }
 
 #[test]
@@ -29,17 +87,22 @@ fn signature_identity_platform_and_version_must_all_match() {
     const SEED: &str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=";
     let config = Config::parse(
         json!({
-            "id": APP_ID, "version": "0.1.30", "url": "https://updates.invalid/latest.json",
+            "id": APP_ID, "version": "0.1.30", "url": format!("https://updates.invalid/{MANIFEST_NAME}"),
             "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
         })
         .to_string()
         .as_bytes(),
     )
     .unwrap();
+    let filename = if cfg!(feature = "pro") {
+        "PDF-Reader-Pro.zip"
+    } else {
+        "PDF-Reader.zip"
+    };
     let make = |id, version, platform: &str| {
         json!({
             "id": id, "version": version, "platforms": { (platform): {
-                "url": "PDF-Reader.zip", "size": 4, "sha256": nsh_updater::sha256(b"test")
+                "url": filename, "size": 4, "sha256": nsh_updater::sha256(b"test")
             }}
         })
         .to_string()
@@ -59,7 +122,7 @@ fn signature_identity_platform_and_version_must_all_match() {
     let valid = make(APP_ID, "0.1.31", target);
     assert_eq!(
         signed(&valid).unwrap().unwrap().url,
-        "https://updates.invalid/PDF-Reader.zip"
+        format!("https://updates.invalid/{filename}")
     );
     assert_eq!(offer(&config, &valid, None), Err(Status::Invalid));
     assert_eq!(
@@ -68,6 +131,15 @@ fn signature_identity_platform_and_version_must_all_match() {
     );
     assert_eq!(
         signed(&make("unrelated", "0.1.31", target)),
+        Err(Status::Invalid)
+    );
+    let other_id = if cfg!(feature = "pro") {
+        "org.hunlongyu.leafreader"
+    } else {
+        "org.hunlongyu.leafreader.pro"
+    };
+    assert_eq!(
+        signed(&make(other_id, "0.1.31", target)),
         Err(Status::Invalid)
     );
     assert_eq!(signed(&make(APP_ID, "0.1.31", other)), Err(Status::Invalid));

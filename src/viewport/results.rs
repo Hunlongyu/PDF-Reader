@@ -298,6 +298,10 @@ mod tests {
                 crate::protocol::FindOptions {
                     match_case,
                     whole_word,
+                    #[cfg(feature = "pro")]
+                    ocr: false,
+                    #[cfg(feature = "pro")]
+                    tier: Default::default(),
                 },
             )
             .unwrap()

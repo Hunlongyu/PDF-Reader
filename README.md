@@ -4,19 +4,39 @@
 
 <h1 align="center">PDF Reader</h1>
 
-<p align="center">轻量的 PDF 阅读器，支持 Windows、macOS 和 Linux。可同时查阅多份文档、全文搜索和断点续读。</p>
+<p align="center">适用于 Windows、macOS 和 Linux 的 PDF 阅读器。Lite 和 Pro 均可免费下载、免费使用。</p>
 
 <p align="center">
-  <img src="assets/badges.svg" width="632" alt="Windows · macOS 14+ · Linux · x64 与 ARM64 · v0.4.5 · 简体中文与 English">
+  <img src="assets/badges.svg" width="632" alt="Windows · macOS 14+ · Linux · x64 与 ARM64 · v0.5.0 · 简体中文与 English">
 </p>
 
 <p align="center">
   <a href="#下载"><strong>下载安装包或便携版</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/tag/v0.4.5">v0.4.5 更新说明</a>
+  <a href="https://github.com/Hunlongyu/PDF-Reader/releases/tag/v0.5.0">v0.5.0 更新说明</a>
   &nbsp; · &nbsp;
   <a href="https://github.com/Hunlongyu/PDF-Reader/releases">版本记录</a>
 </p>
+
+## Lite 和 Pro 怎么选
+
+**两个版本都免费，无需购买或订阅。** Pro 只表示功能更多。日常阅读、查找和摘录选 **Lite**，需要自定义书签、识别扫描件、翻译或 AI 对话选 **Pro**。
+
+| 功能 | Lite | Pro |
+| --- | :---: | :---: |
+| 多标签、目录、缩略图、断点续读 | ✓ | ✓ |
+| 全文查找、搜索结果侧栏、文档属性 | ✓ | ✓ |
+| 跨页选择、智能复制、提取嵌入图片 | ✓ | ✓ |
+| 本地配置、便携数据模式 | ✓ | ✓ |
+| 自定义书签 | — | ✓ |
+| 本地 OCR、扫描件查找 | — | ✓ |
+| AI 对话、快捷指令、可选对话记录 | — | ✓ |
+| AI 翻译、DeepL 翻译、自动翻译 | — | ✓ |
+| 多个 AI 实例、独立选择模型、代理设置 | — | ✓ |
+
+Lite 独立编译，不包含 AI 和 OCR 模块。Pro 的 OCR 模型按需下载，下载后可离线识别。**AI 和在线翻译需要自行配置服务**，第三方服务商可能按用量收费，PDF Reader 不收取这些费用。
+
+[下载 Lite 或 Pro](#下载) · [配置 Pro](docs/pro.md) · [从源码构建](docs/release.md#本地构建-lite-和-pro)
 
 ## 按目录读长文
 
@@ -26,9 +46,13 @@
 
 ## 在全文中定位关键词
 
-搜索从当前页开始。比如在《自然地理读本》中查找「山谷」，左侧会按页码列出四处匹配的上下文。点击片段可以对照原文，也可以直接点击右侧滚动条上的标记跳转。
+按 `Ctrl+F` 从当前页开始查找，使用 `Ctrl+Shift+F` 展开右侧搜索结果（macOS 使用 `Cmd`）。点击右侧片段或正文滚动条上的标记可跳到原文。收起右栏后，搜索词和结果列表的位置会保留。
 
-[![在《自然地理读本》中查找“山谷”，侧栏显示匹配片段，正文高亮当前结果。](assets/screenshots/search.png)](assets/screenshots/search.png)
+点击工具栏的「文档属性」或按 `Ctrl+D`（macOS 使用 `Cmd+D`），可在右栏查看文件信息和当前页尺寸。翻页时尺寸会更新。点击文件名旁的复制按钮可复制全部属性。
+
+按 `Ctrl+B` 展开或收起左侧目录和缩略图。拖动两侧分隔线调整宽度，双击恢复默认宽度。窗口过窄时只显示最近展开的一栏，拉宽后自动恢复。
+
+[![在《自然地理读本》中查找“山谷”，左侧保留目录，右侧显示匹配片段，正文高亮当前结果。](assets/screenshots/search.png)](assets/screenshots/search.png)
 
 查英文资料时，可以区分大小写或只匹配完整单词。纯图片扫描件需要先做文字识别，才能查找和复制文字。
 
@@ -42,37 +66,62 @@
 
 - **从上次的位置继续**　每个标签分别记住阅读位置和缩放比例。重新启动时先显示上次正在读的文档，其余标签切换时再加载。
 - **摘录文字与图片**　可以跨页选择文字，直接在文档中查找选中的内容。文档允许复制时，还能单独复制可提取的嵌入图片。
+- **智能复制**　选中文字，右键选择「智能复制」或按 `Ctrl+Shift+C`（macOS 用 `Cmd+Shift+C`），在本地整理中文断行、多余空格和英文跨行断词。Lite 和 Pro 都可用。要保留原始排版，仍用「复制」或 `Ctrl+C`。
 - **跟进文件变化**　其他程序重新生成 PDF 后，阅读器会自动刷新，尽量保留原来的阅读位置和缩放比例。
 - **独立渲染**　负责显示 PDF 的进程意外退出时，主窗口会保留打开的标签，并尝试恢复当前页面。
 
+## 使用 Pro
+
+- **AI 实例**　每个实例可单独填写名称、接口地址、密钥和默认模型。点击模型框可查询、筛选和刷新可用模型，也可手动填写。支持先测试连接再保存。
+- **选择模型**　对话和翻译分别记住选择。例如，使用 OpenAI 的 GPT 对话，使用 DeepSeek 翻译。点击右栏顶部的下拉框就能切换实例或改用该实例的其他模型。
+- **问 AI**　点击工具栏的星形按钮，或选中文字后右键选择「问 AI」。点击闪电图标可填入解释、总结、改写等指令。回答支持流式显示、Markdown、停止和重试。可在「设置 → AI」添加自定义指令，或开启按文档保存对话记录。
+- **翻译**　粘贴原文、提取本页或右键翻译选区。在「设置 → 翻译」可切换 AI 和 DeepL，按需开启「选中自动填入」和「自动翻译」。
+- **自定义书签**　按 `Ctrl+Shift+B` 打开书签面板。可为当前页添加书签、命名、跳转或删除，原 PDF 保持不变。
+- **本地 OCR**　在「设置 → 文字识别」选择并下载 PP-OCRv6 模型。下载后可离线识别、校对和复制扫描页文字，在查找栏启用 OCR 搜索扫描件，或把文字放入翻译。Lite 不包含 OCR。
+- **代理**　在「设置 → 代理」选择跟随系统、直连或手动填写 HTTP 代理。保存后对新的 AI、翻译和 OCR 下载请求生效。
+- **右栏**　书签、AI 对话、翻译、文字识别、搜索和文档属性按首次使用顺序出现。点击右上角的 × 关闭当前工具标签。用工具栏的右栏按钮可暂时收起整个面板，保留已打开的标签。
+
+[服务地址、密钥和数据范围](docs/pro.md)
+
 ## 本地阅读与隐私
 
-PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最近文件和阅读进度保存在本机，可在「隐私」中清除或关闭记录。文档密码不会保存。主动选择网页搜索时，所选文字会发送给选定的搜索引擎。
+PDF Reader 以只读方式打开本地文件，全文搜索在本机完成。最近文件和阅读进度保存在本机，可在「隐私」中清除或关闭记录。文档密码不会保存。主动选择网页搜索时，所选文字会发送给选定的搜索引擎。Pro 在提问或翻译时向所选服务发送文本。自动翻译默认关闭，开启后会自动发送变更的原文，可能计费。查询模型列表不会发送文档或对话。「测试连接」仅发送固定短句，可能消耗少量额度。
+
+### 数据位置
+
+Lite 和 Pro 均可在「设置 → 常规 → 数据位置」切换存储位置。Windows 默认使用 AppData。更改后重启生效。
+
+| 版本 | AppData | 便携模式（相对程序目录） |
+| --- | --- | --- |
+| Lite | `%APPDATA%\org.hunlongyu.leafreader\storage.json` | `Data\Lite\storage.json` |
+| Pro | `%APPDATA%\org.hunlongyu.leafreader.pro\storage.json` | `Data\Pro\storage.json` |
+
+目标位置没有配置文件时，阅读器会复制切换时的设置、最近文件、阅读进度和自定义书签。Pro 还会复制快捷指令和已保存的对话记录。已有配置直接沿用。两份数据独立保存，之后不会相互同步。便携模式请使用可写目录，移动程序时保留整个 `Data` 文件夹，包括 `portable.flag`。API 密钥仍由原设备的系统凭据管理器保存。
 
 ## 下载
 
 <!-- pdf-reader:downloads -->
 **按操作系统下载**
 
-| 系统 | 下载 |
-| :--- | :--- |
-| Windows | [![Windows 安装版 x64](https://img.shields.io/badge/Setup-x64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-setup.exe)&#8203;<br>[![Windows 便携版 x64](https://img.shields.io/badge/Portable-x64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-x86_64.zip)&#8203;<br>[![Windows 安装版 ARM64](https://img.shields.io/badge/Setup-ARM64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-arm64-setup.exe)&#8203;<br>[![Windows 便携版 ARM64](https://img.shields.io/badge/Portable-ARM64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-windows-arm64.zip) |
-| macOS | [![macOS 14+ 安装版 Apple Silicon](https://img.shields.io/badge/DMG-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-arm64.dmg)&#8203;<br>[![macOS 14+ 便携版 Apple Silicon](https://img.shields.io/badge/ZIP-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-arm64.zip)&#8203;<br>[![macOS 14+ 安装版 Intel x64](https://img.shields.io/badge/DMG-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-x86_64.dmg)&#8203;<br>[![macOS 14+ 便携版 Intel x64](https://img.shields.io/badge/ZIP-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-macos-x86_64.zip) |
-| Linux | [![Linux 便携版 x64](https://img.shields.io/badge/AppImage-x64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-x86_64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 x64](https://img.shields.io/badge/DebPackage-x64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-amd64.deb)&#8203;<br>[![Fedora 安装版 x64](https://img.shields.io/badge/RpmPackage-x64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-x86_64.rpm)&#8203;<br>[![Linux 便携版 ARM64](https://img.shields.io/badge/AppImage-ARM64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-aarch64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 ARM64](https://img.shields.io/badge/DebPackage-ARM64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-arm64.deb)&#8203;<br>[![Fedora 安装版 ARM64](https://img.shields.io/badge/RpmPackage-ARM64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.4.5/PDF-Reader-0.4.5-linux-aarch64.rpm) |
+| 系统 | Lite | Pro |
+| :--- | :--- | :--- |
+| Windows | [![Windows 安装版 Lite x64](https://img.shields.io/badge/Lite%20Setup-x64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-setup.exe)&#8203;<br>[![Windows 便携版 Lite x64](https://img.shields.io/badge/Lite%20Portable-x64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-windows-x86_64.zip)&#8203;<br>[![Windows 安装版 Lite ARM64](https://img.shields.io/badge/Lite%20Setup-ARM64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-windows-arm64-setup.exe)&#8203;<br>[![Windows 便携版 Lite ARM64](https://img.shields.io/badge/Lite%20Portable-ARM64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-windows-arm64.zip) | [![Windows 安装版 Pro x64](https://img.shields.io/badge/Pro%20Setup-x64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-setup.exe)&#8203;<br>[![Windows 便携版 Pro x64](https://img.shields.io/badge/Pro%20Portable-x64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-windows-x86_64.zip)&#8203;<br>[![Windows 安装版 Pro ARM64](https://img.shields.io/badge/Pro%20Setup-ARM64-2d7d9a.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-windows-arm64-setup.exe)&#8203;<br>[![Windows 便携版 Pro ARM64](https://img.shields.io/badge/Pro%20Portable-ARM64-67b7d1.svg?logo=windows)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-windows-arm64.zip) |
+| macOS | [![macOS 14+ 安装版 Lite Apple Silicon](https://img.shields.io/badge/Lite%20DMG-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-macos-arm64.dmg)&#8203;<br>[![macOS 14+ 便携版 Lite Apple Silicon](https://img.shields.io/badge/Lite%20ZIP-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-macos-arm64.zip)&#8203;<br>[![macOS 14+ 安装版 Lite Intel x64](https://img.shields.io/badge/Lite%20DMG-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-macos-x86_64.dmg)&#8203;<br>[![macOS 14+ 便携版 Lite Intel x64](https://img.shields.io/badge/Lite%20ZIP-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-macos-x86_64.zip) | [![macOS 14+ 安装版 Pro Apple Silicon](https://img.shields.io/badge/Pro%20DMG-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-macos-arm64.dmg)&#8203;<br>[![macOS 14+ 便携版 Pro Apple Silicon](https://img.shields.io/badge/Pro%20ZIP-Apple%20Silicon-111111.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-macos-arm64.zip)&#8203;<br>[![macOS 14+ 安装版 Pro Intel x64](https://img.shields.io/badge/Pro%20DMG-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-macos-x86_64.dmg)&#8203;<br>[![macOS 14+ 便携版 Pro Intel x64](https://img.shields.io/badge/Pro%20ZIP-Intel%20x64-00a9e0.svg?logo=apple)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-macos-x86_64.zip) |
+| Linux | [![Linux 便携版 Lite x64](https://img.shields.io/badge/Lite%20AppImage-x64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-x86_64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 Lite x64](https://img.shields.io/badge/Lite%20DebPackage-x64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-amd64.deb)&#8203;<br>[![Fedora 安装版 Lite x64](https://img.shields.io/badge/Lite%20RpmPackage-x64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-x86_64.rpm)&#8203;<br>[![Linux 便携版 Lite ARM64](https://img.shields.io/badge/Lite%20AppImage-ARM64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-aarch64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 Lite ARM64](https://img.shields.io/badge/Lite%20DebPackage-ARM64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-arm64.deb)&#8203;<br>[![Fedora 安装版 Lite ARM64](https://img.shields.io/badge/Lite%20RpmPackage-ARM64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-0.5.0-linux-aarch64.rpm) | [![Linux 便携版 Pro x64](https://img.shields.io/badge/Pro%20AppImage-x64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-x86_64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 Pro x64](https://img.shields.io/badge/Pro%20DebPackage-x64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-amd64.deb)&#8203;<br>[![Fedora 安装版 Pro x64](https://img.shields.io/badge/Pro%20RpmPackage-x64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-x86_64.rpm)&#8203;<br>[![Linux 便携版 Pro ARM64](https://img.shields.io/badge/Pro%20AppImage-ARM64-f84e29.svg?logo=linux)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-aarch64.AppImage)&#8203;<br>[![Ubuntu / Debian 安装版 Pro ARM64](https://img.shields.io/badge/Pro%20DebPackage-ARM64-ff9966.svg?logo=debian)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-arm64.deb)&#8203;<br>[![Fedora 安装版 Pro ARM64](https://img.shields.io/badge/Pro%20RpmPackage-ARM64-f1b42f.svg?logo=redhat)](https://github.com/Hunlongyu/PDF-Reader/releases/download/v0.5.0/PDF-Reader-Pro-0.5.0-linux-aarch64.rpm) |
 
 <!-- /pdf-reader:downloads -->
 
 ### Windows
 
-Intel 和 AMD 处理器选 **x64**，骁龙等 Arm 处理器选 **ARM64**。安装版可设为系统默认 PDF 阅读器。便携版请完整解压到可写目录，保留 `nsh` 和 `licenses` 文件夹，运行 `pdf-reader.exe`。
+Intel 和 AMD 处理器选 **x64**，骁龙等 Arm 处理器选 **ARM64**。安装版可设为系统默认 PDF 阅读器。便携版请完整解压到可写目录，保留随附的文件夹。Lite 运行 `pdf-reader.exe`，Pro 运行 `pdf-reader-pro.exe`。
 
-**x64** 可在「设置 → 关于」开启自动更新。阅读器每天检查一次，验证签名并校验下载包。安装版会在安装前请求确认，便携版自动下载的更新会在正常退出时安装。**ARM64** 请从发布页手动下载对应架构的新版。
+**x64** 正式版可在「设置 → 关于」检查更新或开启自动更新。Lite 和 Pro 分别获取同一版别的更新。开启后每天检查一次，验证签名并校验下载包。安装版会在安装前请求确认，便携版自动下载的更新会在正常退出时安装。切换数据位置不会改变更新方式。**ARM64** 请从发布页手动下载对应架构的新版。
 
 ### macOS 14 及以上
 
 在「关于本机」查看芯片。M 系列选 **Apple Silicon**，Intel 处理器选 **Intel x64**。[查看 Mac 版运行截图](assets/screenshots/macos.png)
 
-打开 DMG，将 `PDF Reader.app` 拖到「应用程序」。要直接运行，下载同架构的 ZIP 并解压。更新时先退出应用，再用新版替换旧版。
+打开 DMG，将 `PDF Reader.app`（Lite）或 `PDF Reader Pro.app`（Pro）拖到「应用程序」。要直接运行，下载同架构的 ZIP 并解压。更新时先退出应用，再用新版替换旧版。
 
 当前 Mac 包采用本地签名，尚未使用 Apple 开发者 ID 签名和公证。首次打开时系统可能阻止运行。请参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
 
@@ -87,5 +136,7 @@ Intel 和 AMD 处理器选 **x64**，骁龙等 Arm 处理器选 **ARM64**。安�
 | Fedora 44 | RPM | 用软件安装器打开，安装后可设为 PDF 默认应用 |
 
 如果系统没有 FUSE，可在下载目录运行 `./文件名.AppImage --appimage-extract-and-run`，把文件名换成实际下载的名称。更新时从发布页下载相同架构的新版。
+
+Pro 的联网功能需要 OpenSSL 3 和系统根证书。保存 API 密钥还需要 `secret-tool` 和可用的 Secret Service。
 
 [构建与发布](docs/release.md) · [反馈问题](https://github.com/Hunlongyu/PDF-Reader/issues/new) · [查看已有反馈](https://github.com/Hunlongyu/PDF-Reader/issues)

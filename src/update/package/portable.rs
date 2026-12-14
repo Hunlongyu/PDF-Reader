@@ -9,11 +9,15 @@ const COMMITTED: &str = "committed";
 // The installer writes Inno's uninstaller next to this executable. An
 // installation elsewhere on the machine says nothing about this copy.
 pub(super) fn detect(root: &Path, cleanup: bool) -> io::Result<bool> {
+    let mut portable = true;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         if name.to_str().is_some_and(uninstaller) {
-            return Ok(false);
+            portable = false;
+            if !cleanup {
+                break;
+            }
         }
         // A running Windows image can stay locked until the previous process
         // exits. Revisit committed backups on launch, even with updates off.
@@ -21,7 +25,7 @@ pub(super) fn detect(root: &Path, cleanup: bool) -> io::Result<bool> {
             let _ = clean_committed(&entry.path());
         }
     }
-    Ok(true)
+    Ok(portable)
 }
 
 fn regular(path: &Path, directory: bool) -> bool {
@@ -31,12 +35,17 @@ fn regular(path: &Path, directory: bool) -> bool {
     })
 }
 
+fn separate_copy(root: &Path) -> bool {
+    // Both editions and the former app share PDFium and NSH filenames.
+    regular(root, true)
+        && ["Glyphly.exe", OTHER_EXE]
+            .iter()
+            .all(|name| matches!(root.join(name).try_exists(), Ok(false)))
+}
+
 pub(super) fn writable(root: &Path) -> bool {
-    if !regular(root, true) || root.join("Glyphly.exe").try_exists().unwrap_or(true) {
-        return false;
-    }
     // Probe the actual destination, not its parent (e.g. a USB drive).
-    tempfile::tempfile_in(root).is_ok()
+    separate_copy(root) && tempfile::tempfile_in(root).is_ok()
 }
 
 fn clean_committed(dir: &Path) -> io::Result<()> {
@@ -95,8 +104,9 @@ pub(super) fn install(
     file: File,
     old: &Package,
     next: &Package,
+    installed: bool,
 ) -> Result<(), Status> {
-    if !regular(root, true) {
+    if !separate_copy(root) {
         return Err(Status::Manual);
     }
     // Separate running binaries from the extracted archive and metadata.
@@ -110,6 +120,11 @@ pub(super) fn install(
     zip.extract(scratch.path()).map_err(|_| Status::Manual)?;
     let source = scratch.path().join(ARCHIVE_ROOT);
     let mut files: Vec<_> = next.files.iter().map(String::as_str).collect();
+    // Installed copies must pass the strict file inventory again next time.
+    // Retire obsolete bundled licenses in the same rollback transaction.
+    if installed {
+        files.extend(old.files.difference(&next.files).map(String::as_str));
+    }
     // Publish the executable last so a new launch sees its matching metadata.
     files.sort_by_key(|name| *name == EXE);
     for name in &files {
@@ -131,7 +146,10 @@ pub(super) fn install(
             };
             rename(target.clone(), backup)?;
         }
-        rename(source.join(name), target)
+        if next.files.contains(name) {
+            rename(source.join(name), target)?;
+        }
+        Ok::<(), io::Error>(())
     });
     if result.is_err() {
         let mut recovered = true;
@@ -146,6 +164,16 @@ pub(super) fn install(
             let _ = scratch.keep();
         }
         return Err(Status::Manual);
+    }
+    if installed {
+        for name in old.files.difference(&next.files) {
+            // Only empty old license directories can be removed.
+            for dir in Path::new(name).ancestors().skip(1) {
+                if !dir.starts_with("licenses") || fs::remove_dir(root.join(dir)).is_err() {
+                    break;
+                }
+            }
+        }
     }
     let marker = binaries.path().join(COMMITTED);
     if binaries.close().is_err() {

@@ -3,6 +3,9 @@
 use super::*;
 use crate::protocol::{Part, PdfError};
 
+#[cfg(feature = "pro")]
+mod context;
+
 #[derive(Clone, Copy)]
 struct Run {
     first: usize,
@@ -254,6 +257,11 @@ impl Span {
 #[derive(Default)]
 pub(super) struct Selection {
     pub(super) token: u64,
+    #[cfg(feature = "pro")]
+    gesture: context::Gesture,
+    // Keep pending requests across selection changes to discard stale replies.
+    #[cfg(feature = "pro")]
+    auto_reads: HashMap<u64, u64>,
     pub(super) page: usize,
     pub(super) rects: Vec<Rect>,
     geometry: Geometry,
@@ -267,6 +275,16 @@ pub(super) struct Selection {
 }
 
 impl SelectionAction {
+    // Word hits and large-page fallbacks already have text in the viewport.
+    // Regular ranges are prepared once on the worker, including page breaks.
+    fn local_payload(self, text: &str) -> Value {
+        if matches!(self, Self::SmartCopy) {
+            Value::String(crate::smart_copy::clean(text))
+        } else {
+            self.payload(text)
+        }
+    }
+
     // A late extraction may not overwrite edits in a newer search field.
     pub(super) fn payload(self, text: &str) -> Value {
         if let Self::Find(id) = self {
@@ -280,7 +298,7 @@ impl SelectionAction {
 
     pub(super) fn event(self) -> &'static str {
         match self {
-            Self::Copy => "copied",
+            Self::Copy | Self::SmartCopy => "copied",
             Self::Search => "searchSelection",
             Self::Find(_) => "findSelection",
         }
@@ -344,6 +362,10 @@ impl Selection {
 
     fn clear(&mut self) {
         self.token += 1;
+        #[cfg(feature = "pro")]
+        {
+            self.gesture = context::Gesture::default();
+        }
         self.points = None;
         self.rects.clear();
         self.range = None;
@@ -417,7 +439,10 @@ impl Reader {
 
     pub(super) fn select_to(&mut self, from: Point, pos: Point) -> bool {
         let Some(l) = &self.layout else { return false };
-        let at = (pos.0 - self.rail(), pos.1.clamp(0., l.view.1));
+        let at = (
+            (pos.0 - self.rail()).clamp(0., l.view.0),
+            pos.1.clamp(0., l.view.1),
+        );
         let page = l.page_at(l.y + f64::from(at.1));
         let to = l.at(page, at);
         let old = self.selection.range;
@@ -615,7 +640,7 @@ impl Reader {
             return;
         }
         if let Some(text) = &s.word {
-            self.cx.emit(action.event(), action.payload(text));
+            self.cx.emit(action.event(), action.local_payload(text));
             return;
         }
         if let Some(span) = &s.span {
@@ -653,7 +678,7 @@ impl Reader {
                     s.when_ready = Some(action)
                 }
                 Geometry::Large { text, .. } if !text.is_empty() => {
-                    self.cx.emit(action.event(), action.payload(text))
+                    self.cx.emit(action.event(), action.local_payload(text))
                 }
                 _ => {}
             }
@@ -738,6 +763,22 @@ mod tests {
         assert!(!selection.hit(3, (0.4, 0.26)));
         selection.clear();
         assert!(!selection.hit(3, (0.4, 0.22)));
+    }
+
+    #[test]
+    fn smart_copy_only_changes_the_requested_clipboard_text() {
+        let raw = "跨页的中\r\n文内容";
+        assert_eq!(SelectionAction::SmartCopy.event(), "copied");
+        assert_eq!(
+            SelectionAction::SmartCopy.local_payload(raw),
+            json!("跨页的中文内容")
+        );
+        assert_eq!(SelectionAction::Copy.local_payload(raw), json!(raw));
+        assert_eq!(SelectionAction::Search.local_payload(raw), json!(raw));
+        assert_eq!(
+            SelectionAction::Find(9).local_payload(raw),
+            json!([9, "跨页的中 文内容"])
+        );
     }
 
     #[test]

@@ -116,6 +116,42 @@ impl Watch {
         self.loaded.is_some() && self.loaded == Stamp::read(&self.path)
     }
 
+    /// Called after PDFium opens the document. Don't associate a session with
+    /// a file that changed between the initial watch and the completed open.
+    #[cfg(feature = "pro")]
+    pub(super) fn revision(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let stamp = self.loaded?;
+        let path = self.path.canonicalize().ok()?;
+        if stamp.file == 0 || stamp.bytes == 0 || Stamp::read(&path)? != stamp {
+            return None;
+        }
+        #[cfg(windows)]
+        let path = path.as_os_str().to_ascii_lowercase();
+        let mut hash = Sha256::new();
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(stamp.volume.to_le_bytes());
+        hash.update(stamp.file.to_le_bytes());
+        hash.update(stamp.bytes.to_le_bytes());
+        #[cfg(windows)]
+        {
+            if stamp.written == 0 {
+                return None;
+            }
+            hash.update(stamp.written.to_le_bytes());
+        }
+        #[cfg(unix)]
+        {
+            let nanos = match stamp.written.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            hash.update(nanos.to_le_bytes());
+        }
+        Some(hash.finalize().into())
+    }
+
     pub(super) fn retry(&mut self) {
         // A writer can keep the file locked even after the metadata settles.
         // Back off on a permanently unreadable file and reset on the next edit.
@@ -152,6 +188,13 @@ mod tests {
         assert!(watch.changed(watch.due));
         assert!(!watch.changed(watch.due));
 
+        #[cfg(feature = "pro")]
+        let original = watch.revision().unwrap();
+        #[cfg(feature = "pro")]
+        assert_eq!(
+            Watch::new(dir.join("./阅读.pdf")).revision(),
+            Some(original)
+        );
         let second = dir.join("replacement.pdf");
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&second, b"replaced").unwrap();
@@ -163,6 +206,12 @@ mod tests {
             .unwrap();
         fs::rename(&second, &path).unwrap();
         assert!(!watch.still_current());
+        #[cfg(feature = "pro")]
+        {
+            assert_eq!(watch.revision(), None);
+            let replacement = Watch::new(path.clone()).revision().unwrap();
+            assert_ne!(replacement, original);
+        }
         assert!(!watch.changed(watch.due));
         assert!(watch.changed(watch.due));
 

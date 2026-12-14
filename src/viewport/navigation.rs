@@ -133,7 +133,7 @@ fn chapters_at(x: f32, rail: f32) -> bool {
 
 impl Reader {
     pub(super) fn list_top(&self) -> f32 {
-        if self.sidebar.chapters && !self.results_open {
+        if self.sidebar.chapters {
             HEAD + FILTER_HEIGHT
         } else {
             HEAD
@@ -146,31 +146,17 @@ impl Reader {
         self.rail_row = 0.;
     }
 
-    pub(super) fn results(&mut self, open: bool) {
-        if self.results_open != open {
-            self.results_open = open;
-            self.reset_rail();
-        }
-    }
-
     pub(super) fn rail_click(&mut self, x: f32, y: f32) {
         if y < HEAD {
-            if !self.results_open {
-                self.sidebar.chapters = chapters_at(x, self.rail());
-                self.reset_rail();
-            }
+            self.sidebar.chapters = chapters_at(x, self.rail());
+            self.reset_rail();
             return;
         }
         if y < self.list_top() {
             return;
         }
         let i = ((y - self.list_top() + self.rail_scroll) / self.row_height()) as usize;
-        if self.results_open {
-            if let Some(hit) = self.search.order().hit(i) {
-                self.search.index = hit;
-                self.show_hit(0);
-            }
-        } else if self.sidebar.chapters {
+        if self.sidebar.chapters {
             if let Some(&index) = self.outline.visible.get(i) {
                 let page = self.outline.rows[index].0;
                 if !self.outline.filtering()

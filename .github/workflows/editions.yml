@@ -1,0 +1,49 @@
+name: Lite and Pro
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify download links for both Windows editions
+        run: python -B scripts/test_release_table.py
+      - name: Check dependencies, test and compare unsigned release binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolchain = '1.100.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $toolchain --profile minimal --no-self-update
+          rustup override set $toolchain
+
+          . ./scripts/release-common.ps1
+          $sizes = @{}
+          foreach ($edition in 'Lite', 'Pro') {
+            ./scripts/check-nsh.ps1 -Edition $edition
+            $product = Get-ReaderProduct $edition
+            $flags = @('--profile', $product.Profile) + $product.Features
+            cargo test --locked --bin pdf-reader @flags
+            cargo build --locked --bin pdf-reader @flags
+            $exe = Get-Item -LiteralPath "target/$($product.Profile)/pdf-reader.exe"
+            Assert-ReaderMachine $exe.FullName x64
+            Assert-ReaderProduct $exe.FullName $product
+            $sizes[$edition] = $exe.Length
+          }
+
+          $delta = $sizes.Pro - $sizes.Lite
+          @(
+            '| Windows x64 | EXE bytes |'
+            '| --- | ---: |'
+            "| Lite | $($sizes.Lite) |"
+            "| Pro | $($sizes.Pro) |"
+            "| Pro minus Lite | $delta |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

@@ -15,7 +15,8 @@ param(
     [string] $BaseUrl,
     [string] $SigningKeyFile,
     [ValidateSet('All', 'Prepare', 'Verify')]
-    [string] $SigningPhase = 'All'
+    [string] $SigningPhase = 'All',
+    [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\release-common.ps1"
@@ -30,13 +31,19 @@ if ($Versioned) {
     # Keep an existing reader session alive while staging a newer build.
     $releaseDir = Join-Path $releaseDir $version
 }
-$out = if ($arm) { Join-Path $releaseDir 'PDF-Reader-arm64' } else { Join-Path $releaseDir 'PDF-Reader' }
-$app = [ordered]@{ id = 'org.hunlongyu.leafreader'; version = $version; name = 'PDF Reader' }
+$product = Get-ReaderProduct $Edition
+$folder = $product.Folder
+$manifest = $product.Manifest
+$out = if ($arm) { Join-Path $releaseDir "$folder-arm64" } else { Join-Path $releaseDir $folder }
+$app = [ordered]@{ id = $product.Id; version = $version; name = $product.Name }
+$builtExe = Join-Path $root "target\$($product.Profile)\pdf-reader.exe"
+$stagedExe = Join-Path $out $product.Exe
 
 if ($arm -and ($GitHub -or $UpdateUrl -or $PublicKey -or $SigningKeyFile -or $BaseUrl -or $SigningPhase -ne 'All')) {
     throw 'Windows ARM64 is manual-download only. Use -DownloadPage without an update feed.'
 }
 if ($GitHub -and $UpdateUrl) { throw 'Choose GitHub or UpdateUrl, not both.' }
+if ($Edition -eq 'Pro' -and $GitHub -and !$PublicKey) { throw 'Pro GitHub updates require PublicKey.' }
 if (!$GitHub -and !$UpdateUrl -and ($PublicKey -or $BaseUrl)) { throw 'PublicKey and BaseUrl need an update source.' }
 if ($UpdateUrl -and (!$PublicKey -or !$DownloadPage)) { throw 'UpdateUrl requires PublicKey and DownloadPage.' }
 if ($SigningPhase -ne 'All' -and ($SigningKeyFile -or !$PublicKey -or !$Test -or !$Installer)) {
@@ -61,18 +68,17 @@ if ($PublicKey) {
     }
 }
 # Validate the archive location before compiling, even on an unpackaged build.
-$null = Get-ReaderAssetUrl $GitHub $BaseUrl $version
+$null = Get-ReaderAssetUrl $GitHub $BaseUrl $version -Edition $Edition
 if ($GitHub -and !$DownloadPage) { $DownloadPage = "https://github.com/$GitHub/releases/latest" }
 if ($DownloadPage) { $DownloadPage = Get-ReaderHttpsUrl $DownloadPage 'DownloadPage' }
 $config = $null
 if ($GitHub -or $UpdateUrl) {
     $source = [ordered]@{} + $app
-    if ($GitHub) { $source.github = $GitHub }
+    if ($GitHub -and $Edition -eq 'Lite') { $source.github = $GitHub }
     else {
-        $source.url = Get-ReaderHttpsUrl $UpdateUrl 'UpdateUrl'
-        if (!$source.url.EndsWith('/latest.json', [StringComparison]::Ordinal)) {
-            throw 'UpdateUrl must point to /latest.json.'
-        }
+        # NSH's github shorthand always selects Lite's latest.json.
+        if ($GitHub) { $UpdateUrl = "https://github.com/$GitHub/releases/latest/download/$manifest" }
+        $source.url = Get-ReaderFeedUrl $UpdateUrl -Edition $Edition
     }
     if ($PublicKey) { $source.publicKey = $PublicKey }
     $config = $source | ConvertTo-Json -Compress
@@ -87,12 +93,22 @@ function Invoke-ReaderCargo {
 function Test-ReaderDistribution {
     # Verify the real Windows payload against the same parser,
     # trust key and staging code used by the installed reader.
+    foreach ($file in $manifest, "$manifest.sig") {
+        if (!(Test-Path -LiteralPath (Join-Path $releaseDir $file) -PathType Leaf)) {
+            throw "Missing $Edition update file: $file"
+        }
+    }
     $previousTestRelease = $env:LEAF_TEST_RELEASE
     try {
         $env:LEAF_TEST_RELEASE = $releaseDir
-        Invoke-ReaderCargo -Arguments (@('test') + $flags + @(
-            '--bin', 'pdf-reader', '--', '--exact',
-            'update::package::tests::signed_distribution_is_installable', '--nocapture'))
+        $testName = 'update::package::tests::signed_distribution_is_installable'
+        $testCommand = @('test') + $flags + @('--bin', 'pdf-reader', '--', '--exact', $testName, '--include-ignored')
+        # A libtest filter matching zero tests still exits successfully.
+        $listed = @(Invoke-ReaderCargo -Arguments ($testCommand + '--list'))
+        if ($listed -cnotcontains "$($testName): test") {
+            throw "Missing $Edition signed distribution test: $testName"
+        }
+        Invoke-ReaderCargo -Arguments ($testCommand + '--nocapture')
     } finally {
         $env:LEAF_TEST_RELEASE = $previousTestRelease
     }
@@ -124,7 +140,10 @@ try {
     # option_env! reads these at compile time. Never inherit a previous build's site.
     $env:LEAF_UPDATE_CONFIG = $config
     $env:LEAF_DOWNLOAD_PAGE = if ($DownloadPage) { $DownloadPage } else { $null }
-    $flags = @('--release','--locked')
+    # A separate profile also keeps the final binaries independent with shared-target Cargo.
+    $flags = @('--locked') + $product.Features
+    if ($Edition -eq 'Pro') { $flags += @('--profile', $product.Profile) }
+    else { $flags += '--release' }
     # huacnlee/cargo manages its own shared target and places final binaries
     # under the project target folder. Upstream Cargo respects --target-dir.
     if ((& cargo --version) -notmatch 'huacnlee/cargo') {
@@ -136,15 +155,25 @@ try {
         return
     }
     if ($Test) {
-        & "$PSScriptRoot\check-nsh.ps1" -Offline:$Offline -Architecture $Architecture
+        & "$PSScriptRoot\check-nsh.ps1" -Offline:$Offline -Architecture $Architecture -Edition $Edition
         & $Python -B "$PSScriptRoot\make-sample.py"
         if ($LASTEXITCODE -ne 0) { throw 'PDF fixture generation failed.' }
-        Invoke-ReaderCargo -Arguments (@('test') + $flags + @('--','--include-ignored'))
+        $testFlags = @('--', '--include-ignored')
+        if ($Edition -eq 'Pro') {
+            # Only these opt-in tests require a download or external OCR model files.
+            $testFlags += @(
+                '--skip', 'download_and_load_official_models',
+                '--skip', 'mixed_document_ocr_search_previews_and_translation_source',
+                '--skip', 'switching_offline_models_drops_old_geometry_and_recognizes_again'
+            )
+        }
+        Invoke-ReaderCargo -Arguments (@('test') + $flags + $testFlags)
     }
-    Invoke-ReaderCargo -Arguments (@('build') + $flags)
-    Assert-ReaderMachine "$root\target\release\pdf-reader.exe" $Architecture
+    Invoke-ReaderCargo -Arguments (@('build', '--bin', 'pdf-reader') + $flags)
+    Assert-ReaderMachine $builtExe $Architecture
+    Assert-ReaderProduct $builtExe $product $version
     New-Item -ItemType Directory -Path "$out\nsh" -Force | Out-Null
-    Copy-Item -LiteralPath "$root\target\release\pdf-reader.exe" -Destination "$out\pdf-reader.exe" -Force
+    Copy-Item -LiteralPath $builtExe -Destination $stagedExe -Force
     Copy-Item -LiteralPath "$runtime\pdfium.dll" -Destination $out -Force
     Copy-Item -LiteralPath "$runtime\licenses" -Destination $out -Recurse -Force
     $utf8 = [Text.UTF8Encoding]::new($false)
@@ -155,15 +184,15 @@ try {
     } elseif (Test-Path -LiteralPath $updaterPath -PathType Leaf) {
         Remove-Item -LiteralPath $updaterPath
     }
-    $app.files = @(Get-ReaderPackageFiles -WithUpdater:([bool] $config) -Architecture $Architecture)
+    $app.files = @(Get-ReaderPackageFiles -WithUpdater:([bool] $config) -Architecture $Architecture -Edition $Edition)
     [IO.File]::WriteAllText("$out\nsh\app.json", ($app | ConvertTo-Json -Compress), $utf8)
     if ($Zip -or $Installer) {
         & "$PSScriptRoot\release.ps1" -PackageDir $out -OutputDir $releaseDir -Version $version `
-            -GitHub $GitHub -BaseUrl $BaseUrl -Installer:$Installer -Architecture $Architecture
+            -GitHub $GitHub -BaseUrl $BaseUrl -Installer:$Installer -Architecture $Architecture -Edition $Edition
         if ($SigningKeyFile) {
             Invoke-ReaderCargo -Arguments (@('run') + $flags +
                 @('--example', 'sign-update', '--', $releaseDir, $SigningKeyFile))
-            if (!(Test-Path -LiteralPath "$releaseDir\latest.json.sig" -PathType Leaf)) {
+            if (!(Test-Path -LiteralPath "$releaseDir\$manifest.sig" -PathType Leaf)) {
                 throw 'Missing NSH update signature.'
             }
             if ($Test) {
@@ -171,16 +200,17 @@ try {
             }
         } elseif ($SigningPhase -eq 'Prepare') {
             Invoke-ReaderCargo -Arguments (@('build') + $flags + @('--example', 'sign-update'))
+            Assert-ReaderMachine "$root\target\$($product.Profile)\examples\sign-update.exe" $Architecture
         } elseif ($PublicKey) {
-            Write-Warning 'Sign latest.json before distributing this update. Use -SigningKeyFile or the sign-update example.'
+            Write-Warning "Sign $manifest before distributing this update. Use -SigningKeyFile or the sign-update example."
         }
         if ($Zip) {
             $platform = if ($arm) { 'windows-arm64' } else { 'windows-x86_64' }
-            Copy-Item -LiteralPath "$releaseDir\PDF-Reader-$version-$platform.zip" `
-                -Destination "$root\dist\PDF-Reader-win-$Architecture.zip" -Force
+            Copy-Item -LiteralPath "$releaseDir\$folder-$version-$platform.zip" `
+                -Destination "$root\dist\$folder-win-$Architecture.zip" -Force
         }
     }
-    Write-Output "Ready: $out\pdf-reader.exe"
+    Write-Output "Ready: $stagedExe"
 } finally {
     $env:LEAF_UPDATE_CONFIG = $previousConfig
     $env:LEAF_DOWNLOAD_PAGE = $previousPage

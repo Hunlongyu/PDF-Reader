@@ -2,35 +2,63 @@
 
 Windows、macOS 和 Linux 共用 `Cargo.toml` 的版本号。三套 GitHub Actions 工作流分别构建，在同一个 Release 草稿中汇合。换电脑后只需有仓库发布权限，无需将 Windows 更新签名私钥复制到新电脑。
 
+## 本地构建 Lite 和 Pro
+
+默认构建为 Lite，保留已有的 PDF Reader 名称、应用 ID、配置和更新通道。Pro 的 Cargo 功能为 `pro`，独立使用 `PDF Reader Pro` 和 `org.hunlongyu.leafreader.pro`。两个版本可以同时运行。两版共享阅读和搜索功能。Pro 独立编译 [AI 对话、翻译与 OCR](pro.md)。Windows x64 正式版各自使用独立的签名更新清单。
+
+| 版本 | Cargo 编译和测试 | 原生构建目录 |
+| --- | --- | --- |
+| Lite | `cargo build --locked --release --no-default-features` | `target/release/` |
+| Pro | `cargo build --locked --profile release-pro --no-default-features --features pro` | `target/release-pro/` |
+
+将命令中的 `build` 换成 `test` 可按同一配置运行测试。指定 `--target` 时，构建目录位于对应目标三元组下。两次构建的 Cargo 目标均为 `pdf-reader`，打包时 Pro 程序改名为 `pdf-reader-pro`。直接使用 Cargo 只编译程序，打包脚本负责加入 PDFium 和许可文件。
+
+在 Windows 上分别执行以下命令生成本地 x64 安装程序与便携包。需要 Visual Studio C++ 工具、Inno Setup 6，以及用于生成测试样本的 Python、pypdfium2、ReportLab 和 Pillow。
+
+```powershell
+./scripts/build.ps1 -Edition Lite -Test -Versioned -Zip -Installer
+./scripts/build.ps1 -Edition Pro  -Test -Versioned -Zip -Installer
+```
+
+两版均输出至 `dist/X.Y.Z/`，Pro 使用独立的 `PDF-Reader-Pro` 前缀。以上命令生成的本地包没有配置更新源。Windows x64 默认 Debug 程序可在「设置 → 关于」手动检查并验证官方清单，发现新版本后可前往发布页，程序不会自动下载或替换自身。独立的 `editions.yml` 工作流在拉取请求或手动触发时验证 Windows x64 两版依赖、测试、程序身份和体积，不上传安装包。
+
+macOS 与 Linux 分别按下文准备 PDFium 和平台工具。执行 `bash scripts/package-macos.sh --pro` 或 `bash scripts/package-linux.sh --pro` 可构建并打包 Pro，输出到 `dist/X.Y.Z/pro/`。省略 `--pro` 时构建 Lite。Ubuntu 24.04 构建 Pro 还需要 `pkg-config` 和 `libssl-dev`。Pro AppImage 运行时使用宿主的 OpenSSL 3、根证书及 `/usr/bin/secret-tool`，需有可用的 Secret Service。
+
 ## 发布前验证
 
 1. 更新 `Cargo.toml`、`Cargo.lock`、README 下载链接和版本徽章。运行 `cargo fmt --all --check`，将改动合入 `main`。
-2. 在 [Windows 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/windows.yml) 选择 `main`，点击 Run workflow。x64 与 ARM64 分别在原生环境测试并生成安装版和便携版。x64 签名后调用客户端更新程序验证并试装，ARM64 检查安装目录和便携包内的程序及 PDFium 架构，并打开测试 PDF。
-3. 在 [macOS 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/macos.yml) 验证同一提交。在 Apple 芯片和 Intel Mac 上分别运行原生测试，从解压的 ZIP 和挂载的 DMG 分别打开 PDF。
-4. 在 [Linux 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml) 验证同一提交。两个架构都在 Ubuntu 24.04 上运行测试，检查三种包的首屏渲染、滚轮缩放和窗口复用。AppImage 在无 FUSE 模式下启动，DEB 和 RPM 还会分别在 Debian 13 和 Fedora 44 容器中安装并打开两份 PDF。手动运行后，可从 `linux-ui-x86_64` 和 `linux-ui-aarch64` 下载中文样稿的阅读和查找截图。
+2. 在 [Windows 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/windows.yml) 选择 `main`，点击 Run workflow。Lite 和 Pro 各有 x64 与 ARM64 两个任务。每个任务都在原生环境检查安装版和便携版的程序身份、架构、PDFium 和更新配置，并打开测试 PDF。两个 x64 任务各自签名后，使用客户端更新程序验证并试装对应的 ZIP。ARM64 保留发布页手动更新。Pro 测试跳过需要在线下载或额外模型文件的三项 OCR 用例。
+3. 在 [macOS 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/macos.yml) 验证同一提交。在 Apple 芯片和 Intel Mac 上分别运行 Lite 和 Pro 原生测试，从解压的 ZIP 和挂载的 DMG 分别打开 PDF。
+4. 在 [Linux 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml) 验证同一提交。两个架构都在 Ubuntu 24.04 上运行两版测试，检查三种包的首屏渲染、滚轮缩放和窗口复用。AppImage 在无 FUSE 模式下启动，DEB 和 RPM 还会分别在 Debian 13 和 Fedora 44 容器中安装并打开两份 PDF。手动运行后，可从 `linux-ui-架构` 和 `linux-ui-pro-架构` 下载中文样稿的阅读和查找截图。
 
 手动运行只生成 Actions 构建产物，不改动 GitHub Release。
 
 ## 正式发布
 
 1. 在 `main` 上已验证的提交创建与版本号相符的新标签，使用 `git push origin vX.Y.Z` 推送标签。Windows 仅对已合入 `main` 的提交签名。
-2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的版本说明。工作流不会覆盖同名文件。公开前检查下表的 14 个包，以及 `latest.json` 和 `latest.json.sig` 两个更新文件。
+2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的版本说明。工作流不会覆盖同名文件。公开前检查下表的 28 个包，以及两个 Windows x64 更新清单和各自的签名，共 32 个附件。
 
    | 系统 | 架构 | 每个架构的格式 | 包数 |
    | --- | --- | --- | --- |
-   | Windows | x64、ARM64 | EXE、ZIP | 4 |
-   | macOS | Apple Silicon、Intel x64 | DMG、ZIP | 4 |
-   | Linux | x64、ARM64 | AppImage、DEB、RPM | 6 |
+   | Windows Lite | x64、ARM64 | EXE、ZIP | 4 |
+   | Windows Pro | x64、ARM64 | EXE、ZIP | 4 |
+   | macOS Lite 和 Pro | Apple Silicon、Intel x64 | 每版 DMG、ZIP | 8 |
+   | Linux Lite 和 Pro | x64、ARM64 | 每版 AppImage、DEB、RPM | 12 |
 
-3. 补充版本说明，核对 README 与草稿中的下载表。逐个校验附件的 SHA-256，发布说明中省略校验值列表。将草稿公开为 Latest，检查下载链接，确认 `releases/latest/download/latest.json` 指向本次 Windows x64 便携包。Windows ARM64、Mac 和 Linux 用户从发布页手动更新。
+3. 补充版本说明，核对 README 与草稿中的下载表。逐个校验附件的 SHA-256，发布说明中省略校验值列表。将草稿公开为 Latest，检查下载链接，确认 `releases/latest/download/` 下两组清单和签名均可访问。每份清单应指向本次标签下同一版别的 x64 ZIP。Windows ARM64、Mac 和 Linux 用户从发布页手动更新。
 
 ## Windows 更新签名
 
-[仓库 Actions Secrets](https://github.com/Hunlongyu/PDF-Reader/settings/secrets/actions) 中的 `NSH_SIGNING_KEY` 保存 NSH 使用的 Base64 编码 Ed25519 种子，仅在 Windows 签名步骤中传给编译好的签名工具。公钥固定在 `scripts/build-official.ps1`，供客户端验证。该签名用于更新清单，与 Windows 安装程序的 Authenticode 签名及 Apple 签名无关。
+| Windows x64 | 清单 | 签名 | 更新包 |
+| --- | --- | --- | --- |
+| Lite | `latest.json` | `latest.json.sig` | `PDF-Reader-X.Y.Z-windows-x86_64.zip` |
+| Pro | `latest-pro.json` | `latest-pro.json.sig` | `PDF-Reader-Pro-X.Y.Z-windows-x86_64.zip` |
+
+两版沿用[仓库 Actions Secrets](https://github.com/Hunlongyu/PDF-Reader/settings/secrets/actions) 中的 `NSH_SIGNING_KEY`，仅在各自的签名步骤中将 Base64 编码的 Ed25519 种子传给预先编译的签名工具。公钥固定在 `assets/windows-update.pub`，由正式构建脚本和 Debug 查询共用。客户端还会核对应用 ID、平台、版本、包哈希、目录及程序名。该签名用于更新清单，与 Windows 安装程序的 Authenticode 签名及 Apple 签名无关。
 
 保留独立的离线私钥备份。GitHub 不提供私钥回读。需要恢复时，在可信电脑上将原始密钥文件通过标准输入传给 `gh secret set NSH_SIGNING_KEY --repo Hunlongyu/PDF-Reader`。不要将密钥写入普通 Variables、日志或版本库。旧版客户端信任原公钥，不能直接改用新密钥。
 
-如需本地构建，在具备 Visual Studio C++ 工具、Inno Setup 6 和 Python 依赖的 Windows x64 上运行 `./scripts/build-official.ps1 -SigningKeyFile <仓库外的密钥文件>`。
+如需本地构建，在具备 Visual Studio C++ 工具、Inno Setup 6 和 Python 依赖的 Windows x64 上运行 `./scripts/build-official.ps1 -Edition Pro -SigningKeyFile <仓库外的密钥文件>`。构建 Lite 时将 `Pro` 改为 `Lite`。两版的签名文件和更新源必须与表中的文件名对应。
 
 ## 在 Mac 本地构建
 

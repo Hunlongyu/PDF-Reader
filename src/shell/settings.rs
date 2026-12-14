@@ -26,10 +26,14 @@ const THEMES: [(Appearance, &str, &str); 3] = [
 const RAIL: AdaptiveColor = AdaptiveColor::rgb(0xf5f6fa, 0x1e2128);
 const MUTED: AdaptiveColor = AdaptiveColor::rgb(0x626b7d, 0xaab1c0);
 const OFF: AdaptiveColor = AdaptiveColor::rgb(0xc1c6d0, 0x535967);
-pub(super) const PANEL_HEIGHT: f32 = 460.;
+const PANEL_WIDTH: f32 = 800.;
+// Leave room for the additional Pro toolbar switches.
+pub(super) const PANEL_HEIGHT: f32 = if cfg!(feature = "pro") { 692. } else { 528. };
+// Keep regular row spacing whenever the navigation and controls still fit.
+const COMPACT_HEIGHT: f32 = 460.;
 
 fn compact() -> bool {
-    popup::available_height() < PANEL_HEIGHT
+    popup::available_height() < COMPACT_HEIGHT
 }
 
 fn row_height() -> Points {
@@ -39,6 +43,7 @@ fn row_height() -> Points {
 #[derive(Clone, Copy)]
 pub(super) struct Preferences {
     pub toolbar: Signal<toolbar::Profile>,
+    storage: storage_mode::Choice,
     pub zoom: Signal<&'static str>,
     pub chapters: Signal<bool>,
     pub wheel_zoom: Signal<bool>,
@@ -66,6 +71,7 @@ impl Preferences {
         };
         Self {
             toolbar: signal(toolbar::Profile::load()),
+            storage: storage_mode::Choice::new(),
             zoom: signal(zoom_key(Storage::get_item(ZOOM_KEY).as_deref())),
             chapters: enabled(CHAPTERS_KEY, crate::viewport::DEFAULT_CHAPTERS),
             wheel_zoom: enabled(WHEEL_KEY, false),
@@ -82,6 +88,14 @@ enum Page {
     General,
     Reading,
     Toolbar,
+    #[cfg(feature = "pro")]
+    Ai,
+    #[cfg(feature = "pro")]
+    Translation,
+    #[cfg(feature = "pro")]
+    Ocr,
+    #[cfg(feature = "pro")]
+    Proxy,
     Privacy,
     Shortcuts,
     About,
@@ -93,6 +107,14 @@ impl Page {
             Self::General => "settings.general",
             Self::Reading => "settings.reading",
             Self::Toolbar => "settings.toolbar",
+            #[cfg(feature = "pro")]
+            Self::Ai => "pro.settings",
+            #[cfg(feature = "pro")]
+            Self::Translation => "pro.translate",
+            #[cfg(feature = "pro")]
+            Self::Ocr => "pro.ocr.title",
+            #[cfg(feature = "pro")]
+            Self::Proxy => "pro.proxy.title",
             Self::Privacy => "settings.privacy",
             Self::Shortcuts => "settings.shortcuts",
             Self::About => "settings.about",
@@ -103,6 +125,14 @@ impl Page {
             Self::General => general(ui),
             Self::Reading => reading(ui),
             Self::Toolbar => toolbar_settings(ui.preferences.toolbar),
+            #[cfg(feature = "pro")]
+            Self::Ai => pro::ai_settings(ui),
+            #[cfg(feature = "pro")]
+            Self::Translation => pro::translation_settings(ui),
+            #[cfg(feature = "pro")]
+            Self::Ocr => pro::ocr_settings(ui),
+            #[cfg(feature = "pro")]
+            Self::Proxy => pro::proxy_settings(ui),
             Self::Privacy => privacy(ui),
             Self::Shortcuts => shortcuts(),
             Self::About => about(ui.update),
@@ -119,7 +149,15 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
     let color = move || if selected() { ACCENT } else { INK };
     row()
         .flex_none()
-        .h(|| px(if compact() { 36. } else { 41. }))
+        .h(|| {
+            px(if cfg!(feature = "pro") {
+                ((popup::available_height() - popup::HEADER_HEIGHT - 56.) / 10.).clamp(24., 41.)
+            } else if compact() {
+                36.
+            } else {
+                41.
+            })
+        })
         .px(|| px(if narrow() { 9. } else { 13. }))
         .gap(|| px(if narrow() { 8. } else { 11. }))
         .rounded(px(CONTROL_RADIUS))
@@ -140,14 +178,24 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
         })
         .child(icon(glyph, 18., color))
         .child(
-            text(move || target.title())
-                .text_size(px(HEADING))
-                .text_color(color),
+            text(move || {
+                #[cfg(feature = "pro")]
+                if target == Page::Ai {
+                    return t!("pro.tools");
+                }
+                #[cfg(feature = "pro")]
+                if target == Page::Ocr && i18n::display_locale().language() != "zh" {
+                    return t!("pro.ocr.short");
+                }
+                target.title()
+            })
+            .text_size(px(HEADING))
+            .text_color(color),
         )
 }
 
 fn rail(current: Signal<Page>, update: Updater) -> View {
-    view()
+    let rail = view()
         .flex_none()
         .w(|| px(if narrow() { 138. } else { 164. }))
         .bg(RAIL)
@@ -164,8 +212,14 @@ fn rail(current: Signal<Page>, update: Updater) -> View {
         )
         .child(nav_item(current, Page::General, Icon::Settings))
         .child(nav_item(current, Page::Reading, Icon::Document))
-        .child(nav_item(current, Page::Toolbar, Icon::Results))
-        .child(nav_item(current, Page::Privacy, Icon::Shield))
+        .child(nav_item(current, Page::Toolbar, Icon::Results));
+    #[cfg(feature = "pro")]
+    let rail = rail
+        .child(nav_item(current, Page::Ai, Icon::Sparkles))
+        .child(nav_item(current, Page::Translation, Icon::Translate))
+        .child(nav_item(current, Page::Ocr, Icon::Ocr))
+        .child(nav_item(current, Page::Proxy, Icon::Proxy));
+    rail.child(nav_item(current, Page::Privacy, Icon::Shield))
         .child(nav_item(current, Page::Shortcuts, Icon::Keyboard))
         .child(view().flex_1())
         .child(nav_item(current, Page::About, Icon::Info).child(when(
@@ -175,12 +229,20 @@ fn rail(current: Signal<Page>, update: Updater) -> View {
 }
 
 pub(super) fn dialog(ui: Ui) -> Dialog {
-    let page = signal(Page::General);
+    let first = Page::General;
+    #[cfg(feature = "pro")]
+    let first = match ui.pro.settings_requested.replace(None) {
+        Some(panel::Tab::Chat) => Page::Ai,
+        Some(panel::Tab::Translate) => Page::Translation,
+        Some(panel::Tab::Ocr) => Page::Ocr,
+        _ => first,
+    };
+    let page = signal(first);
     let close = move || ui.settings.set(false);
     let margin = || px(if narrow() { 16. } else { 24. });
     let panel = popup::surface()
         .flex_row()
-        .max_w(px(704.))
+        .max_w(px(PANEL_WIDTH))
         .child(rail(page, ui.update))
         .child(
             view()
@@ -250,7 +312,7 @@ fn switch(
     })
 }
 
-fn switch_with(
+pub(super) fn switch_with(
     title: &'static str,
     detail: &'static str,
     value: Signal<bool>,
@@ -293,31 +355,40 @@ fn thumb(enabled: impl Fn() -> bool + Copy + 'static) -> View {
 
 fn tool_row(current: Signal<toolbar::Profile>, i: usize, tool: toolbar::Tool) -> View {
     let (glyph, label) = tool.label();
-    let enabled = move || current.with(|p| p.0[i].1);
-    let toggle = row()
+    let control = row()
         .flex_1()
         .h_full()
         .gap(px(9.))
         .pr(px(9.))
-        .role(AccessibilityRole::Switch)
-        .label(move || t!(label))
-        .accessibility_state(move || checked(enabled()))
-        .cursor_pointer()
-        .rounded(px(CONTROL_RADIUS))
-        .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
-        .on_press(move || {
-            let mut profile = current.get_untracked();
-            profile.0[i].1 = !profile.0[i].1;
-            profile.set(current);
-        })
         .child(icon(glyph, 18., SUBTLE))
         .child(
             text(move || t!(label))
                 .flex_1()
                 .text_size(px(BODY))
                 .text_color(INK),
+        );
+    let control = if tool.always_visible() {
+        control.child(
+            text(|| t!("settings.toolbar.always_visible"))
+                .text_size(px(CONTROL))
+                .text_color(MUTED),
         )
-        .child(thumb(enabled));
+    } else {
+        let enabled = move || current.with(|p| p.0[i].1);
+        control
+            .role(AccessibilityRole::Switch)
+            .label(move || t!(label))
+            .accessibility_state(move || checked(enabled()))
+            .cursor_pointer()
+            .rounded(px(CONTROL_RADIUS))
+            .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
+            .on_press(move || {
+                let mut profile = current.get_untracked();
+                profile.0[i].1 = !profile.0[i].1;
+                profile.set(current);
+            })
+            .child(thumb(enabled))
+    };
     let shift = move |by: isize, glyph, title: &'static str| {
         popup::icon_button(
             glyph,
@@ -335,7 +406,7 @@ fn tool_row(current: Signal<toolbar::Profile>, i: usize, tool: toolbar::Tool) ->
     row()
         .flex_none()
         .h(px(36.))
-        .child(toggle)
+        .child(control)
         .child(shift(-1, Icon::Up, "settings.toolbar.earlier"))
         .child(shift(1, Icon::Down, "settings.toolbar.later"))
 }
@@ -395,7 +466,7 @@ fn save_choice<T: 'static>(current: Signal<T>, value: T, key: &str, stored: impl
     let _ = Storage::set_item(key, stored);
 }
 
-fn choices<T: Copy + PartialEq + 'static, const N: usize>(
+pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
     title: &'static str,
     current: Signal<T>,
     items: [(T, &'static str); N],
@@ -505,6 +576,7 @@ fn preview(scheme: Appearance) -> View {
 }
 
 fn general(ui: Ui) -> View {
+    let storage = ui.preferences.storage;
     let options = THEMES.map(move |(value, name, key)| {
         let selected = move || ui.scheme.get() == value;
         view()
@@ -604,6 +676,33 @@ fn general(ui: Ui) -> View {
             .disabled(!allowed)
             .disabled_style(|s| s.opacity(0.68))
         }))
+        .child(rule())
+        .child(dynamic(move || {
+            let detail = if storage.busy.get() {
+                "settings.storage.saving"
+            } else if storage.pending() {
+                "settings.storage.restart"
+            } else {
+                "settings.storage.detail"
+            };
+            entry(
+                "settings.storage",
+                detail,
+                choices(
+                    "settings.storage",
+                    storage.selected,
+                    [
+                        #[cfg(windows)]
+                        (false, "settings.storage.appdata"),
+                        #[cfg(unix)]
+                        (false, "settings.storage.system"),
+                        (true, "settings.storage.portable"),
+                    ],
+                    move |portable| storage.choose(ui, portable),
+                )
+                .disabled(storage.busy),
+            )
+        }))
         .child(association())
 }
 
@@ -613,14 +712,20 @@ fn association() -> View {
 }
 
 #[cfg(windows)]
+const DEFAULT_APPS_URL: &str = if cfg!(feature = "pro") {
+    "ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReaderPro"
+} else {
+    "ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReader"
+};
+
+#[cfg(windows)]
 fn association() -> View {
     view().child(rule()).child(entry(
         "settings.association",
         "settings.association.detail",
         update_button("settings.association.open", || {
             spawn(async {
-                if !open_url("ms-settings:defaultapps?registeredAppUser=Hunlongyu.PDFReader").await
-                {
+                if !open_url(DEFAULT_APPS_URL).await {
                     let _ = open_url("ms-settings:defaultapps").await;
                 }
             });
@@ -795,10 +900,14 @@ fn shortcuts() -> View {
         command("settings.shortcuts.close", "W"),
         command("settings.shortcuts.reopen", "Shift + T"),
         command("settings.shortcuts.tabs", "Shift + A"),
+        command("selection.copy", "C"),
+        command("selection.smart_copy", "Shift + C"),
         command("settings.shortcuts.find", "F"),
         command("find.results", "Shift + F"),
         command("settings.shortcuts.page", "L"),
         command("settings.shortcuts.sidebar", "B"),
+        #[cfg(feature = "pro")]
+        command("pro.bookmarks.title", "Shift + B"),
         shortcut("settings.shortcuts.back", || {
             t!("settings.shortcuts.mouse_back")
         }),
@@ -815,6 +924,7 @@ fn shortcuts() -> View {
     ])
 }
 
+#[cfg(any(windows, not(feature = "pro")))]
 fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
     popup::command(title, ACCENT, press)
         .bg(TINT)
@@ -822,7 +932,12 @@ fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {
         .active(|s| s.bg(PRESSED))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pro"))]
+fn updates(_: Updater) -> View {
+    view()
+}
+
+#[cfg(all(unix, not(feature = "pro")))]
 fn updates(_: Updater) -> View {
     view()
         .child(entry(
@@ -844,7 +959,7 @@ fn updates(update: Updater) -> View {
         .child(rule())
         .child(when(
             move || {
-                update.can_check()
+                update.can_install()
                     && update
                         .status
                         .with(|s| !matches!(s, Status::Unconfigured | Status::Manual))
@@ -873,10 +988,15 @@ fn update_row(update: Updater) -> View {
         Status::Unconfigured => (t!("update.unconfigured"), None),
         Status::Idle => (t!("update.title"), Some("update.check")),
         Status::Checking => (t!("update.checking"), Some("update.cancel")),
+        Status::NoManifest => (t!("update.no_manifest"), Some("update.check_again")),
         Status::Current => (t!("update.current"), Some("update.check_again")),
         Status::Available(version) => (
             t!("update.available", version = version),
-            Some("update.download"),
+            Some(if update.can_install() {
+                "update.download"
+            } else {
+                "update.download_page"
+            }),
         ),
         Status::Downloading => (t!("update.downloading"), Some("update.cancel")),
         Status::Ready(version) if update.install_on_quit() => (
@@ -957,7 +1077,7 @@ fn about(update: Updater) -> View {
         "NSH  ·  Direct2D",
     );
     let version = env!("CARGO_PKG_VERSION");
-    view()
+    let body = view()
         .child(
             row()
                 .gap(px(16.))
@@ -1008,12 +1128,47 @@ fn about(update: Updater) -> View {
                 .mt(|| px(if compact() { 5. } else { 14. }))
                 .text_size(px(CONTROL))
                 .text_color(MUTED),
+        );
+    #[cfg(feature = "pro")]
+    let body = {
+        let open = signal(false);
+        body.child(
+            row()
+                .mt(px(8.))
+                .child(update_button("pro.ocr.license", move || {
+                    open.set(!open.get())
+                })),
         )
+        .child(when(open, || {
+            text(include_str!("../../assets/ocr/LICENSE-2.0.txt"))
+                .text_size(px(CONTROL))
+                .text_color(MUTED)
+        }))
+    };
+    body
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edition_keeps_its_storage_and_file_association_identity() {
+        let (id, title) = if cfg!(feature = "pro") {
+            ("org.hunlongyu.leafreader.pro", "PDF Reader Pro")
+        } else {
+            ("org.hunlongyu.leafreader", "PDF Reader")
+        };
+        assert_eq!((APP_ID, TITLE), (id, title));
+        #[cfg(windows)]
+        assert_eq!(
+            DEFAULT_APPS_URL,
+            format!(
+                "ms-settings:defaultapps?registeredAppUser=Hunlongyu.{}",
+                title.replace(' ', "")
+            )
+        );
+    }
 
     #[test]
     fn invalid_or_missing_zoom_uses_reader_default() {

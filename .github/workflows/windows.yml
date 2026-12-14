@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    name: Windows ${{ matrix.edition }} ${{ matrix.arch }}
     if: >-
       github.repository == 'Hunlongyu/PDF-Reader' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -18,6 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        edition: [Lite, Pro]
+        arch: [x64, arm64]
         include:
           - runner: windows-2025
             arch: x64
@@ -28,7 +31,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       RUST_TARGET: ${{ matrix.target }}
-    timeout-minutes: 45
+      EDITION: ${{ matrix.edition }}
+      ARCH: ${{ matrix.arch }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +51,18 @@ jobs:
           }
           git merge-base --is-ancestor HEAD origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Only sign commits from main' }
+          . ./scripts/release-common.ps1
+          $product = Get-ReaderProduct $env:EDITION
+          $base = "dist/$version/$($product.Folder)-$version"
+          if ($env:ARCH -eq 'arm64') {
+            "zip=$base-windows-arm64.zip" >> $env:GITHUB_OUTPUT
+            "installer=$base-windows-arm64-setup.exe" >> $env:GITHUB_OUTPUT
+          } else {
+            "zip=$base-windows-x86_64.zip" >> $env:GITHUB_OUTPUT
+            "installer=$base-setup.exe" >> $env:GITHUB_OUTPUT
+          }
+          "profile=$($product.Profile)" >> $env:GITHUB_OUTPUT
+          "manifest=$($product.Manifest)" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           "RELEASE_DIR=dist/$version" >> $env:GITHUB_ENV
       - name: Prepare Windows toolchain and PDF test fixtures
@@ -75,29 +92,10 @@ jobs:
           & $env:TEST_PYTHON -m pip install --no-deps --platform win_arm64 --target $dir $wheel
           if ($LASTEXITCODE) { throw 'Failed to install the ARM64 PDFium wheel' }
           ./scripts/prepare-pdfium.ps1 -Architecture arm64 -Python $env:TEST_PYTHON -WheelDir $dir
-          ./scripts/build-official.ps1 -Architecture arm64 -Python $env:TEST_PYTHON
-      - name: Verify both Windows ARM64 distributions on the native runner
-        if: matrix.arch == 'arm64'
-        shell: pwsh
-        run: |
-          . ./scripts/release-common.ps1
-          $base = "$env:RELEASE_DIR/PDF-Reader-${{ steps.meta.outputs.version }}-windows-arm64"
-          $portable = "$env:RUNNER_TEMP\portable"
-          $installed = "$env:RUNNER_TEMP\installed"
-          Expand-Archive -LiteralPath "$base.zip" -DestinationPath $portable
-          $installer = (Resolve-Path -LiteralPath "$base-setup.exe").Path
-          $setup = Start-Process -FilePath $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installed`""
-          if ($setup.ExitCode) { throw "Installer failed: $($setup.ExitCode)" }
-          foreach ($app in "$portable\PDF-Reader", $installed) {
-            Assert-ReaderMachine "$app\pdf-reader.exe" arm64
-            Assert-ReaderMachine "$app\pdfium.dll" arm64
-            if (Test-Path "$app\nsh\assets\nsh-updater.json") { throw 'Unexpected updater configuration' }
-            & $env:TEST_PYTHON scripts/smoke-reader.py "$app\pdf-reader.exe"
-            if ($LASTEXITCODE) { throw "Failed to render a PDF with $app" }
-          }
-      - name: Build and test Windows packages without the signing key
+          ./scripts/build-official.ps1 -Edition $env:EDITION -Architecture arm64 -Python $env:TEST_PYTHON
+      - name: Build and test Windows x64 packages without the signing key
         if: matrix.arch == 'x64'
-        run: ./scripts/build-official.ps1 -Phase Prepare -Python $env:TEST_PYTHON
+        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Phase Prepare -Python $env:TEST_PYTHON
       - name: Sign and verify the NSH manifest
         if: matrix.arch == 'x64'
         shell: pwsh
@@ -105,29 +103,54 @@ jobs:
           NSH_SIGNING_KEY: ${{ secrets.NSH_SIGNING_KEY }}
         run: |
           if (!$env:NSH_SIGNING_KEY) { throw 'Missing repository secret NSH_SIGNING_KEY' }
-          ./target/release/examples/sign-update.exe $env:RELEASE_DIR --from-env
+          & "./target/${{ steps.meta.outputs.profile }}/examples/sign-update.exe" $env:RELEASE_DIR --from-env
+          if ($LASTEXITCODE) { throw "Failed to sign the $env:EDITION update" }
       - name: Test the signed package with the Windows updater
         if: matrix.arch == 'x64'
-        run: ./scripts/build-official.ps1 -Phase Verify -Python $env:TEST_PYTHON -Offline
+        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Phase Verify -Python $env:TEST_PYTHON -Offline
+      - name: Verify portable and installed copies on the native runner
+        shell: pwsh
+        run: |
+          . ./scripts/release-common.ps1
+          $product = Get-ReaderProduct $env:EDITION
+          $portable = "$env:RUNNER_TEMP\portable"
+          $installed = "$env:RUNNER_TEMP\installed"
+          Expand-Archive -LiteralPath "${{ steps.meta.outputs.zip }}" -DestinationPath $portable
+          $installer = (Resolve-Path -LiteralPath "${{ steps.meta.outputs.installer }}").Path
+          $setup = Start-Process -FilePath $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installed`""
+          if ($setup.ExitCode) { throw "Installer failed: $($setup.ExitCode)" }
+          foreach ($app in "$portable\$($product.Folder)", $installed) {
+            $exe = Join-Path $app $product.Exe
+            Assert-ReaderMachine $exe $env:ARCH
+            Assert-ReaderProduct $exe $product '${{ steps.meta.outputs.version }}'
+            Assert-ReaderMachine "$app\pdfium.dll" $env:ARCH
+            $feed = "$app\nsh\assets\nsh-updater.json"
+            if ($env:ARCH -eq 'x64') {
+              $source = "$env:RELEASE_DIR/$($product.Folder)/nsh/assets/nsh-updater.json"
+              if ((Get-FileHash $feed).Hash -ne (Get-FileHash $source).Hash) { throw 'Mismatched updater configuration' }
+            } elseif (Test-Path $feed) { throw 'Unexpected ARM64 updater configuration' }
+            & $env:TEST_PYTHON scripts/smoke-reader.py $exe
+            if ($LASTEXITCODE) { throw "Failed to render a PDF with $app" }
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.arch == 'arm64'
         with:
-          name: windows-arm64
+          name: windows-${{ matrix.edition }}-arm64
           path: |
-            dist/${{ steps.meta.outputs.version }}/PDF-Reader-${{ steps.meta.outputs.version }}-windows-arm64.zip
-            dist/${{ steps.meta.outputs.version }}/PDF-Reader-${{ steps.meta.outputs.version }}-windows-arm64-setup.exe
+            ${{ steps.meta.outputs.zip }}
+            ${{ steps.meta.outputs.installer }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.arch == 'x64'
         with:
-          name: windows-x86_64
+          name: windows-${{ matrix.edition }}-x86_64
           path: |
-            dist/${{ steps.meta.outputs.version }}/PDF-Reader-${{ steps.meta.outputs.version }}-setup.exe
-            dist/${{ steps.meta.outputs.version }}/PDF-Reader-${{ steps.meta.outputs.version }}-windows-x86_64.zip
-            dist/${{ steps.meta.outputs.version }}/latest.json
-            dist/${{ steps.meta.outputs.version }}/latest.json.sig
+            ${{ steps.meta.outputs.zip }}
+            ${{ steps.meta.outputs.installer }}
+            dist/${{ steps.meta.outputs.version }}/${{ steps.meta.outputs.manifest }}
+            dist/${{ steps.meta.outputs.version }}/${{ steps.meta.outputs.manifest }}.sig
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -151,7 +174,8 @@ jobs:
           pattern: windows-*
           merge-multiple: true
           path: dist
-      - name: Attach Windows packages and signed manifest to the release draft
+      - name: Attach both Windows editions and signed manifests to the release draft
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -159,7 +183,11 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          files=("dist/PDF-Reader-${tag#v}-setup.exe" "dist/PDF-Reader-${tag#v}-windows-x86_64.zip" "dist/PDF-Reader-${tag#v}-windows-arm64-setup.exe" "dist/PDF-Reader-${tag#v}-windows-arm64.zip" dist/latest.json dist/latest.json.sig)
+          files=(dist/latest.json dist/latest.json.sig dist/latest-pro.json dist/latest-pro.json.sig)
+          for product in PDF-Reader PDF-Reader-Pro; do
+            base="dist/$product-${tag#v}"
+            files+=("$base-setup.exe" "$base-windows-x86_64.zip" "$base-windows-arm64-setup.exe" "$base-windows-arm64.zip")
+          done
           for file in "${files[@]}"; do test -s "$file"; done
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true

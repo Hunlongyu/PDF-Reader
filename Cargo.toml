@@ -1,14 +1,26 @@
 [package]
 name = "pdf-reader"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
 [features]
+# The existing reader is Lite. Opt in to Pro at compile time.
+default = []
+pro = [
+    "dep:ureq", "dep:native-tls", "dep:sha2",
+    "dep:qppocr", "dep:nsh-base",
+    "windows/Win32_Security_Credentials", "dep:security-framework",
+]
 # Isolated profiling executable only. Not enabled by the release build.
 bench-stages = []
 
 [dependencies]
+nsh-base = { version = "=0.9.0", default-features = false, optional = true }
+qppocr = { version = "=0.5.0", default-features = false, features = ["std", "parallel"], optional = true }
+ureq = { version = "2.12.1", default-features = false, features = ["native-tls"], optional = true }
+native-tls = { version = "0.2", optional = true }
+sha2 = { version = "0.11", optional = true }
 # Reuse the PNG decoder already built for NSH. No runtime SVG renderer.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Only OS fonts and native file paths are used. PDFium owns PDF fonts/images.
@@ -18,6 +30,7 @@ nsh-core = { version = "=0.9.0", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3.27"
 unicode-segmentation = "1.14"
 url = "2"
 
@@ -28,6 +41,7 @@ pangocairo = "0.22"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.5.1", optional = true }
 nsh-platform-macos = { version = "=0.9.0", default-features = false }
 dispatch2 = "0.3"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
@@ -39,7 +53,6 @@ nsh-platform-windows = { version = "=0.9.0", default-features = false }
 nsh-updater = "=0.9.0"
 # Reuse NSH's ZIP reader to validate the incoming PDF Reader package layout.
 zip = { version = "9", default-features = false, features = ["deflate"] }
-tempfile = "3.27"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Data_Text",
@@ -61,6 +74,17 @@ windows = { version = "0.62", features = [
 [profile.dev]
 debug = 0
 
+# Keep CPU inference interactive while debugging the rest of the reader.
+[profile.dev.package.qppocr-kernels]
+opt-level = 3
+
+[profile.dev.package.qppocr-core]
+opt-level = 3
+
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+# Separate Cargo output directory for staging Pro beside Lite.
+[profile.release-pro]
+inherits = "release"

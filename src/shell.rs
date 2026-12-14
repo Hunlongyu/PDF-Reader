@@ -1,12 +1,20 @@
 //! The shell owns interaction and preferences. All page data stays in the viewport.
+#[cfg(feature = "pro")]
+mod bookmarks;
 mod home;
 mod icons;
 mod navigation;
+mod panel;
 mod popup;
+#[cfg(feature = "pro")]
+mod pro;
 mod properties;
 mod recent;
 mod session;
 mod settings;
+mod storage_mode;
+#[cfg(feature = "pro")]
+pub(crate) use storage_mode::ocr_dir;
 mod tab_context;
 mod tab_layout;
 mod tab_menu;
@@ -43,9 +51,16 @@ use std::{
     time::Duration,
 };
 
-// Preserve preferences, recent files and single-instance detection across renames.
+// Keep the default data directory stable across display name changes.
+#[cfg(not(feature = "pro"))]
 pub(crate) const APP_ID: &str = "org.hunlongyu.leafreader";
+#[cfg(not(feature = "pro"))]
 const TITLE: &str = "PDF Reader";
+#[cfg(feature = "pro")]
+pub(crate) const APP_ID: &str = "org.hunlongyu.leafreader.pro";
+#[cfg(feature = "pro")]
+const TITLE: &str = "PDF Reader Pro";
+
 const CHROME: AdaptiveColor = AdaptiveColor::rgb(0xe9ecf1, 0x1b1e25);
 const BAR: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x262932);
 const CAPSULE: AdaptiveColor = AdaptiveColor::rgb(0xf3f5f9, 0x1c1f26);
@@ -60,18 +75,21 @@ const CLEAR: AdaptiveColor = AdaptiveColor::TRANSPARENT;
 const SCHEME_KEY: &str = "reader.theme";
 const SIDEBAR_KEY: &str = "reader.open_thumbnails";
 const SIDEBAR_WIDTH_KEY: &str = "reader.sidebar_width";
+const PANEL_WIDTH_KEY: &str = "reader.panel_width";
 const REMEMBER_KEY: &str = "reader.remember_recent";
 
 type Tabs = Signal<(Vec<Option<PathBuf>>, usize)>;
 
-// The signed manifest and installer are Windows-only. On Linux and macOS the
-// About panel links to the release page without starting an update job.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 struct Updater;
 
 #[cfg(unix)]
 impl Updater {
+    fn new() -> Self {
+        Self
+    }
+
     fn needs_attention(self) -> bool {
         false
     }
@@ -120,8 +138,10 @@ pub fn run() -> std::process::ExitCode {
     // All controls use Rust elements and native components. We do not
     // resolve any nsh/base widgets by name or need built-in scrollbars.
     platform::set_ui_sets(Vec::new());
+    let data_dir = storage_mode::active_dir();
     let options = platform::AppOptions {
-        app_id: APP_ID.into(),
+        app_id: storage_mode::instance_id(data_dir.as_deref()),
+        data_dir,
         title: TITLE.into(),
         #[cfg(any(windows, target_os = "linux"))]
         single_instance: !cfg!(feature = "bench-stages") && !crate::perf::isolated(),
@@ -164,9 +184,13 @@ struct Ui {
     page_edit: Signal<bool>,
     page_ref: ElementRef,
     settings: Signal<bool>,
+    panel: panel::Panel,
     properties: Signal<properties::Panel>,
+    properties_revision: Signal<u64>,
     language: Signal<Language>,
     preferences: settings::Preferences,
+    #[cfg(feature = "pro")]
+    pro: pro::Workspace,
     update: Updater,
     tab_menu: Signal<bool>,
     tab_menu_trigger: ElementRef,
@@ -179,6 +203,7 @@ struct Ui {
     find_generation: Signal<u64>,
     outline_ref: ElementRef,
     outline_query: Signal<String>,
+    outline_focused: Signal<bool>,
     match_case: Signal<bool>,
     whole_word: Signal<bool>,
     query: Signal<String>,
@@ -201,7 +226,7 @@ impl Ui {
     }
 
     fn dialog_open(self) -> bool {
-        self.settings.get() || self.properties_open()
+        self.settings.get()
     }
 
     fn prepare_dialog(self) -> bool {
@@ -292,7 +317,6 @@ impl Ui {
         if self.password.with(Option::is_some) {
             self.pending_files.with(|files| files.push(path));
         } else if let Some(s) = path.to_str() {
-            self.hide_properties();
             self.settings.set(false);
             self.tab_menu.set(false);
             self.viewport
@@ -357,8 +381,16 @@ impl Ui {
             }
             "pick" => self.pick(),
             "properties" => self.receive_properties(&event.data),
+            #[cfg(feature = "pro")]
+            "proText" => self.receive_pro_text(&event.data),
+            #[cfg(feature = "pro")]
+            "ocrError" => self.scan_error(event.data.as_str().unwrap_or_default()),
+            #[cfg(feature = "pro")]
+            "proSelection" => self.fill_translation(&event.data),
             "refreshed" => {
-                self.hide_properties();
+                #[cfg(feature = "pro")]
+                self.pro.refresh(event.data == Value::Bool(true));
+                self.reset_properties();
                 self.selection_menu.set(None);
                 self.password.set(None);
             }
@@ -408,9 +440,14 @@ impl Ui {
                 }
             }
             "linkHover" => self.link_hover.set(event.data.as_bool().unwrap_or(false)),
-            "sidebarWidth" => {
+            "sidebarWidth" | "panelWidth" => {
                 if let Some(width) = event.data.as_u64() {
-                    let _ = Storage::set_item(SIDEBAR_WIDTH_KEY, width.to_string());
+                    let key = if event.name.as_ref() == "panelWidth" {
+                        PANEL_WIDTH_KEY
+                    } else {
+                        SIDEBAR_WIDTH_KEY
+                    };
+                    let _ = Storage::set_item(key, width.to_string());
                 }
             }
             "recentOpen" => {
@@ -427,7 +464,6 @@ impl Ui {
                 }
             }
             "password" => {
-                self.hide_properties();
                 self.selection_menu.set(None);
                 self.tab_context.set(None);
                 self.settings.set(false);
@@ -451,10 +487,11 @@ impl Ui {
                     }
                     self.home
                         .set(paths.get(s.active).is_none_or(Option::is_none));
+                    self.panel_documents(&paths, s.active);
                     self.tabs.set((paths, s.active));
                     self.flush_reading();
                     if changed {
-                        self.hide_properties();
+                        self.reset_properties();
                         self.outline_query.set(String::new());
                         self.page_edit.set(false);
                         self.find.set(false);
@@ -466,6 +503,10 @@ impl Ui {
                     self.page.set(page_number(&s));
                 }
                 let ready = s.count > 0;
+                #[cfg(feature = "pro")]
+                if ready {
+                    self.pro.opened(s.revision);
+                }
                 self.state.set(s);
                 if ready && self.password.with(Option::is_none) {
                     self.drain_files();
@@ -495,9 +536,30 @@ impl Ui {
         self.viewport.command("findSelection", json!(id));
     }
 
+    fn open_results(self) {
+        // Expanding a collapsed list must not replace an edited query with
+        // the original PDF selection, or restart an in-progress search.
+        if self.find.get() {
+            self.find_ref.focus();
+        } else {
+            self.start_find();
+        }
+        self.viewport.command("showResults", json!(true));
+    }
+
+    fn toggle_results(self) {
+        if self.state.with(|s| s.results_open) {
+            self.viewport.command("showResults", json!(false));
+        } else {
+            self.show_tool(panel::Tab::Search);
+        }
+    }
+
     fn close_find(self) {
         self.find.set(false);
-        self.viewport.command("showResults", json!(false));
+        #[cfg(feature = "pro")]
+        self.pro.search_scans.set(false);
+        self.close_tool(panel::Tab::Search);
         self.sent.set(String::new());
         self.query.set(String::new());
         self.send("search");
@@ -505,14 +567,19 @@ impl Ui {
 
     fn submit_search(self) {
         let query = self.query.get();
-        self.viewport.command(
-            "search",
-            json!({
-                "query":query,
-                "match_case": self.match_case.get(),
-                "whole_word": self.whole_word.get(),
-            }),
-        );
+        let request = json!({
+            "query":query,
+            "match_case": self.match_case.get(),
+            "whole_word": self.whole_word.get(),
+        });
+        #[cfg(feature = "pro")]
+        let request = {
+            let mut options = request;
+            options["ocr"] = self.pro.search_scans.get().into();
+            options["tier"] = json!(self.pro.ocr_tier());
+            options
+        };
+        self.viewport.command("search", request);
         self.sent.set(query);
     }
 
@@ -526,9 +593,7 @@ impl Ui {
     }
 
     fn escape(self) {
-        if self.properties_open() {
-            self.hide_properties();
-        } else if self.settings.get() {
+        if self.settings.get() {
             self.settings.set(false);
         } else if self.tab_context.with(Option::is_some) {
             self.tab_context.set(None);
@@ -544,10 +609,15 @@ impl Ui {
             self.tab_menu.set(false);
         } else if self.page_edit.get() {
             self.page_ref.blur();
+        } else if self.state.with(|s| s.outline_open)
+            && (self.outline_focused.get() || !self.find.get())
+            && !self.outline_query.get().is_empty()
+        {
+            self.filter_outline("");
+        } else if self.state.with(|s| s.panel_width > 0 && !s.results_open) {
+            self.viewport.command("showResults", json!(false));
         } else if self.find.get() {
             self.close_find();
-        } else if self.state.with(|s| s.outline_open) && !self.outline_query.get().is_empty() {
-            self.filter_outline("");
         } else if self.fullscreen.get() {
             self.window.get().set_mode(WindowMode::Normal);
         } else {
@@ -588,6 +658,7 @@ impl Ui {
             ("mod+pageup", "prevTab"),
             ("mod+pagedown", "nextTab"),
             ("mod+c", "copy"),
+            ("mod+shift+c", "smartCopy"),
             ("mod+0", "zoomReset"),
             ("mod+r", "rotateRight"),
             ("mod+shift+r", "rotateLeft"),
@@ -682,9 +753,18 @@ impl Ui {
                 when: When::Always,
                 ..Default::default()
             },
-            move |_| self.show_properties(),
+            move |_| {
+                if self.prepare_dialog() {
+                    self.show_tool(panel::Tab::Properties);
+                }
+            },
         );
         bind("mod+o", Box::new(move || self.pick()));
+        #[cfg(feature = "pro")]
+        bind(
+            "mod+shift+b",
+            Box::new(move || self.show_tool(panel::Tab::Bookmarks)),
+        );
         bind("mod+t", Box::new(move || self.show_home()));
         bind("mod+f", Box::new(move || self.start_find()));
         on_key_with(
@@ -698,8 +778,7 @@ impl Ui {
                     && self.password.with(Option::is_none)
                     && self.state.with(|s| s.count > 0)
                 {
-                    self.start_find();
-                    self.viewport.command("showResults", json!(true));
+                    self.show_tool(panel::Tab::Search);
                 }
             },
         );
@@ -757,10 +836,7 @@ fn Reader() -> impl IntoElement {
     attrs.min_size = Some(Some(window::MIN_SIZE));
     let launch = window::launch();
     let tabs = signal((Vec::<Option<PathBuf>>::new(), 0usize));
-    #[cfg(windows)]
     let update = Updater::new();
-    #[cfg(unix)]
-    let update = Updater;
     desktop::window()
         .id("main")
         .attributes(attrs)
@@ -780,6 +856,7 @@ fn Reader() -> impl IntoElement {
 }
 
 fn reader_content(tabs: Tabs, update: Updater) -> View {
+    let panel_width = Storage::get_item(PANEL_WIDTH_KEY).and_then(|v| v.parse::<u32>().ok());
     let sidebar_width = Storage::get_item(SIDEBAR_WIDTH_KEY).and_then(|v| v.parse::<u32>().ok());
     let scheme = match Storage::get_item(SCHEME_KEY).as_deref() {
         Some("light") => Appearance::Light,
@@ -812,9 +889,13 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         page_edit: signal(false),
         page_ref: element_ref(),
         settings: signal(false),
+        panel: panel::Panel::new(),
         properties: signal(properties::Panel::default()),
+        properties_revision: signal(0),
         language: signal(language),
         preferences: settings::Preferences::load(),
+        #[cfg(feature = "pro")]
+        pro: pro::Workspace::new(),
         update,
         tab_menu: signal(false),
         tab_menu_trigger: element_ref(),
@@ -829,6 +910,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         find_generation: signal(0),
         outline_ref: element_ref(),
         outline_query: signal(String::new()),
+        outline_focused: signal(false),
         match_case: signal(false),
         whole_word: signal(false),
         query: signal(String::new()),
@@ -849,6 +931,10 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
     });
     ui.window.get().on_close_press(move |_| ui.flush_reading());
     ui.keys();
+    storage_mode::warn_if_unwritable();
+    ui.watch_properties();
+    #[cfg(feature = "pro")]
+    ui.watch_translation();
     // NSH's on_back_press targets the host, not a desktop::window.
     // Handle both X buttons once, on release, at the window root.
     let mouse_up = move |event: &MouseEvent| {
@@ -1074,6 +1160,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                         .prop("dark", || json!(dark()))
                         .prop("locale", || json!(i18n::display_locale().as_str()))
                         .prop("sidebarWidth", json!(sidebar_width))
+                        .prop("panelWidth", json!(panel_width))
                         .prop("defaultSidebar", move || json!(ui.default_sidebar.get()))
                         .prop("defaultChapters", move || {
                             json!(ui.preferences.chapters.get())
@@ -1092,8 +1179,8 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                     move || navigation::outline(ui),
                 ))
                 .child(when(
-                    move || ui.state.with(|s| s.results_open),
-                    move || navigation::results(ui),
+                    move || ui.state.with(|s| s.panel_width > 0),
+                    move || panel::panel(ui),
                 ))
                 .child(when(ui.find, move || find_box(ui))),
         )
@@ -1111,10 +1198,6 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         .child(when(ui.tab_menu, move || tab_menu::menu(ui)))
         .child(tab_context::layer(ui))
         .child(when(ui.settings, move || settings::dialog(ui)))
-        .child(when(
-            move || ui.properties_open(),
-            move || properties::dialog(ui),
-        ))
         .child(when(
             move || ui.selection_menu.with(Option::is_some),
             move || web_search::menu(ui),
@@ -1300,7 +1383,7 @@ fn find_box(ui: Ui) -> View {
             ..Default::default()
         },
         move |_| {
-            if !ui.dialog_open() {
+            if !ui.dialog_open() && !ui.state.with(|s| s.panel_width > 0 && !s.results_open) {
                 ui.search(true)
             }
         },
@@ -1312,7 +1395,7 @@ fn find_box(ui: Ui) -> View {
     let disabled = move || !submitted.get() || !ui.state.with(|s| s.has_matches);
     let size = move || px(navigation::control_size(ui));
     let results = move || ui.state.with(|s| s.results_open);
-    row()
+    let bar = row()
         .absolute()
         .top(move || {
             px(if ui.fullscreen.get() && !ui.reveal.get() {
@@ -1321,7 +1404,9 @@ fn find_box(ui: Ui) -> View {
                 -2.
             })
         })
-        .right(px(crate::viewport::SCROLL_TRACK + 4.))
+        .right(move || {
+            px(ui.state.with(|s| s.panel_width as f32) + crate::viewport::SCROLL_TRACK + 4.)
+        })
         .w(move || px(navigation::find_width(ui)))
         .h(px(TOOL_HEIGHT))
         .pl(px(12.))
@@ -1377,32 +1462,46 @@ fn find_box(ui: Ui) -> View {
                 ),
         )
         .child(navigation::option(ui, ui.match_case, "find.case", "Aa"))
-        .child(navigation::option(ui, ui.whole_word, "find.whole", "ab"))
-        .child(
-            action(
-                || t!("find.list"),
-                move || {
-                    ui.viewport.command("showResults", json!(!results()));
-                },
-            )
+        .child(navigation::option(ui, ui.whole_word, "find.whole", "ab"));
+    #[cfg(feature = "pro")]
+    let bar = bar.child(
+        action(|| t!("pro.ocr.search"), move || ui.toggle_scan_search())
+            .size(size)
+            .bg(move || {
+                if ui.pro.search_scans.get() {
+                    TINT
+                } else {
+                    CLEAR
+                }
+            })
+            .child(text("OCR").text_size(px(11.)).text_color(move || {
+                if ui.pro.search_scans.get() {
+                    ACCENT
+                } else {
+                    SUBTLE
+                }
+            })),
+    );
+    bar.child(
+        action(|| t!("find.list"), move || ui.toggle_results())
             .size(size)
             .bg(move || if results() { TINT } else { CLEAR })
             .child(icon(Icon::Results, 18., move || {
                 if results() { ACCENT } else { SUBTLE }
             })),
-        )
-        .child(tool_rule().mx(px(4.)))
-        .child(
-            tool_button(Icon::Up, || t!("find.previous"), move || ui.search(true))
-                .size(size)
-                .disabled(disabled),
-        )
-        .child(
-            tool_button(Icon::Down, || t!("find.next"), move || ui.search(false))
-                .size(size)
-                .disabled(disabled),
-        )
-        .child(tool_button(Icon::Close, || t!("find.close"), move || ui.close_find()).size(size))
+    )
+    .child(tool_rule().mx(px(4.)))
+    .child(
+        tool_button(Icon::Up, || t!("find.previous"), move || ui.search(true))
+            .size(size)
+            .disabled(disabled),
+    )
+    .child(
+        tool_button(Icon::Down, || t!("find.next"), move || ui.search(false))
+            .size(size)
+            .disabled(disabled),
+    )
+    .child(tool_button(Icon::Close, || t!("find.close"), move || ui.close_find()).size(size))
 }
 
 fn password_box(ui: Ui) -> View {

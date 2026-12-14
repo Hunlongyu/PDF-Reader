@@ -17,21 +17,45 @@ const DICTIONARY: &str = concat!(
     "}"
 );
 pub static TRANSLATIONS: LazyLock<Translations> = LazyLock::new(|| {
+    #[cfg(feature = "pro")]
+    let combined = pro_catalog(DICTIONARY);
+    #[cfg(feature = "pro")]
+    let dictionary = combined.as_str();
+    #[cfg(not(feature = "pro"))]
+    let dictionary = DICTIONARY;
     #[cfg(target_os = "macos")]
-    let catalog = DICTIONARY
+    let catalog = dictionary
         .replace("Ctrl", "Cmd")
         .replace("Alt+", "Option+")
         .replace("Alt +", "Option +");
     #[cfg(target_os = "linux")]
-    let catalog = DICTIONARY
+    let catalog = dictionary
         .replace("资源管理器", "文件管理器")
         .replace("File Explorer", "File Manager");
     #[cfg(unix)]
     let dictionary = catalog.as_str();
-    #[cfg(windows)]
-    let dictionary = DICTIONARY;
     Translations::from_json(dictionary).expect("Invalid embedded PDF Reader translations")
 });
+
+#[cfg(feature = "pro")]
+fn pro_catalog(base: &str) -> String {
+    use std::collections::BTreeMap;
+    type Catalog = BTreeMap<String, BTreeMap<String, String>>;
+    let mut merged: Catalog = serde_json::from_str(base).unwrap();
+    for extra in [
+        include_str!("../locales/pro.json"),
+        include_str!("../locales/pro-settings.json"),
+    ] {
+        for (language, labels) in serde_json::from_str::<Catalog>(extra).unwrap() {
+            let entries = merged.get_mut(&language).unwrap();
+            for (key, value) in labels {
+                assert!(key.starts_with("pro."));
+                assert!(entries.insert(key, value).is_none());
+            }
+        }
+    }
+    serde_json::to_string(&merged).unwrap()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -102,8 +126,11 @@ mod tests {
 
     #[test]
     fn both_catalogs_have_matching_keys_and_interpolation_variables() {
+        let dictionary = DICTIONARY;
+        #[cfg(feature = "pro")]
+        let dictionary = &pro_catalog(dictionary);
         let catalogs: BTreeMap<String, BTreeMap<String, String>> =
-            serde_json::from_str(DICTIONARY).unwrap();
+            serde_json::from_str(dictionary).unwrap();
         let (zh, en) = (&catalogs["zh"], &catalogs["en"]);
         assert_eq!(TRANSLATIONS.locales(), ["en", "zh"]);
         assert_eq!(zh.keys().collect::<Vec<_>>(), en.keys().collect::<Vec<_>>());

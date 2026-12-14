@@ -1,18 +1,169 @@
 use super::*;
+use crate::update::MANIFEST_NAME;
 use serde_json::json;
 use std::io::Cursor;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[cfg(not(feature = "pro"))]
 const OLD: &str = concat!(
     r#"{"id":"org.hunlongyu.leafreader","version":""#,
     env!("CARGO_PKG_VERSION"),
-    r#"","github":"test/reader"}"#
+    r#"","name":"PDF Reader","github":"test/reader"}"#
+);
+#[cfg(feature = "pro")]
+const OLD: &str = concat!(
+    r#"{"id":"org.hunlongyu.leafreader.pro","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#"","name":"PDF Reader Pro","url":"https://updates.invalid/latest-pro.json","#,
+    r#""publicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}"#
 );
 const NEW: &str = "9.0.1";
 const LICENSE: &str = "licenses/BUILD_LICENSES/pdfium.txt";
 
 fn metadata(version: &str) -> String {
     json!({"id":APP_ID, "version":version, "files":[EXE,DLL,APP,FEED,LICENSE]}).to_string()
+}
+
+fn archive(root: &str, exe: &str, app: &str, feed: &str) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (file, content) in [
+        (exe, "new exe"),
+        (DLL, "new dll"),
+        (APP, app),
+        (LICENSE, "license"),
+        (FEED, feed),
+    ] {
+        zip.start_file(format!("{root}/{file}"), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn archive_requires_this_editions_root_executable_id_and_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("update.zip");
+    let accepts = |root, exe, app: &str, feed: &str| {
+        fs::write(&path, archive(root, exe, app, feed)).unwrap();
+        valid_archive(&path, NEW).is_some()
+    };
+    let (other_root, other_id, other_manifest) = if cfg!(feature = "pro") {
+        ("PDF-Reader", "org.hunlongyu.leafreader", "latest.json")
+    } else {
+        (
+            "PDF-Reader-Pro",
+            "org.hunlongyu.leafreader.pro",
+            "latest-pro.json",
+        )
+    };
+    let app = metadata(NEW);
+    let feed = OLD.replace(VERSION, NEW);
+    assert!(accepts(ARCHIVE_ROOT, EXE, &app, &feed));
+    assert!(!accepts(other_root, EXE, &app, &feed));
+    assert!(!accepts(
+        ARCHIVE_ROOT,
+        OTHER_EXE,
+        &app.replace(EXE, OTHER_EXE),
+        &feed
+    ));
+    assert!(!accepts(
+        ARCHIVE_ROOT,
+        EXE,
+        &app.replace(APP_ID, other_id),
+        &feed
+    ));
+    assert!(!accepts(
+        ARCHIVE_ROOT,
+        EXE,
+        &app,
+        &feed.replace(APP_ID, other_id)
+    ));
+    assert!(!accepts(ARCHIVE_ROOT, EXE, &app, OLD));
+    // Even a valid updater config with the right ID must not switch editions.
+    let wrong_feed = json!({
+        "id": APP_ID, "version": NEW,
+        "url": format!("https://updates.invalid/{other_manifest}"),
+        "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    })
+    .to_string();
+    assert!(Config::parse(wrong_feed.as_bytes()).is_ok());
+    assert!(!accepts(ARCHIVE_ROOT, EXE, &app, &wrong_feed));
+}
+
+fn mock_update() -> (Available, Vec<u8>) {
+    let archive = archive(
+        ARCHIVE_ROOT,
+        EXE,
+        &metadata(NEW),
+        &OLD.replace(VERSION, NEW),
+    );
+    let mut asset = Available::default();
+    asset.version = NEW.into();
+    asset.size = Some(archive.len() as u64);
+    asset.sha256 = Some(nsh_updater::sha256(&archive));
+    (asset, archive)
+}
+
+#[test]
+fn only_pro_installations_recognize_local_ocr_files_and_never_swap_them() {
+    let (asset, archive) = mock_update();
+    for installed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("reader");
+        fs::create_dir_all(root.join("nsh/assets")).unwrap();
+        fs::create_dir_all(root.join("licenses/BUILD_LICENSES")).unwrap();
+        fs::write(root.join(APP), metadata(VERSION)).unwrap();
+        fs::write(root.join(FEED), OLD).unwrap();
+        for name in [EXE, DLL, LICENSE] {
+            fs::write(root.join(name), "old").unwrap();
+        }
+        if installed {
+            fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
+        }
+        let data = root.join(LOCAL_DATA);
+        let models = data.join("ocr/ppocr-v6");
+        let mut saved = Vec::new();
+        for tier in ["tiny", "small", "medium"] {
+            fs::create_dir_all(models.join(tier)).unwrap();
+            for name in ["det.onnx", "rec.onnx", "dict.txt"] {
+                let path = models.join(tier).join(name);
+                let content = format!("{tier}/{name}");
+                fs::write(&path, &content).unwrap();
+                saved.push((path, content));
+            }
+        }
+        fs::write(data.join("storage.json"), "preferences").unwrap();
+        let install = || Installation::at(&root.join(EXE), OLD);
+        let extra = models.join("tiny/personal.pdf");
+        fs::write(&extra, "keep").unwrap();
+        if installed {
+            assert!(matches!(install(), Err(Status::Manual)));
+            fs::remove_file(&extra).unwrap();
+            if !cfg!(feature = "pro") {
+                assert!(matches!(install(), Err(Status::Manual)));
+                continue;
+            }
+        }
+        let pending = install()
+            .unwrap()
+            .download_from(&asset, &Transfer::default(), |sink| sink(&archive))
+            .unwrap();
+        assert_eq!(pending.portable(), !installed);
+        assert!(matches!(&pending.staged, Payload::Files { .. }));
+        pending.finish().unwrap();
+        assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "new exe");
+        assert_eq!(
+            fs::read_to_string(data.join("storage.json")).unwrap(),
+            "preferences"
+        );
+        for (path, content) in saved {
+            assert_eq!(fs::read_to_string(path).unwrap(), content);
+        }
+        if !installed {
+            assert_eq!(fs::read_to_string(extra).unwrap(), "keep");
+        }
+    }
 }
 
 // Real ZIP extraction and Windows swaps, confined to a newly created
@@ -30,23 +181,7 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
     fs::create_dir_all(root.join("nsh/assets")).unwrap();
     fs::create_dir_all(root.join("licenses/BUILD_LICENSES")).unwrap();
     let install = || Installation::at(&root.join(EXE), OLD);
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (file, content) in [
-        (EXE, "new exe".to_string()),
-        (DLL, "new dll".into()),
-        (APP, metadata(NEW)),
-        (LICENSE, "license".into()),
-        (FEED, OLD.replace(VERSION, NEW)),
-    ] {
-        zip.start_file(format!("PDF-Reader/{file}"), SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(content.as_bytes()).unwrap();
-    }
-    let archive = zip.finish().unwrap().into_inner();
-    let mut asset = Available::default();
-    asset.version = NEW.into();
-    asset.size = Some(archive.len() as u64);
-    asset.sha256 = Some(nsh_updater::sha256(&archive));
+    let (asset, archive) = mock_update();
     let prepare = || {
         install()
             .unwrap()
@@ -57,14 +192,14 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
                 Ok(())
             })
     };
-    for installed in [false, true] {
+    for (installed, local_data) in [(false, false), (true, false), (true, true)] {
         fs::write(root.join(APP), metadata(VERSION)).unwrap();
         fs::write(root.join(FEED), OLD).unwrap();
         fs::write(root.join(EXE), "old exe").unwrap();
         fs::write(root.join(DLL), "old dll").unwrap();
         fs::write(root.join(LICENSE), "license").unwrap();
         // Windows can preserve the spelling used to launch the program.
-        assert!(Installation::at(&root.join("PDF-Reader.exe"), OLD).is_ok());
+        assert!(Installation::at(&root.join(EXE.to_ascii_uppercase()), OLD).is_ok());
         assert!(matches!(
             Installation::at(&root.join("other.exe"), OLD),
             Err(Status::Manual)
@@ -78,6 +213,39 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
         if installed {
             fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
             fs::write(root.join("unins000.dat"), "state").unwrap();
+        }
+        let data = root.join(LOCAL_DATA);
+        if local_data {
+            // Switching on local storage must invalidate an earlier directory swap.
+            let before = prepare().unwrap();
+            assert!(matches!(before.staged, Payload::Installed(_)));
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("storage.json"), "retained preferences").unwrap();
+            assert_eq!(before.finish(), Err(Status::Manual));
+            assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "old exe");
+
+            // The retained profile is protected even when AppData is active.
+            let pending = prepare().unwrap();
+            assert!(!pending.portable());
+            assert!(matches!(pending.staged, Payload::Files { .. }));
+            let unrelated = data.join("notes.pdf");
+            fs::write(&unrelated, "personal").unwrap();
+            assert!(matches!(install(), Err(Status::Manual)));
+            assert_eq!(pending.finish(), Err(Status::Manual));
+            assert_eq!(fs::read_to_string(&unrelated).unwrap(), "personal");
+            fs::remove_file(unrelated).unwrap();
+
+            fs::write(data.join("portable.flag"), APP_ID).unwrap();
+            fs::write(data.join("storage.json.corrupt"), "recovery").unwrap();
+            let mut previous: serde_json::Value = serde_json::from_str(&metadata(VERSION)).unwrap();
+            let obsolete = "licenses/retired/previous.txt";
+            previous["files"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(obsolete));
+            fs::write(root.join(APP), previous.to_string()).unwrap();
+            fs::create_dir(root.join("licenses/retired")).unwrap();
+            fs::write(root.join(obsolete), "old license").unwrap();
         }
         let invalid = install()
             .unwrap()
@@ -106,6 +274,16 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
         assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "old exe");
         fs::write(root.join(FEED), OLD).unwrap();
         if !installed {
+            let pending = prepare().unwrap();
+            fs::write(root.join(OTHER_EXE), "another edition").unwrap();
+            assert!(matches!(install(), Err(Status::Manual)));
+            assert_eq!(pending.finish(), Err(Status::Manual));
+            assert_eq!(fs::read_to_string(root.join(DLL)).unwrap(), "old dll");
+            assert_eq!(
+                fs::read_to_string(root.join(OTHER_EXE)).unwrap(),
+                "another edition"
+            );
+            fs::remove_file(root.join(OTHER_EXE)).unwrap();
             let pending = prepare().unwrap();
             fs::write(root.join("unins001.dat"), "installed meanwhile").unwrap();
             assert_eq!(pending.finish(), Err(Status::Manual));
@@ -176,6 +354,23 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
                 "state"
             );
         }
+        if local_data {
+            assert_eq!(
+                fs::read_to_string(data.join("storage.json")).unwrap(),
+                "retained preferences"
+            );
+            assert_eq!(
+                fs::read_to_string(data.join("portable.flag")).unwrap(),
+                APP_ID
+            );
+            assert_eq!(
+                fs::read_to_string(data.join("storage.json.corrupt")).unwrap(),
+                "recovery"
+            );
+            assert!(!root.join("licenses/retired").exists());
+            let next = Package::parse(&fs::read(root.join(APP)).unwrap(), NEW).unwrap();
+            assert!(matches!(next.installed_swap(&root, false), Ok(Swap::Files)));
+        }
     }
     fs::remove_dir_all(temp).unwrap();
 }
@@ -201,6 +396,13 @@ fn portable_cleanup_preserves_uncommitted_backups_and_personal_files() {
         assert!(failed.join(file).is_file());
         assert!(!done.join(file).exists());
     }
+    // An installed copy with a local profile uses the same binary backups.
+    fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
+    fs::write(done.join("committed"), APP_ID).unwrap();
+    fs::write(done.join(EXE), "backup").unwrap();
+    assert!(!portable::detect(root, true).unwrap());
+    assert!(!done.join(EXE).exists());
+    assert!(root.join("unins000.exe").is_file());
 }
 
 #[test]
@@ -214,6 +416,10 @@ fn bundled_license_names_allow_libstdcpp_without_permitting_extra_programs() {
         ("licenses/../evil.txt", false),
         ("licenses/README.exe", false),
         ("licenses/file.txt:stream.txt", false),
+        ("Data/Pro/ocr/ppocr-v6/tiny/det.onnx", false),
+        ("Data/Pro/ocr/ppocr-v6/small/dict.txt", false),
+        ("Data/Pro/storage.json", false),
+        ("Data/Lite/storage.json", false),
     ] {
         assert_eq!(
             Package::parse(package.replace(LICENSE, name).as_bytes(), VERSION).is_some(),
@@ -247,14 +453,19 @@ fn signed_distribution_is_installable() {
     simulated["version"] = json!("0.0.0");
     let config = Config::parse(simulated.to_string().as_bytes()).unwrap();
     assert!(config.public_key.is_some());
-    assert_eq!(config.name.as_deref(), Some("PDF Reader"));
-    let manifest = fs::read(dir.join("latest.json")).unwrap();
-    let signature = fs::read(dir.join("latest.json.sig")).unwrap();
+    let name = if cfg!(feature = "pro") {
+        "PDF Reader Pro"
+    } else {
+        "PDF Reader"
+    };
+    assert_eq!(config.name.as_deref(), Some(name));
+    let manifest = fs::read(dir.join(MANIFEST_NAME)).unwrap();
+    let signature = fs::read(dir.join(format!("{MANIFEST_NAME}.sig"))).unwrap();
     let offer = crate::update::offer(&config, &manifest, Some(&signature))
         .unwrap()
         .unwrap();
     assert_eq!(offer.version, VERSION);
-    let filename = format!("PDF-Reader-{VERSION}-windows-x86_64.zip");
+    let filename = format!("{ARCHIVE_ROOT}-{VERSION}-windows-x86_64.zip");
     assert_eq!(offer.url.rsplit('/').next(), Some(filename.as_str()));
     let archive = fs::read(dir.join(filename)).unwrap();
     let pending = install

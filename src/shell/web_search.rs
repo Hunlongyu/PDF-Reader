@@ -117,16 +117,24 @@ pub(super) fn menu(ui: Ui) -> Overlay {
     } else {
         &[
             (Icon::Copy, "selection.copy", "copy"),
-            (Icon::Search, "find.input", "findSelection"),
+            (Icon::SmartCopy, "selection.smart_copy", "smartCopy"),
+            (Icon::Search, "selection.find", "findSelection"),
             (Icon::Search, "selection.search", "searchSelection"),
+            #[cfg(feature = "pro")]
+            (Icon::Translate, "pro.translate", "translate"),
+            #[cfg(feature = "pro")]
+            (Icon::Sparkles, "pro.ask", "askAi"),
         ]
     };
     let choose = move |i: usize| {
         ui.selection_menu.set(None);
-        if items[i].2 == "findSelection" {
-            ui.start_find();
-        } else {
-            ui.send(items[i].2);
+        match items[i].2 {
+            "findSelection" => ui.start_find(),
+            #[cfg(feature = "pro")]
+            "askAi" => ui.use_selection(panel::Tab::Chat),
+            #[cfg(feature = "pro")]
+            "translate" => ui.use_selection(panel::Tab::Translate),
+            command => ui.send(command),
         }
     };
     for (key, step, initial) in [("down", 1, 0), ("up", items.len() - 1, items.len() - 1)] {
@@ -149,7 +157,7 @@ pub(super) fn menu(ui: Ui) -> Overlay {
         .on_press_outside(move |_: &Point<Points>| ui.selection_menu.set(None))
         .on_cancel(move || ui.selection_menu.set(None))
         .child(
-            popup::menu(if items.len() > 1 { 222. } else { 166. }).children(
+            popup::menu(if items.len() > 1 { 238. } else { 166. }).children(
                 items
                     .iter()
                     .copied()
@@ -158,8 +166,9 @@ pub(super) fn menu(ui: Ui) -> Overlay {
                         let title = t!(title);
                         let hint = match action {
                             "searchSelection" => t!(ui.engine.get().name),
-                            "copy" => "Ctrl+C".to_owned(),
-                            "findSelection" => "Ctrl+F".to_owned(),
+                            "copy" => t!("selection.copy_key"),
+                            "smartCopy" => t!("selection.smart_copy_key"),
+                            "findSelection" => t!("selection.find_key"),
                             _ => String::new(),
                         };
                         let mut item = popup::menu_item(focused, i)
