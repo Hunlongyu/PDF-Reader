@@ -47,7 +47,8 @@ class TableTest(unittest.TestCase):
         ):
             _, label, cell, _ = row.split("|")
             self.assertEqual(label.strip(), system)
-            for link, button in zip(cell.split("<br>"), buttons, strict=True):
+            self.assertEqual(cell.count("&#8203;"), len(buttons) - 1)
+            for link, button in zip(cell.split("&#8203;<br>"), buttons, strict=True):
                 self.assertIn(f"/badge/{button}-", link)
         for logo in ("apple", "debian", "redhat", "linux"):
             self.assertIn(f"?logo={logo}", table)

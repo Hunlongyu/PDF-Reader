@@ -7,6 +7,9 @@ from urllib.parse import quote
 
 START = "<!-- pdf-reader:downloads -->"
 END = "<!-- /pdf-reader:downloads -->"
+# A text baseline keeps image-only lines from collapsing to the badge height
+# in compact table renderers. The zero-width space stays outside the links.
+BADGE_BREAK = "&#8203;<br>"
 
 
 def update_body(repository, release):
@@ -31,7 +34,7 @@ def update_body(repository, release):
             image = f"![{description} {arch}]({badge})"
             links.append(f"[{image}]({download}{suffix})")
         if links:
-            rows.append(f"| {system} | {'<br>'.join(links)} |")
+            rows.append(f"| {system} | {BADGE_BREAK.join(links)} |")
 
     windows, mac, linux = [], [], []
     for arch, cpu, setup in (("x64", "x86_64", "setup.exe"), ("ARM64", "arm64", "windows-arm64-setup.exe")):
