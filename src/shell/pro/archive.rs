@@ -3,7 +3,12 @@ use super::{Revision, Turn, storage_mode};
 use nsh_core::storage::{QUOTA, Storage};
 use std::fmt::Write;
 
-const PREFIX: &str = "reader.pro.history.v1.";
+const PREFIX: &str = "reader.pro.history.v2.";
+const LEGACY: &str = "reader.pro.history.v1.";
+// Different path-based histories may refer to copies of the same document.
+// Retain the second history for recovery and global deletion only. It must
+// not reappear after the active document's conversation has been cleared.
+const CONFLICT: &str = "reader.pro.history.c1.";
 const FAILED: &str = "pro.history.failed";
 const FULL: &str = "pro.history.full";
 const MAX_TURNS: usize = 32;
@@ -13,17 +18,23 @@ const RESERVE: usize = 512 * 1024;
 
 // Always use the revision opened by the PDF worker. A new file could already
 // occupy the same path when the last token of an answer arrives.
-fn key(revision: Revision) -> String {
-    let mut key = String::from(PREFIX);
+fn record(prefix: &str, revision: Revision) -> String {
+    let mut key = String::from(prefix);
     for byte in revision {
         write!(key, "{byte:02x}").unwrap();
     }
     key
 }
 
+fn key(fingerprint: Revision) -> String {
+    record(PREFIX, fingerprint)
+}
+
 fn is_entry(key: &str) -> bool {
-    key.strip_prefix(PREFIX)
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    [PREFIX, LEGACY, CONFLICT].iter().any(|prefix| {
+        key.strip_prefix(*prefix)
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 fn decode(raw: &str) -> Result<Vec<Turn>, &'static str> {
@@ -43,6 +54,46 @@ fn read(key: &str) -> Result<Vec<Turn>, &'static str> {
 
 pub(super) fn load(revision: Revision) -> Result<Vec<Turn>, &'static str> {
     read(&key(revision))
+}
+
+fn destination(
+    old: Revision,
+    id: Revision,
+    raw: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, &'static str> {
+    decode(raw)?;
+    let current = key(id);
+    match get(&current) {
+        None => Ok(Some(current)),
+        Some(saved) if saved == raw => Ok(None),
+        Some(_) => {
+            let backup = record(CONFLICT, old);
+            match get(&backup) {
+                None => Ok(Some(backup)),
+                Some(saved) if saved == raw => Ok(None),
+                Some(_) => Err(FAILED),
+            }
+        }
+    }
+}
+
+pub(super) fn migrate(old: Revision, id: Revision) -> Result<(), &'static str> {
+    let previous = record(LEGACY, old);
+    let Some(raw) = Storage::get_item(&previous) else {
+        return Ok(());
+    };
+    let next = destination(old, id, &raw, Storage::get_item)?;
+    if !storage_mode::can_save() {
+        return Err(FAILED);
+    }
+    if let Some(next) = next {
+        // All prefixes have the same size. Final quota use cannot increase.
+        // If even the temporary copy exceeds the quota, leave the source intact.
+        Storage::set_item(next, raw).map_err(|e| if e.bytes > QUOTA { FULL } else { FAILED })?;
+    }
+    Storage::remove_item(&previous);
+    Ok(())
 }
 
 // Only append to previously saved turns. A user enabling history halfway
@@ -138,6 +189,8 @@ mod tests {
         Turn {
             question: "解读此页".into(),
             excerpt: None,
+            sources: Vec::new(),
+            skipped: None,
             answer,
             model: "test".into(),
             account: "session-only".into(),
@@ -151,6 +204,50 @@ mod tests {
         assert_ne!(key([2; 32]), id);
         assert!(!is_entry("reader.pro.instances"));
         assert!(!is_entry(PREFIX));
+    }
+
+    #[test]
+    fn path_history_migrates_once_without_overwriting_or_restoring_private_context() {
+        let old = [8; 32];
+        let id = [2; 32];
+        let raw = r#"[{"question":"问题","answer":"答案","excerpt":null,"model":"local"}]"#;
+        let target = destination(old, id, raw, |_| None).unwrap().unwrap();
+        assert_eq!(target, key(id));
+        assert_ne!(target, record(LEGACY, id));
+        let turns = decode(raw).unwrap();
+        assert!(turns[0].sources.is_empty());
+        assert!(super::super::history(&turns, "local").is_empty());
+        assert_eq!(destination(old, id, raw, |_| Some(raw.into())), Ok(None));
+        assert_eq!(destination(old, id, "{", |_| None), Err(FAILED));
+        let backup = destination(old, id, raw, |k| (k == target).then(|| "[]".to_owned()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(backup, record(CONFLICT, old));
+        for entry in [target, backup, record(LEGACY, old)] {
+            assert!(is_entry(&entry));
+            assert_eq!(entry.len(), key(id).len());
+        }
+        assert_eq!(
+            destination(old, id, raw, |_| Some("[]".into())),
+            Err(FAILED)
+        );
+    }
+
+    #[test]
+    fn numbered_sources_survive_reopening_without_becoming_new_prompt_history() {
+        let mut current = turn("Answer [1]".into());
+        current.skipped = Some(1);
+        current.sources.push(crate::protocol::Passage {
+            page: 8,
+            text: "Only this time".into(),
+            rects: vec![(0.1, 0.2, 0.3, 0.4)],
+        });
+        let loaded = decode(&encode(&[], &current).unwrap()).unwrap();
+        assert_eq!(loaded[0].sources, current.sources);
+        assert_eq!(loaded[0].skipped, Some(1));
+        assert!(super::super::history(&loaded, "session-only").is_empty());
+        let next = super::super::history(&[current], "session-only");
+        assert!(!next[0].0.contains("Only this time"));
     }
 
     #[test]

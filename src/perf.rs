@@ -24,7 +24,30 @@ pub fn snapshot(tabs: usize, state: &crate::protocol::State) {
             "event": "state", "action": "verify", "tabs": tabs,
             "active": state.active, "count": state.count, "page": state.page,
             "matches": state.search,
+            "panel": state.panel_width, "identifying": state.identifying,
         });
+        let _ = writeln!(trace.out, "{row}");
+    }
+}
+
+/// Record coverage of the first draw, including a preview that is waiting for
+/// fresh tiles. The regular first_tile/complete timings count exact hits only.
+#[cfg(feature = "bench-stages")]
+pub fn first_frame(epoch: u64, visible: usize, exact: usize, covered: bool) {
+    if let Some(log) = LOG.get()
+        && let Ok(mut trace) = log.lock()
+        && let Some(action) = trace.pending.as_ref()
+        && action.epoch == epoch
+        && action.first
+        && action.name == "switch"
+        && trace.first_frame != Some(epoch)
+    {
+        let row = serde_json::json!({
+            "event": "switch_frame", "seq": trace.seq, "epoch": epoch,
+            "elapsed_ms": action.start.elapsed().as_micros() as f64 / 1000.,
+            "visible": visible, "exact": exact, "covered": covered && visible > 0,
+        });
+        trace.first_frame = Some(epoch);
         let _ = writeln!(trace.out, "{row}");
     }
 }
@@ -67,6 +90,8 @@ struct Action {
 }
 
 struct Trace<W> {
+    #[cfg(feature = "bench-stages")]
+    first_frame: Option<u64>,
     main: Instant,
     out: W,
     seq: u64,
@@ -76,6 +101,8 @@ struct Trace<W> {
 impl<W: Write> Trace<W> {
     fn new(main: Instant, out: W) -> Self {
         Self {
+            #[cfg(feature = "bench-stages")]
+            first_frame: None,
             main,
             out,
             seq: 0,

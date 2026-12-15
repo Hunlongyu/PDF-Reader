@@ -26,6 +26,42 @@ pub(super) struct Route {
     pub(super) label: String,
 }
 
+// Only selections belong to an open document. The instance list, credentials
+// and persisted defaults belong to the reader and never travel with a tab.
+#[derive(Clone, Default)]
+pub(super) struct PanelModels {
+    chat: Option<Choice>,
+    translation: Option<Choice>,
+    deepl: bool,
+    chat_revision: u64,
+    settings_revision: u64,
+    used_chat: bool,
+    used_translation: bool,
+}
+
+impl PanelModels {
+    fn for_document(mut self, saved: Option<Self>) -> Self {
+        // Global settings changes, including deleting an instance or replacing
+        // a key, take precedence over choices from an older session.
+        if let Some(saved) = saved.filter(|s| s.settings_revision == self.settings_revision) {
+            if saved.used_chat {
+                self.chat = saved.chat;
+                self.chat_revision = saved.chat_revision;
+            }
+            if saved.used_translation {
+                self.translation = saved.translation;
+                self.deepl = saved.deepl;
+            }
+        }
+        self
+    }
+
+    fn apply(&self, catalog: &mut Catalog) {
+        catalog.chat.clone_from(&self.chat);
+        catalog.translation.clone_from(&self.translation);
+    }
+}
+
 impl Route {
     pub(super) fn deepl(&self) -> bool {
         self.source == Source::DeepL
@@ -44,6 +80,7 @@ impl Route {
 pub(super) struct Config {
     proxy: Signal<Proxy>,
     catalog: Signal<Catalog>,
+    defaults: Stored<PanelModels>,
     deepl: Signal<bool>,
     pub(super) auto_fill: Signal<bool>,
     pub(super) auto_translate: Signal<bool>,
@@ -60,6 +97,7 @@ pub(super) struct Config {
 impl Config {
     pub(super) fn new(proxy: Signal<Proxy>) -> Self {
         let catalog = Catalog::load();
+        let deepl = Storage::get_item(ENGINE).as_deref() == Some("true");
         let editing = catalog
             .entries
             .first()
@@ -67,8 +105,14 @@ impl Config {
             .unwrap_or_else(|| catalog.new_id());
         Self {
             proxy,
+            defaults: stored(PanelModels {
+                chat: catalog.chat.clone(),
+                translation: catalog.translation.clone(),
+                deepl,
+                ..Default::default()
+            }),
             catalog: signal(catalog),
-            deepl: signal(Storage::get_item(ENGINE).as_deref() == Some("true")),
+            deepl: signal(deepl),
             auto_fill: signal(Storage::get_item(AUTO_FILL).as_deref() == Some("true")),
             auto_translate: signal(Storage::get_item(AUTO_TRANSLATE).as_deref() == Some("true")),
             translation: signal(
@@ -85,6 +129,32 @@ impl Config {
             chat_revision: stored(0),
             temporary: stored(HashMap::new()),
         }
+    }
+
+    pub(super) fn snapshot(self, tools: &[Tab]) -> PanelModels {
+        self.catalog.with_untracked(|catalog| PanelModels {
+            chat: catalog.chat.clone(),
+            translation: catalog.translation.clone(),
+            deepl: self.deepl.get_untracked(),
+            chat_revision: self.chat_revision.get(),
+            settings_revision: self.defaults.with(|d| d.settings_revision),
+            used_chat: tools.contains(&Tab::Chat),
+            used_translation: tools.contains(&Tab::Translate),
+        })
+    }
+
+    pub(super) fn restore(self, saved: Option<PanelModels>) {
+        let models = self.defaults.get().for_document(saved);
+        self.catalog.update(|c| models.apply(c));
+        self.deepl.set(models.deepl);
+        self.chat_revision.replace(models.chat_revision);
+    }
+
+    fn settings_changed(self) {
+        self.defaults.with(|d| {
+            d.settings_revision = d.settings_revision.wrapping_add(1);
+            d.chat_revision = d.chat_revision.wrapping_add(1);
+        });
     }
 
     fn status(self, source: Source) -> Signal<&'static str> {
@@ -142,7 +212,10 @@ impl Config {
 
     fn invalidate(self, ui: Ui, tab: Tab) {
         if tab == Tab::Chat {
-            self.chat_revision.with(|v| *v = v.wrapping_add(1));
+            self.chat_revision.replace(self.defaults.with(|d| {
+                d.chat_revision = d.chat_revision.wrapping_add(1);
+                d.chat_revision
+            }));
         } else {
             ui.pro.cancel_automatic();
         }
@@ -154,6 +227,7 @@ impl Config {
     }
 
     fn invalidate_source(self, ui: Ui, source: Source) {
+        self.settings_changed();
         for tab in [Tab::Chat, Tab::Translate] {
             if self.route(tab).is_some_and(|r| r.source == source) {
                 self.invalidate(ui, tab);
@@ -161,8 +235,30 @@ impl Config {
         }
     }
 
-    fn update(self, ui: Ui, next: Catalog) -> Result<(), &'static str> {
-        next.persist()?;
+    fn update(
+        self,
+        ui: Ui,
+        change: impl Fn(&mut Catalog) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        // Apply only the user's explicit edit to the persisted catalog. For
+        // example, choosing a translator must not save a restored chat choice.
+        let mut next = self.catalog.get_untracked();
+        let mut persisted = next.clone();
+        self.defaults.with(|d| d.apply(&mut persisted));
+        change(&mut next)?;
+        change(&mut persisted)?;
+        persisted.persist()?;
+        self.defaults.with(|d| {
+            d.chat = persisted.chat;
+            d.translation = persisted.translation;
+        });
+        if ui.settings.get_untracked()
+            || self
+                .catalog
+                .with_untracked(|prev| prev.entries != next.entries)
+        {
+            self.settings_changed();
+        }
         self.catalog.with_untracked(|prev| {
             for tab in [Tab::Chat, Tab::Translate] {
                 if tab == Tab::Translate && self.deepl.get_untracked() {
@@ -178,8 +274,14 @@ impl Config {
     }
 
     fn engine(self, ui: Ui, deepl: bool) -> Result<(), &'static str> {
-        if self.deepl.get_untracked() != deepl {
+        if self.defaults.with(|d| d.deepl) != deepl {
             Storage::set_item(ENGINE, deepl.to_string()).map_err(|_| "pro.config.storage")?;
+            self.defaults.with(|d| d.deepl = deepl);
+        }
+        if self.deepl.get_untracked() != deepl {
+            if ui.settings.get_untracked() {
+                self.settings_changed();
+            }
             self.invalidate(ui, Tab::Translate);
             self.deepl.set(deepl);
         }
@@ -187,9 +289,7 @@ impl Config {
     }
 
     fn select(self, ui: Ui, tab: Tab, choice: Choice) -> Result<(), &'static str> {
-        let mut next = self.catalog.get_untracked();
-        next.select(tab, choice)?;
-        self.update(ui, next)?;
+        self.update(ui, |c| c.select(tab, choice.clone()))?;
         if tab == Tab::Translate {
             self.engine(ui, false)?;
         }
@@ -274,8 +374,10 @@ impl Config {
     }
 
     fn remove_entry(self, ui: Ui, id: u64, message: &'static str) {
-        let mut next = self.catalog.get_untracked();
-        let Some(accounts) = next.find(id).map(Instance::accounts) else {
+        let Some(accounts) = self
+            .catalog
+            .with_untracked(|c| c.find(id).map(Instance::accounts))
+        else {
             return;
         };
         self.temporary.with(|keys| {
@@ -283,15 +385,17 @@ impl Config {
                 keys.remove(&account);
             }
         });
-        next.remove(id);
-        let editing = next
-            .entries
-            .first()
-            .map(|i| i.id)
-            .unwrap_or_else(|| next.new_id());
-        match self.update(ui, next) {
+        match self.update(ui, |c| {
+            c.remove(id);
+            Ok(())
+        }) {
             Ok(()) => {
-                self.editing.set(editing);
+                self.editing.set(self.catalog.with_untracked(|c| {
+                    c.entries
+                        .first()
+                        .map(|i| i.id)
+                        .unwrap_or_else(|| c.new_id())
+                }));
                 self.ai_status.set(message);
             }
             Err(error) => self.ai_status.set(error),
@@ -512,12 +616,8 @@ impl Form {
         match self.source {
             Source::Ai(id) => {
                 let name = self.name.with(|name| name.trim().to_owned());
-                let mut catalog = config.catalog.get_untracked();
                 let instance = Instance::new(id, name, connection.clone());
-                if let Err(error) = catalog
-                    .save(instance)
-                    .and_then(|_| config.update(ui, catalog))
-                {
+                if let Err(error) = config.update(ui, |c| c.save(instance.clone())) {
                     status.set(error);
                     return;
                 }

@@ -5,6 +5,16 @@ use std::{
 
 pub type Point = (f32, f32);
 pub type Rect = (f32, f32, f32, f32);
+pub const MAX_PAGES: usize = 200_000;
+#[cfg(feature = "pro")]
+pub const MAX_PASSAGE_RECTS: usize = 96;
+#[cfg(feature = "pro")]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Passage {
+    pub page: usize,
+    pub text: String,
+    pub rects: Vec<Rect>,
+}
 pub type Outline = Vec<(Option<usize>, String, usize)>;
 
 // Avoid filesystem I/O while matching restored tabs. A Mac volume may
@@ -137,6 +147,9 @@ pub fn moved_tab_index(index: usize, from: usize, to: usize) -> usize {
 #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<[u8; 32]>,
+    pub identifying: bool,
     /// Outer None leaves the strip unchanged. An inner None is the Home tab.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Vec<Option<PathBuf>>>,
@@ -168,6 +181,26 @@ pub struct Tile {
     pub full: (u32, u32),
     pub region: (u32, u32, u32, u32),
     pub thumb: bool,
+}
+
+impl Tile {
+    // Both ends of the pipe derive this geometry independently. A preview
+    // is always a complete low-resolution page, never a native render hit.
+    pub fn tab_preview(page: usize, (w, h): Point, rotation: u8) -> Option<Self> {
+        if rotation > 3 || ![w, h].into_iter().all(|n| n.is_finite() && n > 0.) {
+            return None;
+        }
+        let (w, h) = if rotation % 2 == 1 { (h, w) } else { (w, h) };
+        let pixels = |side: f32| (side / w.max(h) * 600.).round().max(1.) as u32;
+        let full = (pixels(w), pixels(h));
+        Some(Self {
+            page,
+            rotation,
+            full,
+            region: (0, 0, full.0, full.1),
+            thumb: true,
+        })
+    }
 }
 
 /// Read only on demand. Keep document metadata out of frequent State updates.
@@ -270,12 +303,37 @@ pub enum Part {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Request {
     Ping,
+    Identify,
+    #[cfg(feature = "pro")]
+    Retrieve {
+        id: u64,
+        question: String,
+        tier: Option<crate::ocr::Tier>,
+        pages: Vec<usize>,
+    },
+    #[cfg(feature = "pro")]
+    CancelRetrieve(u64),
     Open {
         epoch: u64,
         path: PathBuf,
         password: Option<String>,
         page: usize,
         recent: bool,
+    },
+    /// Try the target without retiring the currently displayed document.
+    PrepareTab {
+        ticket: u64,
+        path: PathBuf,
+        page: usize,
+        preview_rotation: Option<u8>,
+        restore_tool: bool,
+    },
+    CommitTab {
+        ticket: u64,
+        epoch: u64,
+    },
+    DiscardTab {
+        ticket: u64,
     },
     Close,
     /// Validate a stable change at the current reading position.
@@ -351,14 +409,37 @@ pub struct Reply {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Pong,
-    #[serde(skip)]
+    Fingerprint(Option<[u8; 32]>),
+    #[cfg(feature = "pro")]
+    IndexProgress {
+        id: u64,
+        processed: usize,
+        total: usize,
+    },
+    #[cfg(feature = "pro")]
+    Retrieved {
+        id: u64,
+        result: Result<Vec<Passage>, PdfError>,
+        skipped: usize,
+    },
     RendererLost,
+    /// Still belongs to the outgoing epoch. A missing revision requires Open.
+    TabPrepared {
+        ticket: u64,
+        count: usize,
+        page: usize,
+        size: Point,
+        revision: Option<[u8; 32]>,
+        /// Already verified for small PDFs. Otherwise send Identify on commit.
+        fingerprint: Option<[u8; 32]>,
+        /// Only requested when no usable frame is available in the viewport.
+        preview: Option<(Tile, Vec<u8>)>,
+    },
     NoText(u64),
     SourceChanged,
     Refreshed {
         count: usize,
         size: Point,
-        #[cfg(feature = "pro")]
         revision: Option<[u8; 32]>,
     },
     Ready {
@@ -367,7 +448,6 @@ pub enum Event {
         size: Point,
         /// Original path for an explicit open, independent of the active tab.
         recent: Option<PathBuf>,
-        #[cfg(feature = "pro")]
         revision: Option<[u8; 32]>,
     },
     Failed(PdfError),
@@ -455,7 +535,31 @@ pub enum Event {
 
 #[cfg(test)]
 mod tests {
-    use super::PdfError;
+    use super::{PdfError, Tile};
+
+    #[test]
+    fn tab_preview_respects_orientation_and_clamps_the_short_side() {
+        for (rotation, expected) in [
+            (0, (400, 600)),
+            (1, (600, 400)),
+            (2, (400, 600)),
+            (3, (600, 400)),
+        ] {
+            let tile = Tile::tab_preview(5, (200., 300.), rotation).unwrap();
+            assert!(tile.thumb);
+            assert_eq!(tile.page, 5);
+            assert_eq!(tile.rotation, rotation);
+            assert_eq!(tile.full, expected);
+            assert_eq!(tile.region, (0, 0, expected.0, expected.1));
+        }
+        assert_eq!(
+            Tile::tab_preview(0, (0.1, 12000.), 3).unwrap().full,
+            (600, 1)
+        );
+        assert!(Tile::tab_preview(0, (10., 20.), 4).is_none());
+        assert!(Tile::tab_preview(0, (0., 20.), 0).is_none());
+        assert!(Tile::tab_preview(0, (10., f32::INFINITY), 0).is_none());
+    }
 
     #[test]
     fn only_pro_publishes_the_open_document_revision() {

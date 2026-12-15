@@ -95,6 +95,21 @@ impl Reader {
         let index = arg.as_u64().map(|n| n as usize).unwrap_or(active);
         let count = self.tabs.slots.len();
         match name {
+            "commitTab" => {
+                if let Some(ticket) = arg.as_u64() {
+                    self.finish_switch(ticket);
+                }
+            }
+            "tabWake" => {
+                if let Some(ticket) = arg.as_u64() {
+                    self.switch_timeout(ticket);
+                }
+            }
+            "restorePosition" => {
+                if let Ok((id, pos)) = <([u8; 32], Option<Position>)>::deserialize(arg) {
+                    self.restore_position(id, pos);
+                }
+            }
             "forgetPending" => {
                 for tab in self.tabs.slots.iter_mut().flatten() {
                     tab.requested_epoch = None;
@@ -166,12 +181,29 @@ impl Reader {
                     self.close(i);
                 }
             }
-            "nextTab" if count > 1 => self.activate((active + 1) % count),
-            "prevTab" if count > 1 => self.activate((active + count - 1) % count),
+            "nextTab" if count > 1 => self.activate((self.requested_tab() + 1) % count),
+            "prevTab" if count > 1 => self.activate((self.requested_tab() + count - 1) % count),
             "reopen" => {
                 if let Some(t) = self.tabs.closed.pop() {
                     self.open(t)
                 }
+            }
+            #[cfg(feature = "pro")]
+            "retrieve" => self.retrieve(arg),
+            #[cfg(feature = "pro")]
+            "cancelRetrieve" => {
+                if let Some(id) = arg.as_u64() {
+                    self.cancel_retrieval(id);
+                }
+            }
+            #[cfg(feature = "pro")]
+            "showPassage" => self.show_passage(arg),
+            #[cfg(feature = "pro")]
+            "clearPassage" => self.clear_chat_passages(arg.as_bool().unwrap_or(false)),
+            #[cfg(feature = "pro")]
+            "disableSavedOcr" => {
+                self.tabs.disable_saved_ocr();
+                self.search.options.ocr = false;
             }
             _ if self.tabs.current().is_none() => {}
             "properties" => {
@@ -206,6 +238,8 @@ impl Reader {
                 }
             }
             "showResults" => {
+                #[cfg(feature = "pro")]
+                self.clear_passage();
                 self.cancel_resize();
                 self.panel = if arg.as_bool().unwrap_or(false) {
                     self.compact_side = Side::Right;
@@ -220,6 +254,8 @@ impl Reader {
                 }
             }
             "showTool" => {
+                #[cfg(feature = "pro")]
+                self.clear_passage();
                 self.cancel_resize();
                 self.panel = Panel::Tool;
                 self.compact_side = Side::Right;
@@ -228,7 +264,7 @@ impl Reader {
             "search" => {
                 let query = arg.get("query").and_then(Value::as_str).unwrap_or_default();
                 let options = crate::protocol::FindOptions::deserialize(arg).unwrap_or_default();
-                self.find(query, options)
+                self.find(query, options, None)
             }
             "prevHit" => self.show_hit(-1),
             "nextHit" => self.show_hit(1),
@@ -325,6 +361,7 @@ impl Reader {
         }
     }
     pub(super) fn wheel(&mut self, e: &Wheel) {
+        self.identity.resume = None;
         self.image_copy.dismiss();
         if matches!(self.drag, Drag::Resize { .. }) {
             return;
@@ -335,7 +372,8 @@ impl Reader {
             self.rail_scroll = (self.rail_scroll + e.dy).clamp(0., self.rail_max());
         } else if columns.right > 0. && e.x >= columns.end() {
             if self.panel == Panel::Search {
-                self.search.scroll = (self.search.scroll + e.dy).clamp(0., self.results_max());
+                let scroll = (self.search.scroll + e.dy).clamp(0., self.results_max());
+                self.search.scroll_to(scroll);
             }
         } else if let Some(l) = &mut self.layout {
             if wheel_zooms(
@@ -382,7 +420,7 @@ impl Reader {
     }
     pub(super) fn cursor(&self, p: Point) -> Cursor {
         if self.layout.is_none() {
-            return if self.tabs.current().is_some() && contains(self.open_button(), p) {
+            return if self.show_open_status() && contains(self.open_button(), p) {
                 Cursor::Pointer
             } else {
                 Cursor::Default
@@ -491,6 +529,9 @@ impl Reader {
         };
         if *preference != width {
             *preference = width;
+            if side == Side::Right {
+                self.default_panel = width;
+            }
             self.cx.emit(event, json!(width as u32));
         }
     }
@@ -517,10 +558,11 @@ impl Reader {
                 self.mouse = (-1., -1.);
             }
             PointerKind::Down => {
+                self.identity.resume = None;
                 self.image_copy.dismiss();
                 self.drag = Drag::None;
                 if self.layout.is_none() {
-                    if self.tabs.current().is_some() && contains(self.open_button(), pos) {
+                    if self.show_open_status() && contains(self.open_button(), pos) {
                         if self.can_retry_renderer() {
                             self.restart_renderer(true);
                         } else {
@@ -709,7 +751,8 @@ impl Reader {
             }
             Drag::Results(grab) => {
                 if let Some(bar) = self.results_bar() {
-                    self.search.scroll = bar.fraction(y, grab) * self.results_max();
+                    self.search
+                        .scroll_to(bar.fraction(y, grab) * self.results_max());
                 }
             }
             Drag::Rail(grab) => {

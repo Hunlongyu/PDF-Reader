@@ -5,6 +5,69 @@ const PANEL_INSET: f32 = 11.;
 const BUTTON_INK: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x171b2a);
 pub(super) const LANGS: [&str; 8] = ["", "ZH", "EN", "JA", "DE", "FR", "ES", "KO"];
 
+// Only the visible tool follows the foreground workspace. Keep the last
+// value otherwise, so revisiting an unchanged answer never reparses Markdown
+// or assigns a fresh value to the native input.
+pub(super) fn held<T: Clone + PartialEq + 'static>(
+    shown: Memo<bool>,
+    source: Signal<T>,
+) -> Signal<T> {
+    let local = signal(source.get_untracked());
+    effect(move || {
+        if shown.get() {
+            source.with(|value| {
+                if local.with_untracked(|old| old != value) {
+                    local.set(value.clone());
+                }
+            });
+        }
+    });
+    local
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PanelVisible(pub(super) Memo<bool>);
+
+// A background job must not change the height of another book's scroll
+// content. Commands still target the live job, never these display values.
+#[derive(Clone, Copy)]
+struct JobDisplay {
+    shown: Memo<bool>,
+    busy: Signal<bool>,
+    reading: Signal<Option<Reading>>,
+    failed_read: Signal<Option<bool>>,
+    workers: Signal<usize>,
+    error: Signal<Option<&'static str>>,
+    partial: Signal<String>,
+}
+
+impl JobDisplay {
+    fn new(shown: Memo<bool>, job: Job) -> Self {
+        Self {
+            shown,
+            busy: held(shown, job.busy),
+            reading: held(shown, job.reading),
+            failed_read: held(shown, job.failed_read),
+            workers: held(shown, job.workers),
+            error: held(shown, job.error),
+            partial: held(shown, job.partial),
+        }
+    }
+}
+
+// Menus live in a window overlay, outside the hidden panel's subtree.
+pub(super) fn menu_open() -> Signal<bool> {
+    let open = signal(false);
+    if let Some(PanelVisible(shown)) = use_context() {
+        effect(move || {
+            if !shown.get() {
+                open.set(false);
+            }
+        });
+    }
+    open
+}
+
 pub(super) fn small_action(label: &'static str, press: impl Fn() + 'static) -> View {
     popup::command(label, ACCENT, press)
         .px(px(8.))
@@ -46,13 +109,49 @@ pub(super) fn page_link(ui: Ui, page: usize) -> View {
         )
 }
 
-fn services(ui: Ui, tab: Tab, editing: Signal<bool>) -> View {
+fn citations(ui: Ui, sources: Vec<Passage>, skipped: Option<usize>) -> View {
+    let mut links = view().gap(px(3.));
+    if let Some(count) = skipped {
+        links = links.child(
+            text(move || t!("pro.fulltext.skipped", count = count))
+                .text_size(px(CONTROL))
+                .text_color(SUBTLE),
+        );
+    }
+    links.children(sources.into_iter().enumerate().map(move |(idx, source)| {
+        let page = source.page.saturating_add(1);
+        let title = move || format!("[{}] {}", idx + 1, t!("find.page", page = page));
+        let snippet: String = source.text.chars().take(72).collect();
+        row()
+            .gap(px(6.))
+            .h(px(26.))
+            .px(px(6.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .role(AccessibilityRole::Button)
+            .label(title)
+            .hover(|s| s.bg(HOVER))
+            .on_press(move || ui.viewport.command("showPassage", json!(source)))
+            .child(text(title).text_size(px(CONTROL)).text_color(ACCENT))
+            .child(
+                text(snippet.replace(['\r', '\n'], " "))
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(CONTROL))
+                    .text_color(SUBTLE),
+            )
+    }))
+}
+
+fn services(ui: Ui, tab: Tab, editing: Signal<bool>, shown: Memo<bool>) -> View {
     let p = ui.pro;
     // Global settings can change the engine or remove the instance behind
     // this panel. Discard its pending model edit before showing the dialog.
     effect(move || {
-        if ui.settings.get() {
+        if !shown.get() || ui.settings.get() {
             editing.set(false);
+        } else if tab == Tab::Translate {
+            p.automatic.editing.set(editing.get());
         }
     });
     let mut line = row()
@@ -62,7 +161,7 @@ fn services(ui: Ui, tab: Tab, editing: Signal<bool>) -> View {
         .child(config::selector(ui, tab, editing));
     if tab == Tab::Chat {
         line = line.child(when(
-            move || !editing.get() && p.turns.with(|t| !t.is_empty()),
+            move || shown.get() && !editing.get() && p.turns.with(|t| !t.is_empty()),
             move || small_action("pro.clear", move || ui.clear_chat()),
         ));
     }
@@ -81,8 +180,7 @@ fn settings_key(tab: Tab) -> &'static str {
     }
 }
 
-fn feedback(ui: Ui, tab: Tab) -> View {
-    let job = ui.pro.job(tab);
+fn feedback(ui: Ui, tab: Tab, job: JobDisplay) -> View {
     view()
         .flex_none()
         .child(when(
@@ -114,7 +212,7 @@ fn feedback(ui: Ui, tab: Tab) -> View {
                             .text_color(AdaptiveColor::rgb(0xb13e29, 0xffb3a7)),
                     )
                     .child(
-                        action(|| t!("pro.dismiss"), move || job.cancel())
+                        action(|| t!("pro.dismiss"), move || ui.pro.job(tab).cancel())
                             .size(px(24.))
                             .child(icon(Icon::Close, 14., SUBTLE)),
                     ),
@@ -142,12 +240,11 @@ fn feedback(ui: Ui, tab: Tab) -> View {
         }))
 }
 
-fn send_button(ui: Ui, tab: Tab, editing: Signal<bool>) -> View {
+fn send_button(ui: Ui, tab: Tab, editing: Signal<bool>, job: JobDisplay) -> View {
     let p = ui.pro;
-    let job = p.job(tab);
     view().flex_none().child(dynamic(move || {
         if job.busy.get() {
-            return small_action("pro.stop", move || job.stop()).bg(TINT);
+            return small_action("pro.stop", move || p.job(tab).stop()).bg(TINT);
         }
         if let Some(selection) = job.failed_read.get() {
             return primary("pro.retry", move || ui.extract(tab, selection));
@@ -172,151 +269,167 @@ fn send_button(ui: Ui, tab: Tab, editing: Signal<bool>) -> View {
             } else {
                 p.source
             };
-            editing.get()
+            !job.shown.get()
+                || editing.get()
                 || job.reading.get().is_some()
+                || (tab == Tab::Chat
+                    && p.preferences.remember.get()
+                    && ui.state.with(|s| s.identifying))
                 || (tab == Tab::Chat && job.workers.get() >= 2)
                 || input.with(|s| s.trim().is_empty())
         })
     }))
 }
 
-pub(in crate::shell) fn chat(ui: Ui) -> View {
+pub(in crate::shell) fn chat(ui: Ui, shown: Memo<bool>) -> View {
+    provide_context(PanelVisible(shown));
     let p = ui.pro;
     let composer = element_ref();
-    p.preferences.restore_when_ready(ui);
+    #[cfg(feature = "bench-stages")]
+    p.observe_editor(composer, shown);
+    p.preferences.restore_when_ready(ui, shown);
+    let turns = held(shown, p.turns);
+    let job = JobDisplay::new(shown, p.chat);
+    let JobDisplay {
+        partial,
+        busy,
+        error,
+        ..
+    } = job;
+    let progress = held(shown, p.chat.progress);
+    let whole = held(shown, p.whole);
+    let excerpt = held(shown, p.excerpt);
     let inset = px(PANEL_INSET);
     let editing = signal(false);
-    let page = move || ui.state.with(|s| s.page);
-    let narrow = move || ui.state.with(|s| s.panel_width < 272);
+    let page = signal(None);
     effect(move || {
-        let streaming = p.chat.partial.with(|v| !v.is_empty());
-        if p.chat.error.get().is_some()
-            || streaming
-            || p.chat.busy.get()
-            || p.turns.with(|turns| !turns.is_empty())
-        {
-            set_timeout(Duration::from_millis(32), move || {
-                p.chat_scroll.scroll_to_end(false)
-            });
+        if shown.get() {
+            page.set(ui.state.with(|s| (s.panel_width >= 272).then_some(s.page)));
         }
     });
     view()
         .flex_1()
         .min_h(px(0.))
         .pb(px(10.))
-        .child(services(ui, Tab::Chat, editing).mx(inset))
+        .child(services(ui, Tab::Chat, editing, shown).mx(inset))
         .child(
             // The scrollbar overlays the scroll view. Keep the gutter inside
             // it so the thumb uses the panel margin, clear of text and actions.
-            scroll()
-                .element_ref(&p.chat_scroll)
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    view()
-                        .px(inset)
-                        .gap(px(12.))
-                        .pb(px(12.))
-                        .child(when(
-                            move || {
-                                p.turns.with(Vec::is_empty)
-                                    && !p.chat.busy.get()
-                                    && p.chat.partial.with(String::is_empty)
-                                    && p.chat.error.get().is_none()
-                            },
-                            move || {
-                                view()
-                                    .gap(px(9.))
-                                    .px(px(6.))
-                                    .pt(move || px((body_height(ui) * 0.12).clamp(8., 82.)))
-                                    .child(icon(Icon::Sparkles, 27., ACCENT))
-                                    .child(
-                                        text(|| t!("pro.chat.start"))
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(INK),
-                                    )
-                                    .child(
-                                        text(|| t!("pro.chat.help"))
-                                            .text_size(px(BODY))
+            p.transcript(shown).flex_1().min_h(px(0.)).child(
+                view()
+                    .px(inset)
+                    .gap(px(12.))
+                    .pb(px(12.))
+                    .child(when(
+                        move || {
+                            turns.with(Vec::is_empty)
+                                && !busy.get()
+                                && partial.with(String::is_empty)
+                                && error.get().is_none()
+                        },
+                        move || {
+                            view()
+                                .gap(px(9.))
+                                .px(px(6.))
+                                .pt(move || px((body_height(ui) * 0.12).clamp(8., 82.)))
+                                .child(icon(Icon::Sparkles, 27., ACCENT))
+                                .child(
+                                    text(|| t!("pro.chat.start"))
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(INK),
+                                )
+                                .child(
+                                    text(|| t!("pro.chat.help"))
+                                        .text_size(px(BODY))
+                                        .text_color(SUBTLE),
+                                )
+                        },
+                    ))
+                    .child(dynamic(move || {
+                        #[cfg(feature = "bench-stages")]
+                        if !turns.with_untracked(Vec::is_empty) {
+                            p.observe_answer();
+                        }
+                        view()
+                            .gap(px(14.))
+                            .selectable(true)
+                            .children(turns.get().into_iter().map(move |turn| {
+                                let mut question = view()
+                                    .ml(px(18.))
+                                    .bg(TINT)
+                                    .p(px(10.))
+                                    .gap(px(6.))
+                                    .rounded(px(9.));
+                                if let Some(excerpt) = turn.excerpt {
+                                    question = question.child(page_link(ui, excerpt.page)).child(
+                                        text(excerpt.text)
+                                            .truncate()
+                                            .text_size(px(CONTROL))
                                             .text_color(SUBTLE),
-                                    )
-                            },
-                        ))
-                        .child(dynamic(move || {
-                            view().gap(px(14.)).selectable(true).children(
-                                p.turns.get().into_iter().map(move |turn| {
-                                    let mut question = view()
-                                        .ml(px(18.))
-                                        .bg(TINT)
-                                        .p(px(10.))
-                                        .gap(px(6.))
-                                        .rounded(px(9.));
-                                    if let Some(excerpt) = turn.excerpt {
-                                        question =
-                                            question.child(page_link(ui, excerpt.page)).child(
-                                                text(excerpt.text)
+                                    );
+                                }
+                                let answer = view()
+                                    .gap(px(7.))
+                                    .child(question.child(
+                                        text(turn.question).text_size(px(HEADING)).text_color(INK),
+                                    ))
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(icon(Icon::Sparkles, 16., ACCENT))
+                                            .child(
+                                                text(turn.model)
+                                                    .flex_1()
                                                     .truncate()
                                                     .text_size(px(CONTROL))
                                                     .text_color(SUBTLE),
-                                            );
-                                    }
-                                    view()
-                                        .gap(px(7.))
-                                        .child(
-                                            question.child(
-                                                text(turn.question)
-                                                    .text_size(px(HEADING))
-                                                    .text_color(INK),
-                                            ),
-                                        )
-                                        .child(
-                                            row()
-                                                .gap(px(6.))
-                                                .child(icon(Icon::Sparkles, 16., ACCENT))
-                                                .child(
-                                                    text(turn.model)
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_size(px(CONTROL))
-                                                        .text_color(SUBTLE),
-                                                )
-                                                .child(copy(turn.answer.clone())),
-                                        )
-                                        .child(markdown::answer(turn.answer))
-                                }),
-                            )
-                        }))
-                        .child(dynamic(move || {
-                            let partial = p.chat.partial.get();
-                            if partial.is_empty() {
-                                return if p.chat.busy.get() {
-                                    view().child(
-                                        text(|| t!("pro.chat.generating"))
-                                            .text_color(ACCENT)
-                                            .text_size(px(BODY)),
+                                            )
+                                            .child(copy(turn.answer.clone())),
                                     )
+                                    .child(markdown::answer(turn.answer, false));
+                                if turn.sources.is_empty() {
+                                    answer
                                 } else {
-                                    view()
-                                };
-                            }
-                            let mut response = view().gap(px(5.));
-                            if !p.chat.busy.get() {
-                                response = response.child(
-                                    row()
-                                        .child(
-                                            text(|| t!("pro.chat.incomplete"))
-                                                .flex_1()
-                                                .text_color(SUBTLE)
-                                                .text_size(px(CONTROL)),
-                                        )
-                                        .child(copy(partial.clone())),
-                                );
-                            }
-                            response.child(markdown::answer(partial))
-                        }))
-                        .child(feedback(ui, Tab::Chat)),
-                ),
+                                    answer.child(citations(ui, turn.sources, turn.skipped))
+                                }
+                            }))
+                    }))
+                    .child(dynamic(move || {
+                        let partial = partial.get();
+                        if partial.is_empty() {
+                            return if busy.get() {
+                                view().child(
+                                    text(move || match progress.get() {
+                                        Some((done, total)) => {
+                                            t!("pro.fulltext.progress", done = done, total = total)
+                                        }
+                                        None => t!("pro.chat.generating"),
+                                    })
+                                    .text_color(ACCENT)
+                                    .text_size(px(BODY)),
+                                )
+                            } else {
+                                view()
+                            };
+                        }
+                        let mut response = view().gap(px(5.));
+                        if !busy.get() {
+                            response = response.child(
+                                row()
+                                    .child(
+                                        text(|| t!("pro.chat.incomplete"))
+                                            .flex_1()
+                                            .text_color(SUBTLE)
+                                            .text_size(px(CONTROL)),
+                                    )
+                                    .child(copy(partial.clone())),
+                            );
+                        }
+                        response.child(markdown::answer(partial, true))
+                    }))
+                    .child(feedback(ui, Tab::Chat, job)),
+            ),
         )
         .child(
             view()
@@ -328,8 +441,45 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                 .rounded(px(10.))
                 .p(move || px(if body_height(ui) < 344. { 4. } else { 8. }))
                 .gap(px(5.))
+                .child(when(whole, move || {
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            text(|| t!("pro.fulltext.pages"))
+                                .text_size(px(CONTROL))
+                                .text_color(SUBTLE),
+                        )
+                        .child(
+                            p.editor(p.page_range, element_ref(), |o| &mut o.pages)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .border_1()
+                                .border_color(LINE)
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .h(px(26.))
+                                .text_size(px(CONTROL))
+                                .text_color(INK)
+                                .label(|| t!("pro.fulltext.pages"))
+                                .placeholder(|| t!("pro.fulltext.example"))
+                                .max_length(128)
+                                .readonly(busy)
+                                .on_change(move |s: &str| {
+                                    if !shown.get_untracked() {
+                                        return;
+                                    }
+                                    p.page_range.set(s.into());
+                                    p.chat.error.set(None);
+                                })
+                                .on_submit(move |_: &str| {
+                                    if shown.get_untracked() {
+                                        composer.focus();
+                                    }
+                                }),
+                        )
+                }))
                 .child(dynamic(move || {
-                    let Some(excerpt) = p.excerpt.get() else {
+                    let Some(excerpt) = excerpt.get() else {
                         return view();
                     };
                     row()
@@ -357,16 +507,14 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                         .child(
                             action(|| t!("pro.detach"), move || p.excerpt.set(None))
                                 .size(px(24.))
-                                .disabled(p.chat.busy)
+                                .disabled(busy)
                                 .child(icon(Icon::Close, 13., SUBTLE)),
                         )
                 }))
                 .child(
-                    input()
-                        .element_ref(&composer)
+                    p.editor(p.question, composer, |o| &mut o.question)
                         .multiline(true)
                         .h(move || px(if body_height(ui) < 344. { 34. } else { 60. }))
-                        .value(p.question)
                         .bg(BAR)
                         .px(px(3.))
                         .py(px(4.))
@@ -374,9 +522,12 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                         .text_color(INK)
                         .placeholder(|| t!("pro.chat.send"))
                         .label(|| t!("pro.chat.send"))
-                        .readonly(p.chat.busy)
+                        .readonly(busy)
                         .submit_behavior(SubmitBehavior::Submit)
                         .on_change(move |s: &str| {
+                            if !shown.get_untracked() {
+                                return;
+                            }
                             p.question.set(s.into());
                             if !p.chat.busy.get_untracked() {
                                 p.chat.partial.set(String::new());
@@ -386,7 +537,7 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                             }
                         })
                         .on_submit(move |_: &str| {
-                            if !editing.get_untracked() {
+                            if shown.get_untracked() && !editing.get_untracked() {
                                 p.send(ui)
                             }
                         }),
@@ -406,28 +557,13 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                                 .hover(|s| s.bg(HOVER))
                                 .role(AccessibilityRole::Button)
                                 .label(|| t!("pro.chat.attach"))
-                                .disabled(p.chat.busy)
+                                .disabled(busy)
                                 .on_press(move || ui.extract(Tab::Chat, false))
                                 .child(icon(Icon::Document, 15., ACCENT))
                                 .child(
-                                    text(move || {
-                                        if narrow() {
-                                            t!("pro.chat.attach")
-                                        } else {
-                                            let doc = ui.tabs.with(|(paths, i)| {
-                                                paths
-                                                    .get(*i)
-                                                    .and_then(Option::as_deref)
-                                                    .map(file_label)
-                                                    .unwrap_or_default()
-                                            });
-                                            format!(
-                                                "{} · {} · {}",
-                                                t!("pro.chat.attach"),
-                                                page(),
-                                                doc
-                                            )
-                                        }
+                                    text(move || match page.get() {
+                                        None => t!("pro.chat.attach"),
+                                        Some(n) => format!("{} · {n}", t!("pro.chat.attach")),
                                     })
                                     .text_color(ACCENT)
                                     .truncate()
@@ -435,13 +571,27 @@ pub(in crate::shell) fn chat(ui: Ui) -> View {
                                     .text_size(px(CONTROL)),
                                 ),
                         )
+                        .child(
+                            small_action("pro.fulltext", move || {
+                                p.chat.cancel();
+                                p.excerpt.set(None);
+                                p.page_range.set(String::new());
+                                p.whole.set(!p.whole.get_untracked());
+                                composer.focus();
+                            })
+                            .disabled(busy)
+                            .bg(move || if whole.get() { TINT } else { CLEAR })
+                            .hover(|s| s.bg(move || if whole.get() { TINT } else { HOVER })),
+                        )
                         .child(chat_settings::prompt_menu(ui, composer))
-                        .child(send_button(ui, Tab::Chat, editing)),
+                        .child(send_button(ui, Tab::Chat, editing, job)),
                 ),
         )
         .child(
             text(move || {
-                if body_height(ui) < 344. {
+                if whole.get() {
+                    t!("pro.fulltext.privacy")
+                } else if body_height(ui) < 344. {
                     t!("pro.privacy.short")
                 } else {
                     t!("pro.chat.privacy")
@@ -462,10 +612,11 @@ fn language_name(code: &str) -> String {
     }
 }
 
-fn language(p: Workspace, source: bool) -> View {
+fn language(p: Workspace, source: bool, job: JobDisplay) -> View {
     let current = if source { p.from } else { p.to };
+    let selected = held(job.shown, current);
     let trigger = element_ref();
-    let open = signal(false);
+    let open = menu_open();
     let label = if source {
         "pro.source.lang"
     } else {
@@ -487,7 +638,7 @@ fn language(p: Workspace, source: bool) -> View {
         .label(move || t!(label))
         .on_press(move || open.set(!open.get()))
         .child(
-            text(move || language_name(current.get()))
+            text(move || language_name(selected.get()))
                 .flex_1()
                 .truncate()
                 .text_color(INK)
@@ -531,33 +682,41 @@ fn language(p: Workspace, source: bool) -> View {
                 ),
             )
         }))
-        .disabled(p.translate.busy)
+        .disabled(job.busy)
 }
 
-pub(in crate::shell) fn translation(ui: Ui) -> View {
+pub(in crate::shell) fn translation(ui: Ui, shown: Memo<bool>) -> View {
+    provide_context(PanelVisible(shown));
     // Keep the source, action and output reachable even at minimum height.
     view().flex_1().min_h(px(0.)).child(
-        scroll()
+        ui.pro
+            .translation_scroll(shown)
             .flex_1()
             .min_h(px(0.))
-            .child(translation_content(ui)),
+            .child(translation_content(ui, shown)),
     )
 }
 
-fn translation_content(ui: Ui) -> View {
+fn translation_content(ui: Ui, shown: Memo<bool>) -> View {
     let p = ui.pro;
-    let editing = p.automatic.editing;
+    let editing = signal(false);
+    let job = JobDisplay::new(shown, p.translate);
+    let source_page = held(shown, p.source_page);
+    let translation = held(shown, p.translation);
+    let editor = element_ref();
+    #[cfg(feature = "bench-stages")]
+    p.observe_editor(editor, shown);
     view()
         .px(px(PANEL_INSET))
         .pb(px(10.))
         .gap(px(8.))
-        .child(services(ui, Tab::Translate, editing))
+        .child(services(ui, Tab::Translate, editing, shown))
         .child(
             row()
                 .flex_none()
-                .child(language(p, true))
+                .child(language(p, true, job))
                 .child(icon(Icon::Forward, 15., SUBTLE).mx(px(5.)))
-                .child(language(p, false)),
+                .child(language(p, false, job)),
         )
         .child(
             view()
@@ -579,18 +738,18 @@ fn translation_content(ui: Ui) -> View {
                                 .text_size(px(CONTROL)),
                         )
                         .child(view().ml(px(6.)).flex_1().child(dynamic(move || {
-                            match p.source_page.get() {
+                            match source_page.get() {
                                 Some(page) => page_link(ui, page),
                                 None => view(),
                             }
                         })))
                         .child(
                             small_action("pro.read", move || ui.extract(Tab::Translate, false))
-                                .disabled(p.translate.busy),
+                                .disabled(job.busy),
                         ),
                 )
                 .child(
-                    input()
+                    p.editor(p.source, editor, |o| &mut o.source)
                         .flex_1()
                         .min_h(px(0.))
                         .multiline(true)
@@ -599,11 +758,14 @@ fn translation_content(ui: Ui) -> View {
                         .text_color(INK)
                         .px(px(9.))
                         .py(px(4.))
-                        .value(p.source)
-                        .readonly(move || p.translate.busy.get() && !p.config.auto_translate.get())
+                        .readonly(move || job.busy.get() && !p.config.auto_translate.get())
                         .placeholder(|| t!("pro.paste"))
                         .label(|| t!("pro.source"))
-                        .on_change(move |s: &str| ui.set_translation_source(s, None, true)),
+                        .on_change(move |s: &str| {
+                            if shown.get_untracked() {
+                                ui.set_translation_source(s, None, true);
+                            }
+                        }),
                 ),
         )
         .child(
@@ -623,21 +785,23 @@ fn translation_content(ui: Ui) -> View {
                     .text_color(SUBTLE)
                     .text_size(px(11.)),
                 )
-                .child(send_button(ui, Tab::Translate, editing)),
+                .child(send_button(ui, Tab::Translate, editing, job)),
         )
-        .child(feedback(ui, Tab::Translate))
+        .child(feedback(ui, Tab::Translate, job))
         .child(
             view()
                 .selectable(true)
-                .child(when(p.translate.busy, || {
+                .child(when(job.busy, || {
                     text(|| t!("pro.working"))
                         .text_size(px(BODY))
                         .text_color(ACCENT)
                 }))
                 .child(dynamic(move || {
-                    let Some((provider, answer)) = p.translation.get() else {
+                    let Some((provider, answer)) = translation.get() else {
                         return view();
                     };
+                    #[cfg(feature = "bench-stages")]
+                    p.observe_answer();
                     view()
                         .gap(px(7.))
                         .pb(px(14.))
@@ -656,4 +820,38 @@ fn translation_content(ui: Ui) -> View {
                         .child(text(answer).text_color(INK).text_size(px(HEADING)))
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returning_to_an_unchanged_answer_does_not_rebuild_it() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, (shown, source, local, paints)) = nsh_core::element::create_root(|| {
+            let shown = signal(true);
+            let source = signal("first");
+            let local = held(computed(move || shown.get()), source);
+            let paints = stored(Vec::new());
+            effect(move || paints.with(|values| values.push(local.get())));
+            (shown, source, local, paints)
+        });
+        batch(|| {
+            source.set("another book");
+            shown.set(false);
+        });
+        assert_eq!(local.get(), "first");
+        batch(|| {
+            shown.set(true);
+            source.set("first");
+        });
+        assert_eq!(paints.get(), ["first"]);
+        shown.set(false);
+        source.set("finished in background");
+        shown.set(true);
+        assert_eq!(paints.get(), ["first", "finished in background"]);
+        owner.dispose();
+    }
 }

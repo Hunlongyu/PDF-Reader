@@ -19,7 +19,7 @@ struct Prompt {
 
 #[derive(Clone, Copy)]
 pub(super) struct Preferences {
-    remember: Signal<bool>,
+    pub(super) remember: Signal<bool>,
     pub(super) has_saved: Signal<bool>,
     prompts: Signal<Vec<Prompt>>,
 }
@@ -40,15 +40,34 @@ impl Preferences {
     pub(super) fn document(self, ui: Ui) -> Option<Revision> {
         self.remember
             .get()
-            .then(|| ui.state.with(|s| s.revision))
+            .then(|| ui.state.with(|s| s.fingerprint))
             .flatten()
     }
 
-    pub(super) fn restore_when_ready(self, ui: Ui) {
+    pub(super) fn migrate(self, ui: Ui) {
+        if !crate::perf::isolated()
+            && let Some(id) = self.document(ui)
+            && let Some(old) = ui.state.with_untracked(|s| s.revision)
+            && let Err(key) = archive::migrate(old, id)
+        {
+            show_error(t!("pro.chat"), t!(key));
+        }
+    }
+
+    pub(super) fn restore_when_ready(self, ui: Ui, shown: Memo<bool>) {
         // Do not load text from a locked PDF until it has actually opened.
-        let active = computed(move || self.document(ui));
+        let checked = std::cell::Cell::new(None);
         effect(move || {
-            let Some(revision) = active.get() else { return };
+            if !shown.get() {
+                return;
+            }
+            let Some(revision) = self.document(ui) else {
+                checked.set(None);
+                return;
+            };
+            if checked.replace(Some(revision)) == Some(revision) {
+                return;
+            }
             let p = ui.pro;
             if p.turns.with_untracked(Vec::is_empty) && !p.chat.busy.get_untracked() {
                 match archive::load(revision) {
@@ -91,7 +110,7 @@ fn prepare_question(draft: &str, prompt: &str) -> String {
 pub(super) fn prompt_menu(ui: Ui, composer: ElementRef) -> View {
     let p = ui.pro;
     let anchor = element_ref();
-    let open = signal(false);
+    let open = view::menu_open();
     action(|| t!("pro.prompts"), move || open.set(!open.get()))
         .size(px(28.))
         .element_ref(&anchor)
@@ -163,6 +182,9 @@ fn history_settings(ui: Ui) -> View {
                 }
                 confirm.set(false);
                 prefs.remember.set(enable);
+                if enable {
+                    prefs.migrate(ui);
+                }
             },
         ))
         .child(when(prefs.has_saved, move || {
@@ -181,12 +203,13 @@ fn history_settings(ui: Ui) -> View {
                             return;
                         }
                         ui.pro.clear_session();
+                        ui.viewport.command("clearPassage", json!(true));
                         ui.pro.deferred.with(|waiting| {
                             if let Some(doc) = waiting {
                                 doc.clear_chat();
                             }
                         });
-                        ui.panel.clear_suspended_chats();
+                        ui.panel.clear_suspended_chats(None);
                         prefs.has_saved.set(false);
                     }))
             }))

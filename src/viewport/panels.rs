@@ -103,7 +103,8 @@ impl Reader {
                 Side::Right => right = width,
             }
         }
-        let loaded = self.layout.is_some();
+        let loaded =
+            self.layout.is_some() || (self.tabs.current().is_some() && self.open_error.is_none());
         Columns::layout(
             self.size.0,
             (loaded && self.sidebar.open).then_some(left),

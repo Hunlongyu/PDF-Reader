@@ -1,6 +1,7 @@
 //! Document-scoped tools. Automatic translation is opt-in and only runs in the visible panel.
 use super::*;
 use crate::pro_service::{self, Task};
+use crate::protocol::Passage;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -10,9 +11,13 @@ mod archive;
 mod automatic;
 mod chat_settings;
 mod config;
+mod fulltext;
 mod markdown;
 mod ocr;
+mod offsets;
 mod proxy_settings;
+#[cfg(feature = "bench-stages")]
+mod switch_bench;
 mod view;
 use super::panel::Tab;
 use automatic::Automatic;
@@ -35,6 +40,10 @@ struct Excerpt {
 struct Turn {
     question: String,
     excerpt: Option<Excerpt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<Passage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped: Option<usize>,
     answer: String,
     model: String,
     // Restored messages are for reading, never implicit context for a new session.
@@ -66,6 +75,13 @@ fn history(turns: &[Turn], account: &str) -> Vec<(String, String)> {
 #[derive(Default)]
 pub(super) struct Document {
     revision: Option<Revision>,
+    models: Option<config::PanelModels>,
+    offsets: offsets::Offsets,
+    chat: SuspendedJob,
+    translate: SuspendedJob,
+    recognition: SuspendedJob,
+    whole: bool,
+    page_range: String,
     saved: bool,
     turns: Vec<Turn>,
     question: String,
@@ -86,9 +102,36 @@ struct Reading {
     auto_translate: bool,
 }
 
+// A submitted request belongs to one open document. The foreground job or
+// that document's snapshot owns it. Timers and workers only hold weak handles.
+type Completion = Result<Box<dyn FnOnce()>, &'static str>;
+
+#[derive(Default)]
+struct RequestState {
+    cancel: Arc<AtomicBool>,
+    stream: Option<Arc<Mutex<String>>>,
+    finished: std::cell::RefCell<Option<Completion>>,
+}
+
+impl Drop for RequestState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct SuspendedJob {
+    request: Option<Rc<RequestState>>,
+    partial: String,
+    error: Option<&'static str>,
+    failed_read: Option<bool>,
+}
+
 #[derive(Clone, Copy)]
 struct Job {
-    pending: Stored<Option<Arc<AtomicBool>>>,
+    lookup: Stored<Option<fulltext::Pending>>,
+    progress: Signal<Option<(usize, usize)>>,
+    pending: Stored<Option<Rc<RequestState>>>,
     busy: Signal<bool>,
     error: Signal<Option<&'static str>>,
     partial: Signal<String>,
@@ -101,6 +144,8 @@ struct Job {
 impl Job {
     fn new() -> Self {
         Self {
+            lookup: stored(None),
+            progress: signal(None),
             pending: stored(None),
             busy: signal(false),
             error: signal(None),
@@ -112,9 +157,11 @@ impl Job {
     }
 
     fn stop(self) {
-        if let Some(flag) = self.pending.replace(None) {
-            flag.store(true, Ordering::Release);
+        if let Some(lookup) = self.lookup.replace(None) {
+            lookup.cancel();
         }
+        self.progress.set(None);
+        self.pending.replace(None);
         self.busy.set(false);
         self.reading.set(None);
         self.failed_read.set(None);
@@ -126,6 +173,64 @@ impl Job {
         self.partial.set(String::new());
     }
 
+    fn suspend(self) -> SuspendedJob {
+        // Local extraction uses the single active PDF worker. Never restart
+        // a send, selection read or automatic translation on another PDF.
+        let interrupted = self.progress.get_untracked().is_some()
+            || self
+                .reading
+                .get_untracked()
+                .is_some_and(|read| !read.auto_fill);
+        SuspendedJob {
+            request: self.pending.replace(None),
+            partial: self.partial.get_untracked(),
+            error: if interrupted {
+                Some("pro.error.cancelled")
+            } else {
+                self.error.get_untracked()
+            },
+            failed_read: self.failed_read.get_untracked(),
+        }
+    }
+
+    fn resume(self, saved: SuspendedJob) {
+        self.partial.set(saved.partial);
+        self.error.set(saved.error);
+        self.failed_read.set(saved.failed_read);
+        if let Some(request) = saved.request {
+            self.busy.set(true);
+            self.pending.replace(Some(request.clone()));
+            self.deliver(&request);
+        }
+    }
+
+    fn current(self, request: &Rc<RequestState>) -> bool {
+        self.pending
+            .try_with(|pending| pending.as_ref().is_some_and(|r| Rc::ptr_eq(r, request)))
+            == Some(true)
+    }
+
+    fn deliver(self, request: &Rc<RequestState>) {
+        if !self.current(request) {
+            return;
+        }
+        if let Some(buffer) = &request.stream {
+            self.flush(buffer);
+        }
+        let Some(reply) = request.finished.take() else {
+            return;
+        };
+        self.pending.replace(None);
+        self.busy.set(false);
+        match reply {
+            Ok(success) => {
+                self.partial.set(String::new());
+                success();
+            }
+            Err(key) => self.error.set(Some(key)),
+        }
+    }
+
     fn flush(self, buffer: &Mutex<String>) {
         let delta = std::mem::take(&mut *buffer.lock().unwrap());
         if !delta.is_empty() {
@@ -135,17 +240,20 @@ impl Job {
 
     // Batch token notifications so a long response doesn't force layout for
     // every token. Only the current job may touch this document's composer.
-    fn poll(self, flag: Arc<AtomicBool>, buffer: Arc<Mutex<String>>) {
+    fn poll(self, pending: std::rc::Weak<RequestState>) {
         set_timeout(Duration::from_millis(60), move || {
-            if self
-                .pending
-                .try_with(|current| current.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flag)))
-                != Some(true)
-            {
+            let Some(request) = pending.upgrade() else {
+                return;
+            };
+            if request.finished.borrow().is_some() {
                 return;
             }
-            self.flush(&buffer);
-            self.poll(flag, buffer);
+            if self.current(&request)
+                && let Some(buffer) = &request.stream
+            {
+                self.flush(buffer);
+            }
+            self.poll(pending);
         });
     }
 
@@ -158,22 +266,25 @@ impl Job {
         success: impl FnOnce(String) + 'static,
     ) {
         self.cancel();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.pending.replace(Some(flag.clone()));
+        let state = Rc::new(RequestState {
+            stream: matches!(request, Task::Chat { .. }).then(Default::default),
+            cancel: Arc::default(),
+            finished: Default::default(),
+        });
+        let pending = Rc::downgrade(&state);
+        let worker = state.cancel.clone();
+        let output = state.stream.clone();
+        self.pending.replace(Some(state));
         self.busy.set(true);
         self.workers.update(|n| *n += 1);
         let service = config.service(route);
         // A panel can unmount while a request is pending. The reader owns
         // the completion, and a cancelled job may never publish its result.
         owner.run(|| {
-            let stream = matches!(request, Task::Chat { .. }).then(|| {
-                let buffer = Arc::new(Mutex::new(String::new()));
-                self.poll(flag.clone(), buffer.clone());
-                buffer
-            });
+            if output.is_some() {
+                self.poll(pending.clone());
+            }
             spawn(async move {
-                let worker = flag.clone();
-                let output = stream.clone();
                 let reply = blocking(move || {
                     let service = service()?;
                     if let Some(buffer) = output {
@@ -187,23 +298,11 @@ impl Job {
                 .await
                 .unwrap_or(Err("pro.error.service"));
                 self.workers.update(|n| *n -= 1);
-                if flag.load(Ordering::Acquire) {
-                    return;
-                }
-                self.pending.replace(None);
-                self.busy.set(false);
-                match reply {
-                    Ok(text) => {
-                        self.partial.set(String::new());
-                        success(text);
-                    }
-                    Err(key) => {
-                        // Include the final, not-yet-polled tokens on truncation.
-                        if let Some(buffer) = stream {
-                            self.flush(&buffer);
-                        }
-                        self.error.set(Some(key));
-                    }
+                if let Some(state) = pending.upgrade() {
+                    let completion: Completion =
+                        reply.map(|s| Box::new(move || success(s)) as Box<dyn FnOnce()>);
+                    state.finished.replace(Some(completion));
+                    self.deliver(&state);
                 }
             });
         });
@@ -212,11 +311,15 @@ impl Job {
 
 #[derive(Clone, Copy)]
 pub(super) struct Workspace {
+    #[cfg(feature = "bench-stages")]
+    probe: Stored<Option<switch_bench::Probe>>,
     owner: Owner,
     config: Config,
     proxy: proxy_settings::Settings,
     preferences: chat_settings::Preferences,
     deferred: Stored<Option<Document>>,
+    pub(super) restoring: Signal<bool>,
+    pending_selection: Stored<Option<Tab>>,
     revision: Stored<Option<Revision>>,
     saved: Stored<bool>,
     pub(super) settings_requested: Stored<Option<Tab>>,
@@ -230,6 +333,8 @@ pub(super) struct Workspace {
     pub(super) search_scans: Signal<bool>,
     automatic: Automatic,
     turns: Signal<Vec<Turn>>,
+    whole: Signal<bool>,
+    page_range: Signal<String>,
     question: Signal<String>,
     excerpt: Signal<Option<Excerpt>>,
     source: Signal<String>,
@@ -237,7 +342,7 @@ pub(super) struct Workspace {
     from: Signal<&'static str>,
     to: Signal<&'static str>,
     translation: Signal<Option<(String, String)>>,
-    chat_scroll: ElementRef,
+    offsets: Stored<offsets::Offsets>,
 }
 
 impl Workspace {
@@ -252,12 +357,16 @@ impl Workspace {
                 .unwrap_or(fallback)
         };
         let proxy = proxy_settings::Settings::new();
-        let this = Self {
+        Self {
+            #[cfg(feature = "bench-stages")]
+            probe: stored(None),
             owner: Owner::current(),
             config: Config::new(proxy.current),
             proxy,
             preferences: chat_settings::Preferences::new(),
             deferred: stored(None),
+            restoring: signal(false),
+            pending_selection: stored(None),
             revision: stored(None),
             saved: stored(false),
             settings_requested: stored(None),
@@ -271,6 +380,8 @@ impl Workspace {
             search_scans: signal(false),
             automatic: Automatic::new(),
             turns: signal(Vec::new()),
+            whole: signal(false),
+            page_range: signal(String::new()),
             question: signal(String::new()),
             excerpt: signal(None),
             source: signal(String::new()),
@@ -285,21 +396,12 @@ impl Workspace {
                 },
             )),
             translation: signal(None),
-            chat_scroll: element_ref(),
-        };
-        cleanup(move || {
-            for job in [this.chat, this.translate] {
-                job.pending.try_with(|pending| {
-                    if let Some(flag) = pending {
-                        flag.store(true, Ordering::Release);
-                    }
-                });
-            }
-        });
-        this
+            offsets: stored(offsets::Offsets::default()),
+        }
     }
 
     pub(super) fn refresh(self, replaced: bool) {
+        self.pending_selection.replace(None);
         self.recognition.cancel();
         self.recognized.set(String::new());
         self.recognized_page.set(None);
@@ -316,12 +418,19 @@ impl Workspace {
         self.source_page.set(None);
     }
 
-    pub(super) fn snapshot(self) -> Document {
+    pub(super) fn snapshot(self, tools: &[Tab]) -> Document {
         if let Some(waiting) = self.deferred.replace(None) {
             return waiting;
         }
         Document {
             revision: self.revision.with(|v| *v),
+            models: Some(self.config.snapshot(tools)),
+            offsets: self.offsets.get(),
+            chat: self.chat.suspend(),
+            translate: self.translate.suspend(),
+            recognition: self.recognition.suspend(),
+            whole: self.whole.get_untracked(),
+            page_range: self.page_range.get_untracked(),
             saved: self.saved.with(|v| *v),
             turns: self.turns.get_untracked(),
             question: self.question.get_untracked(),
@@ -338,11 +447,13 @@ impl Workspace {
     // A tab path alone doesn't identify a file. Wait until the worker has
     // opened (and, if necessary, unlocked) it before restoring any excerpts.
     pub(super) fn switch_to(self, doc: Document) {
+        self.pending_selection.replace(None);
+        self.restoring.set(doc.revision.is_some());
         self.deferred.replace(doc.revision.map(|_| doc));
         self.restore(Document::default());
     }
 
-    pub(super) fn opened(self, revision: Option<Revision>) {
+    pub(super) fn opened(self, ui: Ui, revision: Option<Revision>) {
         if let Some(doc) = self.deferred.replace(None) {
             if doc.matches(revision) {
                 self.restore(doc);
@@ -351,19 +462,28 @@ impl Workspace {
             self.restore(Document::default());
         }
         self.revision.replace(revision);
+        if self.restoring.get_untracked() {
+            self.restoring.set(false);
+            if let Some(tab) = self.pending_selection.replace(None) {
+                ui.extract(tab, true);
+            }
+        }
     }
 
     fn restore(self, doc: Document) {
+        self.config.restore(doc.models);
+        self.offsets.replace(doc.offsets);
         self.revision.replace(doc.revision);
         self.saved.replace(doc.saved);
         self.recognition.cancel();
         self.recognized.set(doc.recognized);
         self.recognized_page.set(doc.recognized_page);
-        self.search_scans.set(false);
         self.chat.cancel();
         self.automatic.cancel();
         self.translate.cancel();
         self.turns.set(doc.turns);
+        self.whole.set(doc.whole);
+        self.page_range.set(doc.page_range);
         self.question.set(doc.question);
         self.excerpt.set(doc.excerpt);
         self.source.set(doc.source);
@@ -373,6 +493,9 @@ impl Workspace {
             self.to.set(to);
         }
         self.translation.set(doc.translation);
+        self.chat.resume(doc.chat);
+        self.translate.resume(doc.translate);
+        self.recognition.resume(doc.recognition);
     }
 
     fn job(self, tab: Tab) -> Job {
@@ -417,7 +540,7 @@ impl Ui {
             };
             if error.is_some() {
                 if matches!(error, Some("pro.ocr.missing" | "pro.ocr.invalid")) {
-                    p.models.unavailable(error);
+                    p.models.unavailable(self, error);
                 }
                 if read.auto_fill {
                     p.automatic.cancel();
@@ -445,8 +568,9 @@ impl Ui {
 impl Workspace {
     fn send(self, ui: Ui) {
         let question = self.question.get_untracked().trim().to_owned();
-        if ui.state.with_untracked(|s| s.count == 0)
-            || self.chat.failed_read.get().is_some()
+        if ui.state.with_untracked(|s| {
+            s.count == 0 || s.identifying && self.preferences.remember.get_untracked()
+        }) || self.chat.failed_read.get().is_some()
             || question.is_empty()
             || self.chat.busy.get()
             || self.chat.workers.get_untracked() >= 2
@@ -454,28 +578,64 @@ impl Workspace {
         {
             return;
         }
-        let excerpt = self.excerpt.get_untracked();
+        if question
+            .chars()
+            .nth(crate::protocol::MAX_PRO_TEXT_CHARS)
+            .is_some()
+        {
+            self.chat.error.set(Some("pro.error.limit"));
+            return;
+        }
         let Some(route) = self.config.route(Tab::Chat) else {
             self.chat.error.set(Some("pro.error.instance"));
             return;
         };
+        if self.whole.get_untracked() {
+            self.retrieve(ui, question, route);
+            return;
+        }
+        self.ask(
+            ui,
+            question,
+            route,
+            Vec::new(),
+            0,
+            self.preferences.document(ui),
+        );
+    }
+
+    fn ask(
+        self,
+        ui: Ui,
+        question: String,
+        route: config::Route,
+        sources: Vec<Passage>,
+        skipped: usize,
+        save_to: Option<Revision>,
+    ) {
+        let excerpt = self.excerpt.get_untracked();
         let account = route.conversation(self.config);
         let task = Task::Chat {
             history: self.turns.with_untracked(|turns| history(turns, &account)),
             question: question.clone(),
-            context: excerpt
-                .as_ref()
-                .map_or_else(String::new, |e| e.text.clone()),
+            context: if sources.is_empty() {
+                excerpt
+                    .as_ref()
+                    .map_or_else(String::new, |e| e.text.clone())
+            } else {
+                fulltext::context(&sources, skipped)
+            },
             chinese: i18n::display_locale().language() == "zh",
         };
         let model = route.label.clone();
-        let save_to = self.preferences.document(ui);
         self.chat
             .run(self.owner, self.config, route, task, move |answer| {
                 let turn = Turn {
                     question,
                     answer,
                     excerpt,
+                    sources,
+                    skipped: (skipped > 0).then_some(skipped),
                     model,
                     account,
                 };
@@ -502,6 +662,9 @@ impl Workspace {
     }
 
     fn clear_session(self) {
+        self.offsets.with(|o| o.clear_chat());
+        self.whole.set(false);
+        self.page_range.set(String::new());
         self.saved.replace(false);
         self.chat.cancel();
         self.turns.set(Vec::new());
@@ -553,11 +716,16 @@ impl Ui {
                 return;
             }
             self.pro.preferences.has_saved.set(archive::has_saved());
+            self.panel.clear_suspended_chats(Some(revision));
         }
         self.pro.clear_session();
+        self.send("clearPassage");
     }
 
     pub(super) fn cancel_tool(self, tab: Tab) {
+        if self.pro.pending_selection.get() == Some(tab) {
+            self.pro.pending_selection.replace(None);
+        }
         if tab == Tab::Translate {
             self.pro.automatic.cancel();
         }
@@ -566,12 +734,18 @@ impl Ui {
 
     pub(super) fn use_selection(self, tab: Tab) {
         self.show_tool(tab);
-        self.extract(tab, true);
+        if self.pro.restoring.get_untracked() {
+            self.pro.pending_selection.replace(Some(tab));
+        } else {
+            self.extract(tab, true);
+        }
     }
 
     fn extract(self, tab: Tab, selection: bool) {
         self.cancel_tool(tab);
         if tab == Tab::Chat {
+            self.pro.whole.set(false);
+            self.pro.page_range.set(String::new());
             self.pro.excerpt.set(None);
         } else if tab == Tab::Ocr {
             self.pro.recognized.set(String::new());
@@ -616,11 +790,21 @@ impl Ui {
 }
 
 impl Document {
+    pub(in crate::shell) fn clear_if_matching(&mut self, only: Option<Revision>) {
+        if only.is_none() || self.matches(only) {
+            self.clear_chat();
+        }
+    }
+
     fn matches(&self, revision: Option<Revision>) -> bool {
         revision.is_some() && self.revision == revision
     }
 
     pub(in crate::shell) fn clear_chat(&mut self) {
+        self.offsets.clear_chat();
+        self.chat = SuspendedJob::default();
+        self.whole = false;
+        self.page_range.clear();
         self.saved = false;
         self.turns.clear();
         self.question.clear();
@@ -631,6 +815,55 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_arriving_on_another_tab_is_delivered_once_to_its_owner() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, (job, delivered)) = nsh_core::element::create_root(|| (Job::new(), signal(0)));
+        let first = Rc::new(RequestState::default());
+        job.pending.replace(Some(first.clone()));
+        job.busy.set(true);
+        job.partial.set("partial A".into());
+        let a = job.suspend();
+        job.cancel();
+        let second = Rc::new(RequestState::default());
+        job.pending.replace(Some(second.clone()));
+        job.busy.set(true);
+        job.partial.set("partial B".into());
+        first
+            .finished
+            .replace(Some(Ok(Box::new(move || delivered.update(|n| *n += 1)))));
+        job.deliver(&first);
+        assert_eq!(delivered.get_untracked(), 0);
+        assert_eq!(job.partial.get_untracked(), "partial B");
+        assert!(job.current(&second));
+        let b = job.suspend();
+        job.cancel();
+        job.resume(a);
+        job.deliver(&first);
+        assert_eq!(delivered.get_untracked(), 1);
+        assert!(!job.busy.get_untracked());
+        assert!(job.partial.get_untracked().is_empty());
+        job.resume(b);
+        assert!(job.busy.get_untracked());
+        assert_eq!(job.partial.get_untracked(), "partial B");
+        assert!(job.current(&second));
+        owner.dispose();
+    }
+
+    #[test]
+    fn closing_a_suspended_document_signals_cancellation_and_discards_late_output() {
+        let request = Rc::new(RequestState::default());
+        let worker = request.cancel.clone();
+        let pending = Rc::downgrade(&request);
+        let mut doc = Document::default();
+        doc.chat.request = Some(request);
+        assert!(!worker.load(Ordering::Acquire));
+        doc.clear_chat();
+        assert!(worker.load(Ordering::Acquire));
+        assert!(pending.upgrade().is_none());
+    }
 
     #[test]
     fn tab_restore_requires_the_same_open_document_and_clear_removes_drafts() {
@@ -646,7 +879,9 @@ mod tests {
         assert!(!doc.matches(Some([7; 32])));
         assert!(!doc.matches(None));
         assert!(!Document::default().matches(None));
-        doc.clear_chat();
+        doc.clear_if_matching(Some([7; 32]));
+        assert!(doc.saved && !doc.question.is_empty());
+        doc.clear_if_matching(Some([3; 32]));
         assert!(!doc.saved && doc.question.is_empty() && doc.excerpt.is_none());
         assert_eq!(doc.source, "translation");
     }
@@ -655,6 +890,8 @@ mod tests {
     fn history_is_limited_to_the_current_service() {
         let turn = |account: &str| Turn {
             question: "What?".into(),
+            sources: Vec::new(),
+            skipped: None,
             excerpt: Some(Excerpt {
                 page: 1,
                 text: "Private".into(),

@@ -10,6 +10,20 @@ pub(super) struct ResultOrder {
     first: usize,
 }
 
+// Hits arrive in batches and wrap at the end of the PDF. A visible row
+// number alone would point at a different result as earlier pages arrive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Occurrence {
+    page: usize,
+    ordinal: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ResultsPosition {
+    selected: Occurrence,
+    top: Option<(Occurrence, f32)>,
+}
+
 impl ResultOrder {
     pub(super) fn hit(self, row: usize) -> Option<usize> {
         (row < self.len).then(|| (self.first + row) % self.len)
@@ -44,7 +58,103 @@ impl ResultOrder {
     }
 }
 
+fn reveal_rect(layout: &mut Layout, page: usize, rect: Rect, align: bool) {
+    if page >= layout.pages.len() {
+        return;
+    }
+    let (x, y, w, h) = layout.display_rect(rect);
+    let (left, _, width, height) = layout.rect(page);
+    let u = left + (x + w * 0.5) * width;
+    // Use the document's f64 axis even at the other end of a large PDF.
+    let v = layout.top(page) + f64::from(y + h * 0.5) * f64::from(height);
+    let relative = v - layout.y;
+    if align || relative < 65. || relative > f64::from(layout.view.1 - 35.) {
+        layout.y = v - f64::from(layout.view.1 * 0.32);
+    }
+    if u < 15. || u > layout.view.0 - 15. {
+        layout.x += u - layout.view.0 * 0.5;
+    }
+    layout.clamp();
+}
+
+impl Tab {
+    pub(super) fn reveal_rect(&mut self, layout: &mut Layout, page: usize, rect: Rect) -> bool {
+        let old = layout.place();
+        reveal_rect(layout, page, rect, true);
+        if layout.place() == old {
+            return false;
+        }
+        self.record_jump(old);
+        true
+    }
+}
+
 impl Search {
+    fn occurrence(&self, index: usize) -> Option<Occurrence> {
+        let page = self.hits.get(index)?.0;
+        Some(Occurrence {
+            page,
+            ordinal: index - self.page_hits(page).start,
+        })
+    }
+
+    fn lookup(&self, hit: Occurrence) -> Option<usize> {
+        self.page_hits(hit.page).nth(hit.ordinal)
+    }
+
+    fn top_result(&self) -> Option<(Occurrence, f32)> {
+        let row = (self.scroll / RESULT_ROW) as usize;
+        let top = self.occurrence(self.order().hit(row)?)?;
+        Some((top, self.scroll - row as f32 * RESULT_ROW))
+    }
+
+    pub(super) fn scroll_to(&mut self, scroll: f32) {
+        self.scroll = scroll;
+        // Manual list scrolling must not cancel a still-pending selection.
+        if let Some(saved) = self.resume
+            && let Some(top) = self.top_result()
+        {
+            self.resume = Some(ResultsPosition {
+                top: Some(top),
+                ..saved
+            });
+        }
+    }
+
+    pub(super) fn position(&self) -> Option<ResultsPosition> {
+        if self.resume.is_some() {
+            return self.resume;
+        }
+        let selected = self.occurrence(self.index)?;
+        let top = if self.selected_row == self.order().row(self.index) {
+            self.top_result()
+        } else {
+            None
+        };
+        Some(ResultsPosition { selected, top })
+    }
+
+    pub(super) fn restore_results(&mut self, view: f32) {
+        let Some(saved) = self.resume else { return };
+        let Some(index) = self.lookup(saved.selected) else {
+            return;
+        };
+        self.index = index;
+        if let Some((top, offset)) = saved.top {
+            let order = self.order();
+            let Some(row) = self.lookup(top).and_then(|i| order.row(i)) else {
+                return;
+            };
+            let max = (self.hits.len() as f32 * RESULT_ROW - view).max(0.);
+            self.scroll = (row as f32 * RESULT_ROW + offset).min(max);
+            // The list may have been scrolled independently of the selected
+            // hit. Suppress draw_panel's normal automatic reveal in that case.
+            self.selected_row = order.row(index);
+        }
+        // Keep the anchors until SearchDone or explicit user navigation:
+        // further batches can insert earlier rows or relax the scroll limit.
+    }
+
     pub(super) fn order(&self) -> ResultOrder {
         ResultOrder {
             len: self.hits.len(),
@@ -54,19 +164,7 @@ impl Search {
 
     pub(super) fn reveal(&self, layout: &mut Layout, align: bool) {
         let (page, rect) = self.hits[self.index];
-        let (x, y, w, h) = layout.display_rect(rect);
-        let (left, _, width, height) = layout.rect(page);
-        let u = left + (x + w * 0.5) * width;
-        // Use the document's f64 axis even at the other end of a large PDF.
-        let v = layout.top(page) + f64::from(y + h * 0.5) * f64::from(height);
-        let relative = v - layout.y;
-        if align || relative < 65. || relative > f64::from(layout.view.1 - 35.) {
-            layout.y = v - f64::from(layout.view.1 * 0.32);
-        }
-        if u < 15. || u > layout.view.0 - 15. {
-            layout.x += u - layout.view.0 * 0.5;
-        }
-        layout.clamp();
+        reveal_rect(layout, page, rect, align);
     }
 
     /// A single occurrence can span several PDF text runs. Its first rectangle
@@ -137,6 +235,59 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_reanchors_the_list_and_selection_as_earlier_pages_arrive() {
+        let add = |s: &mut Search, page| s.append(page, &[Rect::default()], vec![(0, 1)]);
+        let mut old = Search::default();
+        for page in [20, 21, 22, 23, 0, 1, 2] {
+            add(&mut old, page);
+        }
+        old.index = 3; // page 23, manually scrolled offscreen
+        old.selected_row = old.order().row(old.index);
+        old.scroll = 3. * RESULT_ROW + 7.; // page 20, seven pixels above the list
+        let mut s = Search {
+            resume: old.position(),
+            ..Default::default()
+        };
+        let view = 2. * RESULT_ROW;
+        for page in [20, 21, 22] {
+            add(&mut s, page);
+        }
+        s.restore_results(view);
+        // A second tab switch midway through a search must keep both anchors.
+        assert_eq!(s.position(), old.position());
+        add(&mut s, 23);
+        s.restore_results(view);
+        assert_eq!(s.scroll, 7.);
+        for page in 0..3 {
+            add(&mut s, page);
+            s.restore_results(view);
+        }
+        assert_eq!(s.scroll, old.scroll);
+        assert_eq!(s.selected_row, old.selected_row);
+        assert_eq!(s.hits[s.index].0, 23);
+        assert_eq!(
+            thumbnails::scroll_offset(s.scroll, RESULT_ROW, RESULT_ROW, view, s.selected_row, 6),
+            old.scroll
+        );
+    }
+
+    #[test]
+    fn restored_selection_is_the_same_occurrence_even_when_previous_pages_changed() {
+        let mut old = Search::default();
+        old.append(5, &[Rect::default(); 3], vec![(0, 1), (7, 2), (11, 3)]);
+        old.index = 1;
+        let mut s = Search {
+            resume: old.position(),
+            ..Default::default()
+        };
+        s.append(4, &[Rect::default()], vec![(0, 1)]);
+        s.append(5, &[Rect::default(); 3], vec![(0, 1), (7, 2), (11, 3)]);
+        s.restore_results(400.);
+        assert_eq!(s.hits[s.index].0, 5);
+        assert_eq!(s.starts[s.index], 7);
+    }
 
     #[test]
     fn sidebar_and_counter_follow_document_order_while_search_starts_on_page_121() {
@@ -247,6 +398,20 @@ mod tests {
             assert_eq!((s.hits[hit].0, s.starts[hit]), target);
             assert_eq!(s.order().row(hit), Some(row));
         }
+    }
+
+    #[test]
+    fn marked_text_jump_records_the_original_location_only_once() {
+        let mut tab = Tab::default();
+        let mut layout = Layout::new(100, (612., 792.));
+        layout.resize((700., 500.));
+        let old = layout.place();
+        let rect = (0.2, 0.45, 0.4, 0.04);
+        assert!(tab.reveal_rect(&mut layout, 60, rect));
+        assert_eq!(layout.current(), 60);
+        assert!(!tab.reveal_rect(&mut layout, 60, rect));
+        assert!(!tab.reveal_rect(&mut layout, 100, rect));
+        assert_eq!(tab.back, [old]);
     }
 
     #[test]

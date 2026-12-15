@@ -1,6 +1,8 @@
 //! Reader-only PDFium bindings. Keep all engine and document objects on one
 //! worker thread. No function in this module takes ownership of a PDF file.
 mod images;
+#[cfg(feature = "pro")]
+mod index;
 mod links;
 #[cfg(unix)]
 mod unix;

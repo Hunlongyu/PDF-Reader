@@ -64,11 +64,9 @@ impl Workspace {
 impl Ui {
     fn translation_visible(self) -> bool {
         self.panel.active() == Some(Tab::Translate)
+            && panel::tool_ready(self)
             && !self.settings.get()
-            && self.password.with(Option::is_none)
-            && self
-                .state
-                .with(|s| s.panel_width > 0 && !s.results_open && s.count > 0)
+            && self.state.with(|s| s.panel_width > 0 && !s.results_open)
     }
 
     pub(super) fn can_fill(self) -> bool {

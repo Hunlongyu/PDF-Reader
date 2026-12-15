@@ -3,9 +3,14 @@
 use super::*;
 use std::collections::HashMap;
 
+#[cfg(feature = "pro")]
+mod retained;
+#[cfg(feature = "pro")]
+pub(super) use retained::ready as tool_ready;
+
 const PAPER: AdaptiveColor = AdaptiveColor::rgb(0xf9fafc, 0x21242c);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tab {
     Properties,
     Search,
@@ -88,9 +93,40 @@ impl Tools {
     }
 }
 
+// Keep the edited text separate from the last submitted query. The viewport
+// owns the hits and restores them without jumping to the first match again.
+#[derive(Default)]
+struct Find {
+    fingerprint: Option<[u8; 32]>,
+    open: bool,
+    query: String,
+    sent: String,
+    match_case: bool,
+    whole_word: bool,
+    #[cfg(feature = "pro")]
+    scans: bool,
+}
+
+impl Find {
+    fn checked(self, fingerprint: Option<[u8; 32]>) -> Self {
+        if fingerprint.is_some() && self.fingerprint == fingerprint {
+            self
+        } else {
+            Self {
+                open: self.open,
+                ..Self::default()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Document {
     tools: Tools,
+    find: Find,
+    properties_y: f32,
+    #[cfg(feature = "pro")]
+    bookmarks: bookmarks::Draft,
     #[cfg(feature = "pro")]
     pro: pro::Document,
 }
@@ -98,15 +134,36 @@ struct Document {
 #[derive(Clone, Copy)]
 pub(super) struct Panel {
     tools: Signal<Tools>,
+    #[cfg(feature = "pro")]
+    views: retained::Views,
     suspended: Stored<HashMap<PathBuf, Document>>,
+    pending_find: Stored<Option<Find>>,
+    pub(super) properties_y: Stored<f32>,
+    #[cfg(feature = "pro")]
+    pub(super) bookmarks: Stored<bookmarks::Draft>,
 }
 
 impl Panel {
     #[cfg(feature = "pro")]
-    pub(super) fn clear_suspended_chats(self) {
+    pub(super) fn disable_saved_ocr(self) {
+        self.pending_find.with(|pending| {
+            if let Some(saved) = pending {
+                saved.scans = false;
+            }
+        });
         self.suspended.with(|map| {
             for doc in map.values_mut() {
-                doc.pro.clear_chat();
+                doc.find.scans = false;
+            }
+        });
+    }
+
+    #[cfg(feature = "pro")]
+    pub(super) fn clear_suspended_chats(self, only: Option<[u8; 32]>) {
+        self.views.clear_chats(only);
+        self.suspended.with(|map| {
+            for doc in map.values_mut() {
+                doc.pro.clear_if_matching(only);
             }
         });
     }
@@ -114,7 +171,13 @@ impl Panel {
     pub(super) fn new() -> Self {
         Self {
             tools: signal(Tools::default()),
+            #[cfg(feature = "pro")]
+            views: retained::Views::new(),
             suspended: stored(HashMap::new()),
+            pending_find: stored(None),
+            properties_y: stored(0.),
+            #[cfg(feature = "pro")]
+            bookmarks: stored(bookmarks::Draft::default()),
         }
     }
 
@@ -124,6 +187,60 @@ impl Panel {
 }
 
 impl Ui {
+    fn find_snapshot(self) -> Find {
+        self.panel
+            .pending_find
+            .replace(None)
+            .unwrap_or_else(|| Find {
+                fingerprint: self.state.with_untracked(|s| s.fingerprint),
+                open: self.find.get_untracked(),
+                query: self.query.get_untracked(),
+                sent: self.sent.get_untracked(),
+                match_case: self.match_case.get_untracked(),
+                whole_word: self.whole_word.get_untracked(),
+                #[cfg(feature = "pro")]
+                scans: self.pro.search_scans.get_untracked(),
+            })
+    }
+
+    fn apply_find(self, saved: Find) {
+        self.find_generation.update(|g| *g = g.wrapping_add(1));
+        self.query.set(saved.query);
+        self.sent.set(saved.sent);
+        self.match_case.set(saved.match_case);
+        self.whole_word.set(saved.whole_word);
+        #[cfg(feature = "pro")]
+        self.pro.search_scans.set(saved.scans);
+        self.find.set(saved.open);
+    }
+
+    pub(super) fn discard_pending_find(self) {
+        self.panel.pending_find.replace(None);
+    }
+
+    fn defer_find(self, saved: Find) {
+        self.apply_find(Find::default());
+        let keep = saved.open || saved.match_case || saved.whole_word;
+        self.panel.pending_find.replace(keep.then_some(saved));
+    }
+
+    pub(super) fn recheck_find(self) {
+        // A refreshed PDF may be a different file at the same path.
+        self.defer_find(self.find_snapshot());
+    }
+
+    pub(super) fn restore_find(self, fingerprint: Option<[u8; 32]>) {
+        if let Some(saved) = self.panel.pending_find.replace(None) {
+            let mut saved = saved.checked(fingerprint);
+            saved.open |= self.find.get_untracked();
+            let edited = saved.open && saved.sent != saved.query;
+            self.apply_find(saved);
+            if edited {
+                self.schedule_find();
+            }
+        }
+    }
+
     pub(super) fn panel_documents(self, paths: &[Option<PathBuf>], active: usize) {
         let path = paths.get(active).and_then(Option::as_ref);
         let previous = self
@@ -136,13 +253,15 @@ impl Ui {
             return;
         }
         if let Some(old) = previous.filter(open) {
-            let mut tools = panel.tools.get_untracked();
-            // The viewport clears its search on document changes.
-            tools.remove(Tab::Search);
+            let tools = panel.tools.get_untracked();
             let doc = Document {
-                tools,
+                find: self.find_snapshot(),
+                properties_y: panel.properties_y.get(),
                 #[cfg(feature = "pro")]
-                pro: self.pro.snapshot(),
+                bookmarks: panel.bookmarks.replace(bookmarks::Draft::default()),
+                #[cfg(feature = "pro")]
+                pro: self.pro.snapshot(&tools.opened),
+                tools,
             };
             panel.suspended.with(|map| map.insert(old, doc));
         }
@@ -150,8 +269,13 @@ impl Ui {
             .and_then(|p| panel.suspended.with(|map| map.remove(p)))
             .unwrap_or_default();
         panel.tools.set(doc.tools);
+        panel.properties_y.replace(doc.properties_y);
+        self.defer_find(doc.find);
         #[cfg(feature = "pro")]
-        self.pro.switch_to(doc.pro);
+        {
+            panel.bookmarks.replace(doc.bookmarks);
+            self.pro.switch_to(doc.pro);
+        }
     }
 
     pub(super) fn show_tool(self, tab: Tab) {
@@ -232,14 +356,52 @@ fn icon_only(width: f32, count: usize, chinese: bool) -> bool {
     available < count as f32 * if chinese { 30. } else { 68. }
 }
 
+// A fast tab switch should never flash a loading label. The timer belongs
+// to this branch and goes away with it on completion or another switch.
+fn loading() -> View {
+    let show = signal(false);
+    set_timeout(Duration::from_millis(120), move || show.set(true));
+    view().p(px(12.)).child(when(show, || {
+        text(|| t!("reader.loading"))
+            .text_size(px(BODY))
+            .text_color(SUBTLE)
+    }))
+}
+
+// The strip can stay mounted when two books use the same tools. Native
+// editors, scroll views and their callbacks must belong to one book. Key
+// them by the document rather than its slot, which changes on reorder.
+fn body_document(tabs: Tabs) -> Memo<Option<PathBuf>> {
+    computed(move || tabs.with(|(paths, i)| paths.get(*i).cloned().flatten()))
+}
+
 pub(super) fn panel(ui: Ui) -> View {
+    // Collapsing the strip must not remove the editors owned by open books.
+    let panel = view().absolute().top(px(0.)).right(px(0.)).child(when(
+        move || ui.state.with(|s| s.panel_width > 0),
+        move || strip_and_body(ui),
+    ));
+    #[cfg(feature = "pro")]
+    let panel = panel.child(retained::layers(ui));
+    panel
+}
+
+fn strip_and_body(ui: Ui) -> View {
     // Leave five pixels beside the divider for native resizing. Search rows
     // and their independent scrollbar remain painted by the PDF viewport.
     let width = move || px((ui.state.with(|s| s.panel_width) as f32 - 5.).max(0.));
+    let document = body_document(ui.tabs);
+    let waiting = computed(move || {
+        #[cfg(feature = "pro")]
+        match ui.panel.active() {
+            Some(Tab::Bookmarks) => return ui.state.with(|s| s.count == 0 || s.identifying),
+            Some(Tab::Chat | Tab::Translate) => return !retained::ready(ui),
+            Some(Tab::Ocr) if ui.pro.restoring.get() => return true,
+            _ => {}
+        }
+        ui.state.with(|s| s.count == 0)
+    });
     view()
-        .absolute()
-        .right(px(0.))
-        .top(px(0.))
         .w(width)
         .child(dynamic(move || {
             let tools = ui.panel.tools.get();
@@ -296,6 +458,7 @@ pub(super) fn panel(ui: Ui) -> View {
                 .child(
                     action(|| t!("panel.close"), move || ui.close_tool(active))
                         .size(px(28.))
+                        .disabled(move || ui.state.with(|s| s.count == 0))
                         .child(icon(Icon::Close, 15., SUBTLE)),
                 )
         }))
@@ -308,17 +471,21 @@ pub(super) fn panel(ui: Ui) -> View {
                     .bg(PAPER)
                     .overflow_hidden()
                     .on_press(|| {})
-                    .child(dynamic(move || match ui.panel.active() {
-                        Some(Tab::Properties) => properties::content(ui),
-                        #[cfg(feature = "pro")]
-                        Some(Tab::Bookmarks) => bookmarks::panel(ui),
-                        #[cfg(feature = "pro")]
-                        Some(Tab::Chat) => pro::chat(ui),
-                        #[cfg(feature = "pro")]
-                        Some(Tab::Translate) => pro::translation(ui),
-                        #[cfg(feature = "pro")]
-                        Some(Tab::Ocr) => pro::ocr_panel(ui),
-                        _ => view(),
+                    .child(dynamic(move || {
+                        if document.get().is_none() {
+                            return view();
+                        }
+                        if waiting.get() {
+                            return loading();
+                        }
+                        match ui.panel.active() {
+                            Some(Tab::Properties) => properties::content(ui),
+                            #[cfg(feature = "pro")]
+                            Some(Tab::Bookmarks) => bookmarks::panel(ui),
+                            #[cfg(feature = "pro")]
+                            Some(Tab::Ocr) => pro::ocr_panel(ui),
+                            _ => view(),
+                        }
                     }))
             },
         ))
@@ -336,6 +503,60 @@ pub(super) fn body_height(ui: Ui) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_remount_on_document_change_but_not_tab_reorder() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let a = Some(PathBuf::from("a.pdf"));
+        let b = Some(PathBuf::from("b.pdf"));
+        let (owner, (tabs, tools, mounts)) = nsh_core::element::create_root(|| {
+            let tabs = signal((vec![a.clone(), b.clone()], 0));
+            let document = body_document(tabs);
+            let tools = signal(Some(Tab::Properties));
+            let mounts = stored(Vec::new());
+            effect(move || mounts.with(|seen| seen.push((document.get(), tools.get()))));
+            (tabs, tools, mounts)
+        });
+        tabs.set((vec![b.clone(), a.clone()], 1));
+        tabs.set((vec![b.clone(), a.clone()], 0));
+        batch(|| {
+            tools.set(Some(Tab::Search));
+            tabs.set((vec![b.clone(), a.clone()], 1));
+        });
+        assert_eq!(
+            mounts.get(),
+            [
+                (a.clone(), Some(Tab::Properties)),
+                (b, Some(Tab::Properties)),
+                (a, Some(Tab::Search)),
+            ]
+        );
+        owner.dispose();
+    }
+
+    #[test]
+    fn draft_and_last_search_are_distinct_and_only_resume_for_the_same_pdf() {
+        let saved = || Find {
+            fingerprint: Some([8; 32]),
+            open: true,
+            query: "updated".into(),
+            sent: "original".into(),
+            whole_word: true,
+            match_case: true,
+            #[cfg(feature = "pro")]
+            scans: true,
+        };
+        let restored = saved().checked(Some([8; 32]));
+        assert_eq!(restored.query, "updated");
+        assert_eq!(restored.sent, "original");
+        assert!(restored.whole_word && restored.match_case && restored.open);
+        for id in [None, Some([1; 32])] {
+            let clean = saved().checked(id);
+            assert!(clean.open && clean.query.is_empty() && clean.sent.is_empty());
+            assert!(!clean.match_case && !clean.whole_word);
+        }
+    }
 
     #[test]
     fn properties_and_search_are_independent_and_reopen_in_order() {

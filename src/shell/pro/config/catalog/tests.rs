@@ -38,6 +38,45 @@ fn reload(catalog: &Catalog) -> Catalog {
 }
 
 #[test]
+fn document_models_restore_only_used_tools_and_keep_global_defaults() {
+    let mut catalog = migrated();
+    catalog.save(openai()).unwrap();
+    let defaults = PanelModels {
+        chat: Some(Choice::default_for(7)),
+        translation: Some(Choice::default_for(0)),
+        deepl: true,
+        chat_revision: 4,
+        ..Default::default()
+    };
+    let mut a = PanelModels {
+        chat: Some(model(0, "ds-chat")),
+        translation: Some(model(7, "translate")),
+        used_chat: true,
+        chat_revision: 1,
+        ..Default::default()
+    };
+    let first = defaults.clone().for_document(Some(a.clone()));
+    first.apply(&mut catalog);
+    assert_eq!(selected(&catalog, Chat), (0, "ds-chat"));
+    assert_eq!(first.chat_revision, 1);
+    assert!(first.deepl);
+    a.used_translation = true;
+    let second = defaults.clone().for_document(Some(a.clone()));
+    second.apply(&mut catalog);
+    assert!(!second.deepl);
+    assert_eq!(selected(&catalog, Translate), (7, "translate"));
+    defaults.clone().for_document(None).apply(&mut catalog);
+    assert_eq!(selected(&catalog, Chat), (7, "gpt"));
+    assert_eq!(selected(&catalog, Translate), (0, "ds"));
+    a.settings_revision = 1;
+    let changed = defaults.for_document(Some(a));
+    changed.apply(&mut catalog);
+    assert_eq!(selected(&catalog, Chat), (7, "gpt"));
+    assert_eq!(changed.chat_revision, 4);
+    assert!(changed.deepl);
+}
+
+#[test]
 fn legacy_settings_preserve_both_tools_and_keyring_names() {
     let catalog = reload(&migrated());
     assert_eq!(selected(&catalog, Chat), (0, "ds"));

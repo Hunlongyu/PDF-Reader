@@ -1,5 +1,6 @@
 //! Single native reading surface. Only the UI thread touches native drawing
 //! objects. All document and text handles live on the worker thread.
+mod document_panel;
 mod draw;
 mod image_copy;
 mod input;
@@ -10,9 +11,12 @@ pub(crate) mod macos;
 mod marks;
 mod navigation;
 mod panels;
+#[cfg(feature = "pro")]
+mod passages;
 mod results;
 mod scroll;
 mod selection;
+mod switching;
 mod thumbnails;
 pub(crate) mod words;
 pub(crate) use input::alt_pan;
@@ -103,6 +107,8 @@ impl Default for Sidebar {
 #[derive(Default)]
 struct Tab {
     path: PathBuf,
+    fingerprint: Option<[u8; 32]>,
+    right: Option<document_panel::SavedPanel>,
     // A password prompt for a previously unlocked, reactivated tab must
     // not reorder history. Keep an explicit open pending until it succeeds.
     requested_epoch: Option<u64>,
@@ -248,7 +254,10 @@ impl Tabs {
     }
 
     fn close(&mut self, i: usize) {
-        if let Some(tab) = self.slots.remove(i) {
+        if let Some(mut tab) = self.slots.remove(i) {
+            // Closing a tab also discards the shell's tool list. Reopen
+            // retains reading history, never a search or private citation.
+            tab.right = None;
             self.closed.push(tab);
             if self.closed.len() > 12 {
                 self.closed.remove(0);
@@ -372,6 +381,8 @@ struct Search {
     token: u64,
     query: String,
     options: crate::protocol::FindOptions,
+    origin: usize,
+    resume: Option<results::ResultsPosition>,
     hits: Vec<(usize, Rect)>,
     first_in_document: usize,
     scroll: f32,
@@ -479,6 +490,24 @@ pub struct Viewport {
 }
 
 #[derive(Default)]
+struct Identity {
+    id: Option<[u8; 32]>,
+    pending: bool,
+    awaiting_position: bool,
+    resume: Option<Position>,
+}
+
+impl Identity {
+    fn accept_position(&mut self, id: [u8; 32], current: Position) -> bool {
+        if self.id != Some(id) || !self.awaiting_position {
+            return false;
+        }
+        self.awaiting_position = false;
+        self.resume.take() == Some(current)
+    }
+}
+
+#[derive(Default)]
 struct ZoomBurst {
     last: Option<Instant>,
     wait_until: Option<Instant>,
@@ -501,7 +530,7 @@ impl ZoomBurst {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Panel {
     Closed,
     Search,
@@ -514,17 +543,20 @@ struct Reader {
     zoom_burst: ZoomBurst,
     trim_after: Option<Instant>,
     tabs: Tabs,
+    switching: switching::Switching,
     epoch: u64,
     last_state: Option<State>,
     last_position: Option<Position>,
+    identity: Identity,
     started: bool,
     layout: Option<Layout>,
-    #[cfg(feature = "pro")]
     revision: Option<[u8; 32]>,
     outline: navigation::Tree,
     panel: Panel,
     compact_side: Side,
     search: Search,
+    #[cfg(feature = "pro")]
+    retrieval: Option<u64>,
     selection: Selection,
     image_copy: image_copy::ImageCopy,
     cache: Cache,
@@ -546,6 +578,7 @@ struct Reader {
     default_sidebar: Sidebar,
     preferred_rail: f32,
     preferred_panel: f32,
+    default_panel: f32,
     rail_scroll: f32,
     rail_current: Option<usize>,
     rail_row: f32,
@@ -559,17 +592,20 @@ impl Viewport {
             zoom_burst: ZoomBurst::default(),
             trim_after: None,
             tabs: Tabs::default(),
+            switching: switching::Switching::default(),
             epoch: 0,
             last_state: None,
             last_position: None,
+            identity: Identity::default(),
             started: false,
             layout: None,
-            #[cfg(feature = "pro")]
             revision: None,
             outline: navigation::Tree::default(),
             panel: Panel::Closed,
             compact_side: Side::Right,
             search: Search::default(),
+            #[cfg(feature = "pro")]
+            retrieval: None,
             selection: Selection::default(),
             image_copy: image_copy::ImageCopy::default(),
             cache: Cache::default(),
@@ -591,6 +627,7 @@ impl Viewport {
             default_sidebar: Sidebar::default(),
             preferred_rail: DEFAULT_RAIL,
             preferred_panel: DEFAULT_PANEL,
+            default_panel: DEFAULT_PANEL,
             rail_scroll: 0.,
             rail_current: None,
             rail_row: 0.,
@@ -614,7 +651,7 @@ impl Viewport {
                 // An explicit launch takes focus without opening the previous
                 // active PDF first. Background tabs only hold a path and anchor.
                 if files.is_empty() && s.tabs.current().is_some() {
-                    s.load(Load::Restore);
+                    s.switch_document(Load::Restore);
                 }
                 for (path, pos) in files {
                     s.open(s.tabs.saved_file(path, pos));
@@ -638,7 +675,10 @@ impl Viewport {
         }
         if name == "panelWidth" {
             if let Some(width) = value.and_then(Value::as_u64) {
-                s.preferred_panel = (width as f32).clamp(MIN_PANEL, MAX_PANEL);
+                s.default_panel = (width as f32).clamp(MIN_PANEL, MAX_PANEL);
+                if s.tabs.current().is_none_or(|tab| tab.right.is_none()) {
+                    s.preferred_panel = s.default_panel;
+                }
                 s.cx.redraw();
             }
             return;
@@ -691,6 +731,14 @@ impl Viewport {
         let mut s = self.reader.borrow_mut();
         if name == "trimIdle" {
             s.trim_idle();
+            return;
+        }
+        if name == "tabWake"
+            && args.as_u64().map_or_else(
+                || s.switching.loading.is_none(),
+                |ticket| !s.switching.pending(ticket),
+            )
+        {
             return;
         }
         s.command(name, args);
@@ -821,6 +869,8 @@ impl Reader {
             .unwrap_or((0, 0, 100, false));
         let columns = self.columns();
         let mut state = State {
+            fingerprint: self.identity.id,
+            identifying: self.identity.pending,
             tabs: None,
             active: self.tabs.active,
             #[cfg(feature = "pro")]
@@ -855,6 +905,7 @@ impl Reader {
         self.last_state = Some(state);
     }
     fn remember(&mut self) {
+        self.remember_panel();
         if let (Some(l), Some(tab)) = (&self.layout, self.tabs.current_mut()) {
             tab.place = l.place();
             tab.scale = l.scale;
@@ -863,6 +914,9 @@ impl Reader {
         }
     }
     fn publish_position(&mut self) {
+        if self.identity.awaiting_position {
+            return;
+        }
         if let Some(l) = &self.layout {
             let next = Position {
                 place: l.session_place(),
@@ -874,30 +928,79 @@ impl Reader {
             }
         }
     }
-    fn load(&mut self, load: Load) {
+
+    fn restore_position(&mut self, id: [u8; 32], saved: Option<Position>) {
+        if self.identity.id != Some(id) || !self.identity.awaiting_position {
+            return;
+        }
+        let (Some(l), Some(tab)) = (&mut self.layout, self.tabs.current_mut()) else {
+            return;
+        };
         self.last_position = None;
+        let current = Position {
+            place: l.session_place(),
+            scale: l.scale,
+        };
+        let prior = tab.fingerprint.replace(id);
+        if !self.identity.accept_position(id, current) {
+            return;
+        }
+        if prior == Some(id) {
+            // An existing tab keeps its independent viewport. Simply switching
+            // back must not overwrite a more recent position from another copy.
+            self.last_position = Some(current);
+            return;
+        }
+        // An already open tab may have been replaced while it was inactive.
+        let target = saved.or_else(|| {
+            prior.map(|_| Position {
+                scale: self.tabs.default_zoom.unwrap_or_default(),
+                ..Position::default()
+            })
+        });
+        if let Some(pos) = target.filter(|p| p.place.page < l.pages.len()) {
+            l.zoom(pos.scale, (0., 0.));
+            l.restore(pos.place);
+            self.rail_current = None;
+        }
+    }
+    fn reset_document(&mut self) {
+        self.cancel_switch();
+        self.last_position = None;
+        self.identity = Identity::default();
         self.epoch += 1;
         self.cancel_all();
         self.zoom_burst = ZoomBurst::default();
         self.layout = None;
+        self.revision = None;
         #[cfg(feature = "pro")]
         {
-            self.revision = None;
+            self.retrieval = None;
         }
         self.rail_scroll = 0.;
         self.rail_current = None;
         self.rail_row = 0.;
         self.outline = navigation::Tree::default();
-        self.panel = Panel::Closed;
-        self.cache = Cache::default();
+        self.restore_panel();
         self.errors.clear();
         self.selection = Selection::default();
         self.search = Search::default();
         self.drag = Drag::None;
         self.open_error = None;
-        if let Some(tab) = self.tabs.current_mut() {
+        self.switching.loading = None;
+        if let Some(tab) = self.tabs.current() {
             self.sidebar = tab.sidebar.unwrap_or(self.default_sidebar);
             self.outline.folded.extend(&tab.folded);
+        }
+    }
+    fn load(&mut self, load: Load) {
+        self.reset_document();
+        self.switching.password = matches!(&load, Load::Password(_));
+        self.cache = Cache::default();
+        self.switching.retain_open(&self.tabs);
+        if let Some(tab) = self.tabs.current_mut() {
+            self.switching.loading = Some(Instant::now());
+            self.cx.emit("tabTimer", Value::Null);
             crate::perf::start(self.epoch, "open");
             self.worker.get_or_insert_with(|| {
                 let notify = self.cx.clone();
@@ -910,21 +1013,30 @@ impl Reader {
             self.plan_trim();
         }
     }
+    fn switch_document(&mut self, load: Load) {
+        self.load(load);
+        // Even two commands in the same frame must suspend the outgoing
+        // shell workspace and its requests before returning to that tab.
+        self.publish();
+    }
     fn activate(&mut self, i: usize) {
-        self.remember();
-        if self.tabs.activate(i) {
-            self.load(Load::Restore);
+        self.cancel_switch();
+        if i != self.tabs.active && i < self.tabs.slots.len() && !self.prepare_switch(i) {
+            self.activate_now(i);
         }
     }
     fn home(&mut self) {
+        self.cancel_switch();
         self.remember();
+        self.park_frame();
         if self.tabs.home() {
             // Another command can switch back before this frame is drawn.
             self.last_state = None;
-            self.load(Load::Restore);
+            self.switch_document(Load::Restore);
         }
     }
     fn open(&mut self, tab: Tab) {
+        self.cancel_switch();
         if self.layout.is_some()
             && let Some(current) = self.tabs.current()
             && crate::protocol::same_path(&current.path, &tab.path)
@@ -933,20 +1045,25 @@ impl Reader {
             return;
         }
         self.remember();
+        self.park_frame();
         self.tabs.open(tab);
         self.last_state = None;
-        self.load(Load::User);
+        self.switch_document(Load::User);
     }
     fn close(&mut self, i: usize) {
         if i >= self.tabs.slots.len() {
             return;
         }
+        self.cancel_switch();
         self.remember();
         let was_active = i == self.tabs.active;
         self.tabs.close(i);
+        self.switching.retain_open(&self.tabs);
         self.last_state = None;
         if was_active {
-            self.load(Load::Restore);
+            self.switch_document(Load::Restore);
+        } else {
+            self.publish();
         }
     }
     fn close_group(&mut self, target: &Value, right_only: bool) {
@@ -958,14 +1075,21 @@ impl Reader {
             target.as_str().and_then(|p| self.tabs.index(Path::new(p)))
         };
         if let Some(i) = index {
+            self.cancel_switch();
             self.remember();
             self.last_state = None;
-            if self.tabs.close_group(i, right_only) {
-                self.load(Load::Restore);
+            let changed = self.tabs.close_group(i, right_only);
+            self.switching.retain_open(&self.tabs);
+            if changed {
+                self.switch_document(Load::Restore);
+            } else {
+                self.publish();
             }
         }
     }
     fn jump(&mut self, page: usize) {
+        #[cfg(feature = "pro")]
+        self.clear_passage();
         let Some(l) = self.layout.as_mut() else {
             return;
         };
@@ -985,6 +1109,8 @@ impl Reader {
         self.rail_current = None;
     }
     fn history(&mut self, backwards: bool) {
+        #[cfg(feature = "pro")]
+        self.clear_passage();
         let Some(l) = self.layout.as_mut() else {
             return;
         };
@@ -1003,17 +1129,24 @@ impl Reader {
             l.restore(place)
         }
     }
-    fn find(&mut self, query: &str, options: crate::protocol::FindOptions) {
+    fn find(&mut self, query: &str, options: crate::protocol::FindOptions, origin: Option<usize>) {
+        self.forget_panel_content();
+        #[cfg(feature = "pro")]
+        self.selection.passage.take();
         let Some(layout) = &self.layout else {
             // The user can keep typing or close Find while recovering.
             self.search.query = query.to_owned();
             self.search.options = options;
             return;
         };
-        let start = layout.current();
+        let start = origin
+            .filter(|&page| page < layout.pages.len())
+            .unwrap_or_else(|| layout.current());
         self.search = Search {
             token: self.search.token + 1,
             query: query.to_string(),
+            origin: start,
+            preserve_position: origin.is_some(),
             highlight_len: query
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -1035,6 +1168,9 @@ impl Reader {
         if n == 0 {
             return;
         }
+        #[cfg(feature = "pro")]
+        self.clear_passage();
+        self.search.resume = None;
         // Advancing in the circular hit array also advances in document order.
         self.search.index = (self.search.index as isize + delta).rem_euclid(n as isize) as usize;
         if let Some(l) = self.layout.as_mut() {
@@ -1045,20 +1181,26 @@ impl Reader {
         if self.search.token != token || index >= self.search.hits.len() {
             return;
         }
+        #[cfg(feature = "pro")]
+        self.clear_passage();
+        self.search.resume = None;
+        self.search.index = index;
+        let (page, rect) = self.search.hits[index];
+        self.jump_to_rect(page, rect);
+    }
+    fn jump_to_rect(&mut self, page: usize, rect: Rect) {
         let (Some(l), Some(tab)) = (&mut self.layout, self.tabs.current_mut()) else {
             return;
         };
-        let old = l.place();
-        self.search.index = index;
-        self.search.reveal(l, true);
-        if l.place() != old {
-            tab.record_jump(old);
+        if tab.reveal_rect(l, page, rect) {
             self.zoom_burst.wait_until = None;
             crate::perf::start(self.epoch, "jump");
         }
         self.rail_current = None;
     }
-    fn request_refresh(&self, password: Option<String>) {
+    fn request_refresh(&mut self, password: Option<String>) {
+        self.cancel_switch();
+        self.switching.password |= password.is_some();
         if let Some(l) = &self.layout {
             self.send(Request::Refresh {
                 page: l.place().page,
@@ -1067,7 +1209,14 @@ impl Reader {
         }
     }
 
-    fn install_layout(&mut self, count: usize, size: Point, scale: Scale, place: Place) {
+    fn install_layout(
+        &mut self,
+        count: usize,
+        size: Point,
+        scale: Scale,
+        place: Place,
+        fingerprint: Option<[u8; 32]>,
+    ) {
         let rotation = self.tabs.current().map_or(0, |t| t.rotation);
         let mut l = Layout::oriented(count, size, rotation);
         l.scale = scale;
@@ -1076,31 +1225,56 @@ impl Reader {
         let l = self.layout.as_mut().unwrap();
         l.resize(area);
         l.restore(place);
+        self.identify_layout(fingerprint);
+    }
+
+    fn identify_layout(&mut self, verified: Option<[u8; 32]>) {
+        let Some(l) = &self.layout else { return };
+        self.switching.loading = None;
         self.open_error = None;
+        self.identity = Identity {
+            pending: true,
+            resume: Some(Position {
+                place: l.session_place(),
+                scale: l.scale,
+            }),
+            ..Default::default()
+        };
+        if verified.is_some() {
+            self.identified(verified);
+        } else {
+            self.send(Request::Identify);
+        }
     }
 
     fn refreshed(&mut self, count: usize, size: Point) {
+        self.cancel_switch();
         // Use the live anchor, not the position when the save was first detected.
         let Some(l) = &self.layout else { return };
         let (place, scale) = (l.place(), l.scale);
+        self.remember_panel();
         self.epoch += 1;
+        #[cfg(feature = "pro")]
+        {
+            // The refreshed notification cancels the shell's matching job.
+            self.retrieval = None;
+        }
         self.cancel_all();
         self.send(Request::Resume { epoch: self.epoch });
         self.cache.invalidate();
         self.errors.clear();
         self.outline.rows.clear();
+        self.outline.loaded = false;
         self.outline.visible.clear();
         self.rail_current = None;
         self.selection = Selection::default();
+        self.search = Search::default();
         self.drag = Drag::None;
         self.zoom_burst = ZoomBurst::default();
-        self.install_layout(count, size, scale, place);
+        self.install_layout(count, size, scale, place, None);
+        // A live refresh keeps the reader's anchor.
+        self.identity.resume = None;
         self.cx.emit("refreshed", Value::Bool(true));
-        let query = std::mem::take(&mut self.search.query);
-        if !query.is_empty() {
-            self.find(&query, self.search.options);
-            self.search.preserve_position = true;
-        }
     }
 
     fn can_retry_renderer(&self) -> bool {
@@ -1110,20 +1284,17 @@ impl Reader {
     }
 
     fn reload_current(&mut self, load: Load) {
-        let (query, options, panel) = (
-            std::mem::take(&mut self.search.query),
-            self.search.options,
-            self.panel,
-        );
         let filter = self.outline.take_filter();
         self.load(load);
-        self.search.query = query;
-        self.search.options = options;
-        self.panel = panel;
         self.outline.set_filter(&filter);
     }
 
     fn restart_renderer(&mut self, manual: bool) {
+        self.cancel_switch();
+        #[cfg(feature = "pro")]
+        if let Some(id) = self.retrieval {
+            self.retrieved(id, Err("pdf.renderer_lost".into()), 0);
+        }
         self.remember();
         let Some(tab) = self.tabs.current_mut() else {
             return;
@@ -1144,27 +1315,42 @@ impl Reader {
             self.epoch += 1;
             self.cancel_all();
             self.layout = None;
-            #[cfg(feature = "pro")]
-            {
-                self.revision = None;
-            }
+            self.identity = Identity::default();
+            self.revision = None;
             self.cache = Cache::default();
             self.selection = Selection::default();
-            self.search = Search {
-                query: std::mem::take(&mut self.search.query),
-                options: self.search.options,
-                ..Default::default()
-            };
+            self.search = Search::default();
             self.open_error = Some(PdfError::new("pdf.renderer_lost"));
         }
     }
 
+    fn identified(&mut self, id: Option<[u8; 32]>) {
+        if !self.identity.pending || self.layout.is_none() {
+            return;
+        }
+        // A refresh and its fingerprint may arrive in a single draw.
+        // The shell still needs to acknowledge this new identity.
+        if id.is_some()
+            && self
+                .last_state
+                .as_ref()
+                .is_some_and(|s| s.fingerprint == id)
+        {
+            self.last_state = None;
+        }
+        self.identity.pending = false;
+        self.identity.id = id;
+        self.identity.awaiting_position = id.is_some();
+        self.restore_panel_content(id);
+    }
+
     fn receive(&mut self, event: Event, c: &Canvas) {
-        #[cfg(feature = "pro")]
         if let Event::Ready { revision, .. } | Event::Refreshed { revision, .. } = &event {
             self.revision = *revision;
         }
         match event {
+            Event::Fingerprint(id) => self.identified(id),
+            Event::TabPrepared { .. } => self.stage_switch(event, c),
             Event::RendererLost => self.restart_renderer(false),
             Event::SourceChanged => self.request_refresh(None),
             Event::Refreshed { count, size, .. } => self.refreshed(count, size),
@@ -1174,10 +1360,10 @@ impl Reader {
                 let Some(tab) = self.tabs.current() else {
                     return;
                 };
-                self.install_layout(count, size, tab.scale, Place { page, ..tab.place });
+                self.install_layout(count, size, tab.scale, Place { page, ..tab.place }, None);
                 if !self.search.query.is_empty() {
                     let query = std::mem::take(&mut self.search.query);
-                    self.find(&query, self.search.options);
+                    self.find(&query, self.search.options, None);
                     self.search.preserve_position = true;
                 }
             }
@@ -1252,6 +1438,7 @@ impl Reader {
                     RESULT_ROW,
                     (self.size.1 - HEAD).max(1.),
                 );
+                self.search.restore_results((self.size.1 - HEAD).max(1.));
                 if first && !self.search.preserve_position {
                     self.show_hit(0)
                 }
@@ -1279,13 +1466,17 @@ impl Reader {
             }
             Event::NoText(token) if token == self.search.token => {
                 self.search.done = true;
+                self.search.resume = None;
                 self.search.no_text = true;
                 #[cfg(feature = "pro")]
                 if self.search.options.ocr {
                     self.search.no_text = false;
                 }
             }
-            Event::SearchDone(token) if token == self.search.token => self.search.done = true,
+            Event::SearchDone(token) if token == self.search.token => {
+                self.search.done = true;
+                self.search.resume = None;
+            }
             Event::SelectionBoxes { page, result } => self.selection_boxes(page, result),
             Event::EndBoxes { page, result } => self.end_boxes(page, result),
             Event::Part {
@@ -1304,6 +1495,20 @@ impl Reader {
                 page,
                 result,
             } => self.selection_reply(token, page, result),
+            #[cfg(feature = "pro")]
+            Event::IndexProgress {
+                id,
+                processed,
+                total,
+            } if self.retrieval == Some(id) => {
+                self.cx.emit("indexProgress", json!([id, processed, total]));
+            }
+            #[cfg(feature = "pro")]
+            Event::Retrieved {
+                id,
+                result,
+                skipped,
+            } => self.retrieved(id, result, skipped),
             #[cfg(feature = "pro")]
             Event::ProText { id, page, result } => self.pro_text_reply(id, page, result.as_deref()),
             Event::RangeText {
@@ -1329,6 +1534,31 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_restore_only_applies_once_to_the_unmoved_matching_document() {
+        let id = [1; 32];
+        let start = Position::default();
+        let pending = || Identity {
+            id: Some(id),
+            awaiting_position: true,
+            resume: Some(start),
+            ..Default::default()
+        };
+        let mut state = pending();
+        assert!(!state.accept_position([7; 32], start));
+        assert!(state.awaiting_position);
+        assert!(state.accept_position(id, start));
+        assert!(!state.accept_position(id, start));
+        let mut moved = start;
+        moved.place.page += 1;
+        let mut state = pending();
+        assert!(!state.accept_position(id, moved));
+        assert!(!state.awaiting_position);
+        let mut state = pending();
+        state.resume = None;
+        assert!(!state.accept_position(id, start));
+    }
 
     #[test]
     fn renderer_retries_are_per_tab_and_never_spin_on_one_bad_file() {
@@ -1681,7 +1911,6 @@ mod tests {
                 page: 0,
                 size: (100., 100.),
                 recent: Some(path),
-                #[cfg(feature = "pro")]
                 revision: None,
             },
         };
@@ -1731,7 +1960,6 @@ mod tests {
                 page: 0,
                 size: (100., 100.),
                 recent: Some(PathBuf::from("file.pdf")),
-                #[cfg(feature = "pro")]
                 revision: None,
             },
         };

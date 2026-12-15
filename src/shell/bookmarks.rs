@@ -16,8 +16,22 @@ struct Bookmark {
     title: String,
 }
 
+type Fingerprint = [u8; 32];
+
+// Keep the original tuple format so one storage update can bind the current
+// PDF and preserve all other, still-unopened, path-only records.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Owner {
+    Legacy(PathBuf),
+    Content(Fingerprint),
+    // Two paths may already have different marks for exactly the same PDF.
+    // Preserve the displaced record, but never bind it to a future replacement.
+    Conflict { path: PathBuf, id: Fingerprint },
+}
+
 #[derive(Default, Serialize, Deserialize)]
-struct Library(Vec<(PathBuf, Vec<Bookmark>)>);
+struct Library(Vec<(Owner, Vec<Bookmark>)>);
 
 #[derive(Clone, Copy)]
 enum Change<'a> {
@@ -38,12 +52,19 @@ impl Library {
         let data: Self = serde_json::from_str(raw).map_err(|_| CORRUPT)?;
         // A damaged record blocks writes to protect the remaining bookmarks.
         let mut paths = HashSet::new();
-        for (path, marks) in &data.0 {
-            #[cfg(windows)]
-            let key = path.as_os_str().to_ascii_lowercase();
-            #[cfg(not(windows))]
-            let key = path;
-            if !recent::valid(path) || !paths.insert(key) {
+        let mut ids = HashSet::new();
+        for (owner, marks) in &data.0 {
+            let valid = match owner {
+                Owner::Content(id) => ids.insert(id),
+                Owner::Legacy(path) | Owner::Conflict { path, .. } => {
+                    #[cfg(windows)]
+                    let key = path.as_os_str().to_ascii_lowercase();
+                    #[cfg(not(windows))]
+                    let key = path;
+                    recent::valid(path) && paths.insert(key)
+                }
+            };
+            if !valid {
                 return Err(CORRUPT);
             }
             let mut prior = 0;
@@ -61,25 +82,55 @@ impl Library {
         Self::decode(Storage::get_item(KEY).as_deref())
     }
 
-    fn index(&self, path: &Path) -> Option<usize> {
-        self.0.iter().position(|(p, _)| recent::same_path(p, path))
+    fn save(&self) -> Result<(), &'static str> {
+        if !storage_mode::can_save() {
+            return Err(SAVE_FAILED);
+        }
+        let data = serde_json::to_string(self).map_err(|_| SAVE_FAILED)?;
+        Storage::set_item(KEY, data).map_err(|_| SAVE_FAILED)
     }
 
-    fn marks(&self, path: &Path) -> &[Bookmark] {
-        self.index(path).map_or(&[], |i| &self.0[i].1)
+    fn index(&self, id: Fingerprint) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|(owner, _)| matches!(owner, Owner::Content(key) if *key == id))
+    }
+
+    fn bind(&mut self, path: &Path, id: Fingerprint) -> bool {
+        let occupied = self.index(id).is_some();
+        for (owner, _) in &mut self.0 {
+            if let Owner::Legacy(previous) = owner
+                && recent::same_path(previous, path)
+            {
+                *owner = if occupied {
+                    Owner::Conflict {
+                        path: previous.clone(),
+                        id,
+                    }
+                } else {
+                    Owner::Content(id)
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    fn marks(&self, id: Fingerprint) -> &[Bookmark] {
+        self.index(id).map_or(&[], |i| &self.0[i].1)
     }
 
     fn change(
         &mut self,
-        path: &Path,
+        id: Fingerprint,
         page: usize,
         count: usize,
         change: Change<'_>,
     ) -> Result<(), &'static str> {
-        if page == 0 || !recent::valid(path) {
+        if page == 0 {
             return Err(SAVE_FAILED);
         }
-        let doc = self.index(path);
+        let doc = self.index(id);
         let slot = doc.map_or(Err(0), |i| {
             self.0[i].1.binary_search_by_key(&page, |m| m.page)
         });
@@ -98,7 +149,7 @@ impl Library {
                 if let Some(doc) = doc {
                     self.0[doc].1.insert(i, mark);
                 } else {
-                    self.0.push((path.to_owned(), vec![mark]));
+                    self.0.push((Owner::Content(id), vec![mark]));
                 }
             }
             (Change::Rename(value), Some(doc), Ok(i)) => {
@@ -116,51 +167,147 @@ impl Library {
     }
 }
 
+impl Ui {
+    // Bind old bookmarks even when the panel is closed. After this open they
+    // can follow a rename and no other file at the old path can claim them.
+    pub(super) fn bookmarks_identified(self, id: Fingerprint) {
+        if crate::perf::isolated() {
+            return;
+        }
+        let path = self
+            .tabs
+            .with_untracked(|(paths, i)| paths.get(*i).cloned().flatten());
+        if let Some(path) = path
+            && let Ok(mut library) = Library::load()
+            && library.bind(&path, id)
+            && let Err(key) = library.save()
+        {
+            show_error(t!("pro.bookmarks.title"), t!(key));
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Editing {
-    Rename(usize),
+    Rename { page: usize, focus: bool },
     Remove(usize),
+}
+
+// Memory only. A confirmation belongs to a particular mounted row, so the
+// document snapshot contains only the two text fields and the list position.
+#[derive(Default)]
+pub(super) struct Draft {
+    path: PathBuf,
+    id: Option<Fingerprint>,
+    list: Option<ElementRef>,
+    adding: Option<Bookmark>,
+    renaming: Option<(Bookmark, String)>,
+    offset: f32,
+}
+
+impl Draft {
+    fn restore(&mut self, path: PathBuf, id: Fingerprint, marks: &[Bookmark]) -> Option<Editing> {
+        if self.path != path || self.id != Some(id) {
+            *self = Self {
+                path,
+                id: Some(id),
+                ..Self::default()
+            };
+        }
+        // A second copy of the PDF shares saved bookmarks, but may have
+        // changed or deleted the bookmark while this editor was suspended.
+        let mark = |page| {
+            marks
+                .binary_search_by_key(&page, |m| m.page)
+                .ok()
+                .map(|i| &marks[i])
+        };
+        if self.adding.as_ref().is_some_and(|m| mark(m.page).is_some()) {
+            self.adding = None;
+        }
+        let (original, _) = self.renaming.as_ref()?;
+        if mark(original.page) != Some(original) {
+            self.renaming = None;
+            return None;
+        }
+        Some(Editing::Rename {
+            page: original.page,
+            focus: false,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Panel {
     ui: Ui,
-    path: Stored<PathBuf>,
+    id: Fingerprint,
     marks: Signal<Vec<Bookmark>>,
     editing: Signal<Option<Editing>>,
     list: ElementRef,
 }
 
 impl Panel {
-    fn commit(self, page: usize, change: Change<'_>) -> Result<(), &'static str> {
-        let path = self.path.get();
+    // A queued scroll or input event can arrive after the same PDF (even
+    // the same path) has been mounted again. Only its newest list may write.
+    fn draft<R>(self, f: impl FnOnce(&mut Draft) -> R) -> Option<R> {
+        self.ui.panel.bookmarks.with(|d| {
+            if d.list != Some(self.list)
+                || d.id != Some(self.id)
+                || self.ui.panel.active() != Some(panel::Tab::Bookmarks)
+                || !self.ui.tabs.with_untracked(|(paths, i)| {
+                    paths.get(*i).and_then(Option::as_ref) == Some(&d.path)
+                })
+                || !self
+                    .ui
+                    .state
+                    .with_untracked(|s| !s.identifying && s.count > 0 && s.fingerprint == d.id)
+            {
+                return None;
+            }
+            Some(f(d))
+        })
+    }
+
+    fn edit(self, editing: Option<Editing>) -> bool {
         let active = self
-            .ui
-            .tabs
-            .with_untracked(|(paths, i)| paths.get(*i).and_then(Option::as_ref) == Some(&path));
-        let (current, count) = self.ui.state.with_untracked(|s| (s.page, s.count));
-        if !active
-            || count == 0
-            || (matches!(change, Change::Add(_)) && page != current)
-            || !storage_mode::can_save()
-        {
-            return Err(SAVE_FAILED);
+            .draft(|d| {
+                d.renaming = match editing {
+                    Some(Editing::Rename { page, .. }) => self.marks.with_untracked(|marks| {
+                        let mark = &marks[marks.binary_search_by_key(&page, |m| m.page).ok()?];
+                        Some((mark.clone(), mark.title.clone()))
+                    }),
+                    _ => None,
+                };
+            })
+            .is_some();
+        if active {
+            self.editing.set(editing);
         }
+        active
+    }
+
+    fn commit(self, path: &Path, page: usize, change: Change<'_>) -> Result<(), &'static str> {
+        let count = self.ui.state.with_untracked(|s| s.count);
         let mut library = Library::load()?;
+        library.bind(path, self.id);
         if !self
             .marks
-            .with_untracked(|marks| marks.as_slice() == library.marks(&path))
+            .with_untracked(|marks| marks.as_slice() == library.marks(self.id))
         {
             return Err(SAVE_FAILED);
         }
-        library.change(&path, page, count, change)?;
-        let data = serde_json::to_string(&library).map_err(|_| SAVE_FAILED)?;
-        Storage::set_item(KEY, data).map_err(|_| SAVE_FAILED)?;
+        library.change(self.id, page, count, change)?;
+        library.save()?;
         // The UI must only reflect a change once storage accepts it.
-        let marks = library.marks(&path);
-        self.editing.set(None);
+        let marks = library.marks(self.id);
+        self.edit(None);
         self.marks.set(marks.to_vec());
         if matches!(change, Change::Add(_)) {
+            self.draft(|d| {
+                if d.adding.as_ref().is_some_and(|m| m.page == page) {
+                    d.adding = None;
+                }
+            });
             let index = marks.partition_point(|m| m.page < page);
             self.list
                 .scroll_to_index(index as u32, Percentage(0.5), px(0.), false);
@@ -169,7 +316,17 @@ impl Panel {
     }
 
     fn apply(self, page: usize, change: Change<'_>) {
-        if let Err(key) = self.commit(page, change) {
+        let Some(path) = self.draft(|d| d.path.clone()) else {
+            return;
+        };
+        let current = match change {
+            Change::Add(_) => self.ui.state.with_untracked(|s| s.page == page),
+            Change::Rename(_) => {
+                matches!(self.editing.get_untracked(), Some(Editing::Rename { page: p, .. }) if p == page)
+            }
+            Change::Remove => self.editing.get_untracked() == Some(Editing::Remove(page)),
+        };
+        if current && let Err(key) = self.commit(&path, page, change) {
             show_error(t!("pro.bookmarks.title"), t!(key));
         }
     }
@@ -185,15 +342,36 @@ impl Panel {
                         .text_color(ACCENT),
                 );
         }
-        let title = signal(String::new());
+        let title = signal(
+            self.draft(|d| {
+                d.adding
+                    .as_ref()
+                    .filter(|m| m.page == page)
+                    .map(|m| m.title.clone())
+            })
+            .flatten()
+            .unwrap_or_default(),
+        );
         row()
             .gap(px(6.))
             .child(
-                title_field(title, page).on_submit(move |s: &str| self.apply(page, Change::Add(s))),
+                title_field(title, page, move |value| {
+                    if self.ui.state.with_untracked(|s| s.page == page) {
+                        self.draft(|d| {
+                            d.adding = (!value.is_empty()).then(|| Bookmark {
+                                page,
+                                title: value.to_owned(),
+                            })
+                        });
+                    }
+                })
+                .on_submit(move |s: &str| self.apply(page, Change::Add(s))),
             )
             .child(
                 popup::command("pro.bookmarks.add", ACCENT, move || {
-                    self.apply(page, Change::Add(&title.get_untracked()));
+                    if let Some(name) = title.try_get() {
+                        self.apply(page, Change::Add(&name));
+                    }
                 })
                 .px(px(10.))
                 .bg(TINT)
@@ -206,26 +384,42 @@ impl Panel {
         let cancel = || {
             action(
                 || t!("pro.bookmarks.cancel"),
-                move || self.editing.set(None),
+                move || {
+                    self.edit(None);
+                },
             )
             .size(px(28.))
             .child(icon(Icon::Close, 15., SUBTLE))
         };
         match self.editing.get() {
-            Some(Editing::Rename(p)) if p == page => {
-                let title = signal(mark.title);
+            Some(Editing::Rename { page: p, focus }) if p == page => {
+                let title = signal(
+                    self.draft(|d| d.renaming.as_ref().map(|(_, title)| title.clone()))
+                        .flatten()
+                        .unwrap_or(mark.title),
+                );
                 return row()
                     .gap(px(3.))
                     .child(
-                        title_field(title, page)
-                            .auto_focus(true)
-                            .on_submit(move |s: &str| self.apply(page, Change::Rename(s))),
+                        title_field(title, page, move |value| {
+                            self.draft(|d| {
+                                if let Some((original, name)) = &mut d.renaming
+                                    && original.page == page
+                                {
+                                    value.clone_into(name);
+                                }
+                            });
+                        })
+                        .auto_focus(focus)
+                        .on_submit(move |s: &str| self.apply(page, Change::Rename(s))),
                     )
                     .child(
                         action(
                             || t!("pro.bookmarks.save"),
                             move || {
-                                self.apply(page, Change::Rename(&title.get_untracked()));
+                                if let Some(name) = title.try_get() {
+                                    self.apply(page, Change::Rename(&name));
+                                }
                             },
                         )
                         .size(px(28.))
@@ -310,8 +504,7 @@ impl Panel {
                     .disabled(missing)
                     .focus_visible(|s| s.inset_ring(px(2.)).inset_ring_color(ACCENT))
                     .on_press(move || {
-                        if !missing() {
-                            self.editing.set(None);
+                        if !missing() && self.edit(None) {
                             self.ui.viewport.command("page", json!(page));
                         }
                     })
@@ -321,7 +514,9 @@ impl Panel {
             .child(
                 action(
                     || t!("pro.bookmarks.rename"),
-                    move || self.editing.set(Some(Editing::Rename(page))),
+                    move || {
+                        self.edit(Some(Editing::Rename { page, focus: true }));
+                    },
                 )
                 .size(px(28.))
                 .child(icon(Icon::Edit, 15., SUBTLE)),
@@ -329,14 +524,16 @@ impl Panel {
             .child(
                 action(
                     || t!("pro.bookmarks.remove"),
-                    move || self.editing.set(Some(Editing::Remove(page))),
+                    move || {
+                        self.edit(Some(Editing::Remove(page)));
+                    },
                 )
                 .size(px(28.))
                 .child(icon(Icon::Trash, 15., SUBTLE)),
             )
     }
 
-    fn content(self) -> View {
+    fn content(self, offset: f32) -> View {
         // Editing a different bookmark must not clear the pending name.
         let current = computed(move || {
             let page = self.ui.state.with(|s| s.page);
@@ -361,6 +558,10 @@ impl Panel {
         )
         .key_at(move |i| self.marks.with(|items| items.get(i).map(|m| m.page)))
         .element_ref(&self.list)
+        .content_offset(point(px(0.), px(offset)))
+        .on_scroll(move |event: &ScrollEvent| {
+            self.draft(|d| d.offset = event.offset.y.0.max(0.));
+        })
         .estimated_item_size(px(48.))
         .empty(message("pro.bookmarks.empty"))
         .flex_1()
@@ -385,7 +586,7 @@ impl Panel {
     }
 }
 
-fn title_field(title: Signal<String>, page: usize) -> Input {
+fn title_field(title: Signal<String>, page: usize, remember: impl Fn(&str) + 'static) -> Input {
     field()
         .flex_1()
         .min_w(px(0.))
@@ -393,7 +594,11 @@ fn title_field(title: Signal<String>, page: usize) -> Input {
         .placeholder(move || t!("find.page", page = page))
         .max_length(NAME_LIMIT)
         .value(title)
-        .on_change(move |s: &str| title.set(s.to_owned()))
+        .on_change(move |s: &str| {
+            if title.try_set(s.to_owned()) {
+                remember(s);
+            }
+        })
 }
 
 fn message(key: &'static str) -> View {
@@ -413,22 +618,41 @@ fn message(key: &'static str) -> View {
 
 pub(super) fn panel(ui: Ui) -> View {
     let path = computed(move || ui.tabs.with(|(paths, i)| paths.get(*i).cloned().flatten()));
+    let identity = computed(move || {
+        ui.state
+            .with(|s| (s.fingerprint, s.identifying || s.count == 0))
+    });
     view().flex_1().min_h(px(0.)).child(dynamic(move || {
         let Some(path) = path.get() else {
             return view();
         };
-        let library = match Library::load() {
+        let (id, pending) = identity.get();
+        if pending {
+            return message("reader.loading");
+        }
+        let Some(id) = id else {
+            return message("pro.identity.failed");
+        };
+        let mut library = match Library::load() {
             Ok(library) => library,
             Err(key) => return message(key),
         };
+        // A read-only profile can still show the user's existing bookmarks.
+        library.bind(&path, id);
+        let list = element_ref();
+        let (editing, offset) = ui.panel.bookmarks.with(|d| {
+            let editing = d.restore(path, id, library.marks(id));
+            d.list = Some(list);
+            (editing, d.offset)
+        });
         Panel {
             ui,
-            marks: signal(library.marks(&path).to_vec()),
-            path: stored(path),
-            editing: signal(None),
-            list: element_ref(),
+            marks: signal(library.marks(id).to_vec()),
+            id,
+            editing: signal(editing),
+            list,
         }
-        .content()
+        .content(offset)
     }))
 }
 
@@ -441,48 +665,146 @@ mod tests {
     }
 
     #[test]
-    fn sorted_bookmarks_survive_reopen_and_follow_the_full_path() {
-        let a = file("甲/guide.pdf");
-        let b = file("乙/guide.pdf");
+    fn drafts_restore_only_for_the_same_tab_and_verified_bytes() {
+        let mark = Bookmark {
+            page: 3,
+            title: "old".into(),
+        };
+        let marks = std::slice::from_ref(&mark);
+        let path = file("one.pdf");
+        let id = [1; 32];
+        for (other, key) in [(file("copy.pdf"), id), (path.clone(), [2; 32])] {
+            let mut draft = Draft {
+                path: path.clone(),
+                id: Some(id),
+                adding: Some(Bookmark {
+                    page: 7,
+                    title: "new".into(),
+                }),
+                renaming: Some((mark.clone(), "edited".into())),
+                offset: 73.5,
+                ..Default::default()
+            };
+            assert!(matches!(
+                draft.restore(path.clone(), id, marks),
+                Some(Editing::Rename {
+                    page: 3,
+                    focus: false
+                })
+            ));
+            assert_eq!(draft.adding.as_ref().unwrap().title, "new");
+            assert_eq!(draft.renaming.as_ref().unwrap().1, "edited");
+            assert_eq!(draft.offset, 73.5);
+            assert!(draft.restore(other, key, marks).is_none());
+            assert!(draft.adding.is_none() && draft.renaming.is_none());
+            assert_eq!(draft.offset, 0.);
+        }
+    }
+
+    #[test]
+    fn stale_rename_and_add_are_discarded_when_another_copy_changes_marks() {
+        let original = Bookmark {
+            page: 2,
+            title: "first".into(),
+        };
+        let replacement = Bookmark {
+            page: 2,
+            title: "updated".into(),
+        };
+        let added = Bookmark {
+            page: 4,
+            title: "other".into(),
+        };
+        let mut draft = Draft {
+            path: file("one.pdf"),
+            id: Some([1; 32]),
+            adding: Some(Bookmark {
+                page: 4,
+                title: "draft".into(),
+            }),
+            renaming: Some((original.clone(), "editing".into())),
+            ..Default::default()
+        };
+        assert!(
+            draft
+                .restore(file("one.pdf"), [1; 32], &[replacement, added])
+                .is_none()
+        );
+        assert!(draft.adding.is_none() && draft.renaming.is_none());
+        draft.renaming = Some((original, "editing".into()));
+        assert!(draft.restore(file("one.pdf"), [1; 32], &[]).is_none());
+        assert!(draft.renaming.is_none());
+    }
+
+    #[test]
+    fn sorted_bookmarks_follow_content_across_moves_and_ignore_path_replacements() {
+        let a = [1; 32];
+        let b = [2; 32];
         let mut data = Library::decode(None).unwrap();
-        data.change(&a, 12, 15, Change::Add("  示例  ")).unwrap();
-        data.change(&a, 1, 15, Change::Add("")).unwrap();
-        data.change(&b, 12, 15, Change::Add("other")).unwrap();
-        assert!(data.change(&a, 12, 15, Change::Add("duplicate")).is_err());
+        data.change(a, 12, 15, Change::Add("  示例  ")).unwrap();
+        data.change(a, 1, 15, Change::Add("")).unwrap();
+        data.change(b, 12, 15, Change::Add("other")).unwrap();
+        assert!(data.change(a, 12, 15, Change::Add("duplicate")).is_err());
         let json = serde_json::to_string(&data).unwrap();
         let mut data = Library::decode(Some(&json)).unwrap();
-        assert_eq!(data.marks(&a)[0].page, 1);
-        assert_eq!(data.marks(&a)[0].title, "");
-        assert_eq!(data.marks(&a)[1].title, "示例");
-        assert_eq!(
-            data.marks(&file("甲/GUIDE.pdf")).len(),
-            if cfg!(windows) { 2 } else { 0 }
-        );
-        data.change(&a, 12, 15, Change::Rename("修订")).unwrap();
-        assert_eq!(data.marks(&a)[1].title, "修订");
-        assert_eq!(data.marks(&b)[0].title, "other");
-        data.change(&b, 12, 15, Change::Remove).unwrap();
-        assert_eq!(data.index(&b), None);
-        assert_eq!(data.marks(&a).len(), 2);
+        assert!(!data.bind(&file("甲/renamed.pdf"), a));
+        assert!(!data.bind(&file("甲/renamed.pdf"), b));
+        assert_eq!(data.marks(a)[0].page, 1);
+        assert_eq!(data.marks(a)[0].title, "");
+        assert_eq!(data.marks(a)[1].title, "示例");
+        data.change(a, 12, 15, Change::Rename("修订")).unwrap();
+        assert_eq!(data.marks(a)[1].title, "修订");
+        assert_eq!(data.marks(b)[0].title, "other");
+        data.change(b, 12, 15, Change::Remove).unwrap();
+        assert_eq!(data.index(b), None);
+        assert_eq!(data.marks(a).len(), 2);
+    }
+
+    #[test]
+    fn legacy_records_bind_once_and_conflicts_cannot_override_or_resurface() {
+        let first = file("甲/guide.pdf");
+        let second = file("乙/guide.pdf");
+        let raw = json!([
+            [first, [{"page": 1, "title": "A"}]],
+            [second, [{"page": 1, "title": "B"}]],
+        ])
+        .to_string();
+        let id = [3; 32];
+        let mut data = Library::decode(Some(&raw)).unwrap();
+        assert_eq!(data.bind(&file("甲/GUIDE.pdf"), id), cfg!(windows));
+        assert_eq!(data.bind(&first, id), !cfg!(windows));
+        assert_eq!(data.marks(id)[0].title, "A");
+        let mut data = Library::decode(Some(&serde_json::to_string(&data).unwrap())).unwrap();
+        assert!(!data.bind(&first, [4; 32]));
+        assert!(data.marks([4; 32]).is_empty());
+        assert!(data.bind(&second, id));
+        let mut data = Library::decode(Some(&serde_json::to_string(&data).unwrap())).unwrap();
+        assert_eq!(data.marks(id)[0].title, "A");
+        assert_eq!(data.0[1].1[0].title, "B");
+        data.change(id, 1, 1, Change::Remove).unwrap();
+        assert!(!data.bind(&second, [5; 32]));
+        assert!(data.marks(id).is_empty());
+        assert!(data.marks([5; 32]).is_empty());
     }
 
     #[test]
     fn shortened_documents_retain_old_bookmarks_until_explicit_removal() {
-        let path = file("manual.pdf");
+        let id = [1; 32];
         let mut data = Library::default();
-        data.change(&path, 80, 80, Change::Add("")).unwrap();
+        data.change(id, 80, 80, Change::Add("")).unwrap();
         for page in [0, 11, usize::MAX] {
-            assert!(data.change(&path, page, 10, Change::Add("")).is_err());
+            assert!(data.change(id, page, 10, Change::Add("")).is_err());
         }
-        data.change(&path, 10, 10, Change::Add("")).unwrap();
-        assert_eq!(data.marks(&path)[1].page, 80);
-        data.change(&path, 80, 10, Change::Remove).unwrap();
-        assert_eq!(data.marks(&path)[0].page, 10);
+        data.change(id, 10, 10, Change::Add("")).unwrap();
+        assert_eq!(data.marks(id)[1].page, 80);
+        data.change(id, 80, 10, Change::Remove).unwrap();
+        assert_eq!(data.marks(id)[0].page, 10);
     }
 
     #[test]
     fn damaged_records_and_invalid_names_are_never_silently_rewritten() {
         let path = file("notes.pdf");
+        let id = [8u8; 32];
         let mark = json!({"page": 2, "title": "old"});
         for raw in [
             "{".to_owned(),
@@ -490,15 +812,17 @@ mod tests {
             json!([[path, [mark]], [path, [mark]]]).to_string(),
             json!([[path, [mark, mark]]]).to_string(),
             json!([[path, [{"page": 0, "title": ""}]]]).to_string(),
+            json!([[id, [mark]], [id, [mark]]]).to_string(),
+            json!([[[1, 2], [mark]]]).to_string(),
         ] {
             assert_eq!(Library::decode(Some(&raw)).err(), Some(CORRUPT));
         }
         let mut data = Library::default();
         let title = "📖".repeat(NAME_LIMIT as usize);
-        data.change(&path, 2, 3, Change::Add(&title)).unwrap();
+        data.change(id, 2, 3, Change::Add(&title)).unwrap();
         for bad in [format!("{title}字"), "a\0b".into()] {
-            assert!(data.change(&path, 2, 3, Change::Rename(&bad)).is_err());
+            assert!(data.change(id, 2, 3, Change::Rename(&bad)).is_err());
         }
-        assert_eq!(data.marks(&path)[0].title, title);
+        assert_eq!(data.marks(id)[0].title, title);
     }
 }

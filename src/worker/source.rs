@@ -1,4 +1,4 @@
-//! Only the active document has a watch. The PDF worker's existing timed
+//! Only the active document polls its watch. The PDF worker's existing timed
 //! wait checks one path without reading file contents or waking the UI.
 use std::{
     path::{Path, PathBuf},
@@ -7,6 +7,79 @@ use std::{
 
 const CHECK: Duration = Duration::from_secs(1);
 const SETTLE: Duration = Duration::from_millis(350);
+
+// Large and first-open reads stay off the PDFium and UI threads. Dropping
+// the document cancels the read without waiting for a slow filesystem.
+pub(super) struct Fingerprint {
+    result: std::sync::mpsc::Receiver<Option<[u8; 32]>>,
+    _active: std::sync::Arc<()>,
+}
+
+impl Fingerprint {
+    fn read(path: &Path, opened: Stamp, cancelled: impl Fn() -> bool) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        if opened.bytes == 0 || Stamp::read(path)? != opened {
+            return None;
+        }
+        let mut file = std::fs::File::open(path).ok()?.take(opened.bytes);
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; opened.bytes.min(256 * 1024) as usize];
+        while file.limit() > 0 {
+            if cancelled() {
+                return None;
+            }
+            let n = file.read(&mut buffer).ok()?;
+            if n == 0 {
+                return None;
+            }
+            hash.update(&buffer[..n]);
+        }
+        (Stamp::read(path)? == opened).then(|| hash.finalize().into())
+    }
+
+    // A small tab can restore its workspace in the same frame as its layout.
+    // Larger documents always use the cancellable background reader.
+    pub(super) fn for_tab(watch: &Watch) -> Option<[u8; 32]> {
+        let opened = watch.loaded.filter(|stamp| stamp.bytes <= 512 * 1024)?;
+        Self::read(&watch.path, opened, || false)
+    }
+
+    pub(super) fn start(watch: &Watch) -> Option<Self> {
+        let opened = watch.loaded?;
+        let path = watch.path.clone();
+        let active = std::sync::Arc::new(());
+        let live = std::sync::Arc::downgrade(&active);
+        let (send, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("pdf-fingerprint".into())
+            .spawn(move || {
+                let id = Self::read(&path, opened, || live.strong_count() == 0);
+                let _ = send.send(id);
+            })
+            .ok()?;
+        Some(Self {
+            result,
+            _active: active,
+        })
+    }
+
+    // A timeout leaves the same read running. A failed read (including a
+    // disconnected worker) completes verification with no usable identity.
+    pub(super) fn poll(&self, budget: Duration) -> Option<Option<[u8; 32]>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.result.recv_timeout(budget) {
+            Ok(id) => Some(id),
+            Err(RecvTimeoutError::Disconnected) => Some(None),
+            Err(RecvTimeoutError::Timeout) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn result(self) -> Option<[u8; 32]> {
+        self.result.recv().ok().flatten()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Stamp {
@@ -118,7 +191,6 @@ impl Watch {
 
     /// Called after PDFium opens the document. Don't associate a session with
     /// a file that changed between the initial watch and the completed open.
-    #[cfg(feature = "pro")]
     pub(super) fn revision(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
 
@@ -169,6 +241,62 @@ mod tests {
     use std::fs::{self, File};
 
     #[test]
+    fn timed_out_panel_verification_preserves_the_pending_result() {
+        let (send, result) = std::sync::mpsc::channel();
+        let task = Fingerprint {
+            result,
+            _active: std::sync::Arc::new(()),
+        };
+        assert_eq!(task.poll(Duration::ZERO), None);
+        send.send(Some([8; 32])).unwrap();
+        assert_eq!(task.poll(Duration::ZERO), Some(Some([8; 32])));
+        drop(send);
+        assert_eq!(task.poll(Duration::ZERO), Some(None));
+    }
+
+    #[test]
+    fn tab_fingerprints_match_background_reads_and_have_a_hard_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.pdf");
+        fs::write(&path, vec![27; 512 * 1024]).unwrap();
+        let small = Watch::new(path.clone());
+        let id = Fingerprint::start(&small).unwrap().result().unwrap();
+        assert_eq!(Fingerprint::for_tab(&small), Some(id));
+        fs::write(&path, vec![27; 512 * 1024 + 1]).unwrap();
+        assert!(Fingerprint::for_tab(&small).is_none());
+        let big = Watch::new(path);
+        assert!(Fingerprint::for_tab(&big).is_none());
+        assert!(Fingerprint::start(&big).unwrap().result().is_some());
+    }
+
+    #[test]
+    fn content_survives_renames_and_copies_but_not_same_length_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("旧标题.pdf");
+        let renamed = dir.path().join("新标题.pdf");
+        let id = |p: &Path| {
+            Fingerprint::start(&Watch::new(p.into()))
+                .unwrap()
+                .result()
+                .unwrap()
+        };
+        let first = vec![42; 600_000];
+        fs::write(&path, &first).unwrap();
+        let old = id(&path);
+        fs::rename(&path, &renamed).unwrap();
+        assert_eq!(id(&renamed), old);
+        fs::copy(&renamed, &path).unwrap();
+        assert_eq!(id(&path), old);
+        let mut changed = first;
+        changed[321_000] = 0;
+        fs::write(&path, changed).unwrap();
+        assert_ne!(id(&path), old);
+        let stale = Watch::new(path.clone());
+        fs::write(&path, b"replaced").unwrap();
+        assert_eq!(Fingerprint::start(&stale).unwrap().result(), None);
+    }
+
+    #[test]
     fn tracks_content_changes_and_same_metadata_replacements_after_settling() {
         let dir = std::env::temp_dir().join(format!("leaf-watch-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -188,9 +316,7 @@ mod tests {
         assert!(watch.changed(watch.due));
         assert!(!watch.changed(watch.due));
 
-        #[cfg(feature = "pro")]
         let original = watch.revision().unwrap();
-        #[cfg(feature = "pro")]
         assert_eq!(
             Watch::new(dir.join("./阅读.pdf")).revision(),
             Some(original)
@@ -206,12 +332,9 @@ mod tests {
             .unwrap();
         fs::rename(&second, &path).unwrap();
         assert!(!watch.still_current());
-        #[cfg(feature = "pro")]
-        {
-            assert_eq!(watch.revision(), None);
-            let replacement = Watch::new(path.clone()).revision().unwrap();
-            assert_ne!(replacement, original);
-        }
+        assert_eq!(watch.revision(), None);
+        let replacement = Watch::new(path.clone()).revision().unwrap();
+        assert_ne!(replacement, original);
         assert!(!watch.changed(watch.due));
         assert!(watch.changed(watch.due));
 

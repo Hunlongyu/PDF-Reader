@@ -23,7 +23,13 @@ impl Reader {
         if self.dark { dark } else { light }
     }
     pub(super) fn open_button(&self) -> Rect {
-        (self.size.0 * 0.5 - 78., self.size.1 * 0.48 + 20., 156., 42.)
+        let columns = self.columns();
+        (
+            (columns.left + columns.end()) * 0.5 - 78.,
+            self.size.1 * 0.48 + 20.,
+            156.,
+            42.,
+        )
     }
     fn thumb_slot(&self) -> ThumbSlot {
         ThumbSlot::new(
@@ -47,6 +53,7 @@ impl Reader {
         (n as f32 * self.row_height() + self.list_top() - self.size.1).max(0.)
     }
     pub(super) fn draw(&mut self, c: &mut Canvas) {
+        self.switching.dpi = c.dpi;
         // Bound UI work even if a search produces a result for every page.
         for n in 0..16 {
             let Some((_, rx)) = &self.worker else { break };
@@ -68,7 +75,13 @@ impl Reader {
         let area = self.area();
         c.fill((0., 0., w, h), self.tone(0xe9ecf1, 0x17191e));
         let Some(l) = self.layout.as_mut() else {
-            if self.tabs.current().is_some() {
+            if rail > 0. {
+                self.draw_rail(c, &mut Vec::new(), 0);
+            }
+            if self.columns().right > 0. {
+                self.draw_panel(c);
+            }
+            if self.show_open_status() {
                 self.document_status(c);
             }
             return;
@@ -114,6 +127,8 @@ impl Reader {
                 let _ = tx.send(request);
             }
         }
+        #[cfg(feature = "bench-stages")]
+        crate::perf::first_frame(self.epoch, visible, drawn, previews);
         crate::perf::drawn(self.epoch, current, l.factor * 75., drawn, visible);
         let mut last = None;
         for t in &needed {
@@ -144,6 +159,14 @@ impl Reader {
                     for &r in rest {
                         highlight(r, color);
                     }
+                }
+            }
+            #[cfg(feature = "pro")]
+            if let Some((page, rects)) = &self.selection.passage
+                && *page == t.page
+            {
+                for &r in rects {
+                    highlight(r, 0xff8200);
                 }
             }
             for &r in self.selection.highlights(t.page) {
@@ -319,7 +342,8 @@ impl Reader {
         }
     }
     fn document_status(&self, c: &mut Canvas) {
-        let (w, h) = self.size;
+        let columns = self.columns();
+        let (x, w, h) = (columns.left, columns.end() - columns.left, self.size.1);
         let center = h * 0.48;
         let (title, message) = match &self.open_error {
             Some(error) => ("reader.failed", error_text(self.locale, error)),
@@ -329,12 +353,18 @@ impl Reader {
         let dim = self.tone(0x59647a, 0xb6c0d4);
         c.text(
             &label(self.locale, title),
-            (12., center - 84., w - 24., 48.),
+            (x + 12., center - 84., w - 24., 48.),
             ink,
             27,
             true,
         );
-        c.text(&message, (12., center - 33., w - 24., 32.), dim, 14, true);
+        c.text(
+            &message,
+            (x + 12., center - 33., w - 24., 32.),
+            dim,
+            14,
+            true,
+        );
         let button = self.open_button();
         c.round(
             button,
@@ -379,7 +409,12 @@ impl Reader {
         c.fill((x, 0., w, h), self.tone(0xf9fafc, 0x21242c));
         c.fill((x, HEAD - 1., w, 1.), self.tone(0xdce1ea, 0x414652));
         self.draw_divider(c, Side::Right, x);
-        if self.panel != Panel::Search || h <= HEAD || w <= RAIL_TRACK {
+        if self.panel != Panel::Search
+            || h <= HEAD
+            || w <= RAIL_TRACK
+            || self.layout.is_none()
+            || (self.identity.pending && self.search.query.is_empty())
+        {
             return;
         }
         let muted = self.tone(0x58647a, 0xb2bcd0);
@@ -501,6 +536,23 @@ impl Reader {
         let panel = self.tone(0xf9fafc, 0x21242c);
         let hover = self.tone(0xeef1f6, 0x303641);
         let tint = self.tone(0xe9eeff, 0x363e63);
+        c.fill((0., 0., rail, h), panel);
+        c.fill((0., HEAD - 1., rail, 1.), border);
+        self.draw_divider(c, Side::Left, rail);
+        for (idx, (chapters, key)) in SIDEBAR_VIEWS.into_iter().enumerate() {
+            let selected = chapters == self.sidebar.chapters;
+            let x = idx as f32 * tab_width;
+            if selected {
+                c.fill((x, HEAD - 2., tab_width, 2.), accent);
+            }
+            c.text(
+                &label(self.locale, key),
+                (x, 0., tab_width, HEAD),
+                if selected { accent } else { muted },
+                CONTROL as u32,
+                true,
+            );
+        }
         let Some(l) = self.layout.as_ref() else {
             return;
         };
@@ -524,24 +576,7 @@ impl Reader {
         self.rail_scroll = self.rail_scroll.clamp(0., max);
         self.rail_row = row;
         self.rail_current = selected;
-        c.fill((0., 0., rail, h), panel);
-        c.fill((0., HEAD - 1., rail, 1.), border);
-        self.draw_divider(c, Side::Left, rail);
-        for (idx, (chapters, key)) in SIDEBAR_VIEWS.into_iter().enumerate() {
-            let selected = chapters == self.sidebar.chapters;
-            let x = idx as f32 * tab_width;
-            if selected {
-                c.fill((x, HEAD - 2., tab_width, 2.), accent);
-            }
-            c.text(
-                &label(self.locale, key),
-                (x, 0., tab_width, HEAD),
-                if selected { accent } else { muted },
-                CONTROL as u32,
-                true,
-            );
-        }
-        if h <= list_top {
+        if h <= list_top || (self.sidebar.chapters && !self.outline.loaded) {
             return;
         }
         c.clip((0., list_top, rail - SCROLL_INSET, h - list_top));

@@ -1,7 +1,7 @@
 //! One on-demand child hosts PDFium for the active document. Its only IPC
 //! endpoints are inherited anonymous pipes. Paths and passwords stay off the
 //! command line. Pixel data never goes through JSON or a temporary file.
-use crate::protocol::{Event, ImageHit, Reply, Request, Tile};
+use crate::protocol::{Event, ImageHit, MAX_PAGES, Reply, Request, Tile};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
@@ -54,6 +54,25 @@ fn read_header<T: serde::de::DeserializeOwned>(input: &mut impl Read) -> io::Res
 
 fn bitmap(event: &mut Event) -> io::Result<Option<(&mut Vec<u8>, usize)>> {
     let (pixels, w, h) = match event {
+        Event::TabPrepared {
+            count,
+            page,
+            size,
+            revision,
+            preview: Some((tile, pixels)),
+            ..
+        } => {
+            // Validate before allocating the body. The preview is a full
+            // page bounded by the same geometry rule as the PDF worker.
+            if revision.is_none()
+                || *count > MAX_PAGES
+                || *page >= *count
+                || Tile::tab_preview(*page, *size, tile.rotation) != Some(*tile)
+            {
+                return Err(invalid());
+            }
+            (pixels, tile.full.0, tile.full.1)
+        }
         Event::Image {
             tile,
             pixels: Ok(p),
@@ -159,8 +178,17 @@ pub fn serve() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct PendingTab {
+    epoch: u64,
+    ticket: u64,
+    page: usize,
+    rotation: Option<u8>,
+}
+
 struct Status {
     waiting: HashMap<u64, (Tile, Flag)>,
+    // A preview travels with the tab reply, not with a Render serial number.
+    preparing: Option<PendingTab>,
     // None while blocked by the bounded UI queue (e.g. a minimized window).
     last_response: Option<Instant>,
     broken: bool,
@@ -178,6 +206,30 @@ impl Status {
         self.last_response = Some(Instant::now());
         match &mut reply.event {
             Event::Pong => Ok(false),
+            Event::TabPrepared {
+                ticket,
+                page,
+                count,
+                preview,
+                revision,
+                ..
+            } => {
+                let Some(request) = self.preparing.take_if(|p| p.ticket == *ticket) else {
+                    return Ok(false);
+                };
+                if id != 0
+                    || reply.epoch != request.epoch
+                    || *count > MAX_PAGES
+                    || (*count == 0) != revision.is_none()
+                    || *page != request.page.min(count.saturating_sub(1))
+                    || preview
+                        .as_ref()
+                        .is_some_and(|(t, _)| Some(t.rotation) != request.rotation)
+                {
+                    return Err(invalid());
+                }
+                Ok(true)
+            }
             Event::Image { tile, cancel, .. } => {
                 let Some((requested, flag)) = self.waiting.remove(&id) else {
                     return Ok(false);
@@ -226,7 +278,32 @@ fn pump(
     loop {
         match &command {
             Request::Close => return Ok(()),
-            Request::Open { epoch: e, .. } | Request::Resume { epoch: e } => *epoch = *e,
+            Request::Open { epoch: e, .. }
+            | Request::Resume { epoch: e }
+            | Request::CommitTab { epoch: e, .. } => {
+                *epoch = *e;
+                status.lock().unwrap().preparing = None;
+            }
+            Request::PrepareTab {
+                ticket,
+                page,
+                preview_rotation,
+                ..
+            } => {
+                status.lock().unwrap().preparing = Some(PendingTab {
+                    epoch: *epoch,
+                    ticket: *ticket,
+                    page: *page,
+                    rotation: *preview_rotation,
+                });
+            }
+            Request::DiscardTab { ticket } => {
+                let _ = status
+                    .lock()
+                    .unwrap()
+                    .preparing
+                    .take_if(|p| p.ticket == *ticket);
+            }
             Request::Render { cancel, tile, .. } => {
                 id += 1;
                 status
@@ -312,6 +389,7 @@ fn session(
     let output = child.stdin.take().unwrap();
     let status = Mutex::new(Status {
         waiting: HashMap::new(),
+        preparing: None,
         last_response: Some(Instant::now()),
         broken: false,
     });
@@ -353,9 +431,9 @@ pub fn start(redraw: impl Fn() + Send + 'static) -> (Sender<Request>, Receiver<R
                     }
                     epoch
                 }
-                // The previous child died between Refreshed and Resume.
-                // Its failure report used the epoch before the handoff.
-                Request::Resume { epoch } => epoch,
+                // The child died after Refreshed or TabPrepared. Its failure
+                // report used the old epoch, so notify the new owner too.
+                Request::Resume { epoch } | Request::CommitTab { epoch, .. } => epoch,
                 _ => continue,
             };
             if replies
@@ -402,6 +480,91 @@ mod tests {
                 }]),
             },
         }
+    }
+
+    fn tab_reply(ticket: u64, tile: Tile, pixels: Vec<u8>) -> Reply {
+        Reply {
+            epoch: 8,
+            event: Event::TabPrepared {
+                ticket,
+                count: 5,
+                page: 2,
+                size: (200., 300.),
+                revision: Some([5; 32]),
+                fingerprint: None,
+                preview: Some((tile, pixels)),
+            },
+        }
+    }
+
+    #[test]
+    fn tab_previews_use_raw_bytes_and_validate_geometry_before_allocation() {
+        let tile = Tile::tab_preview(2, (200., 300.), 1).unwrap();
+        let len = 600 * 400 * 4;
+        let mut wire = Vec::new();
+        write_reply(&mut wire, 0, tab_reply(7, tile, vec![43; len])).unwrap();
+        assert!(wire.len() < len + 1024);
+        let (_, reply) = read_reply(&mut &wire[..]).unwrap();
+        assert!(
+            matches!(reply.event, Event::TabPrepared { preview: Some((t, bytes)), .. }
+            if t == tile && bytes == vec![43; len])
+        );
+        wire.pop();
+        assert!(read_reply(&mut &wire[..]).is_err());
+
+        for bad in [
+            Tile { page: 3, ..tile },
+            Tile {
+                thumb: false,
+                ..tile
+            },
+            Tile {
+                rotation: 4,
+                ..tile
+            },
+            Tile {
+                full: (601, 400),
+                ..tile
+            },
+            Tile {
+                region: (0, 0, 600, 401),
+                ..tile
+            },
+        ] {
+            let mut wire = Vec::new();
+            write_header(&mut wire, &(0, tab_reply(7, bad, Vec::new()))).unwrap();
+            assert!(
+                matches!(read_reply(&mut &wire[..]), Err(err) if err.kind() == io::ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_requested_tab_preview_may_reach_the_viewport() {
+        let tile = Tile::tab_preview(2, (200., 300.), 1).unwrap();
+        let status = |page, rotation| Status {
+            preparing: Some(PendingTab {
+                epoch: 8,
+                ticket: 7,
+                page,
+                rotation,
+            }),
+            waiting: HashMap::new(),
+            last_response: None,
+            broken: false,
+        };
+        let mut current = status(2, Some(1));
+        assert!(
+            !current
+                .accept(0, &mut tab_reply(6, tile, Vec::new()))
+                .unwrap()
+        );
+        let mut reply = tab_reply(7, tile, Vec::new());
+        assert!(current.accept(0, &mut reply).unwrap());
+        assert!(!current.accept(0, &mut reply).unwrap());
+        assert!(status(2, None).accept(0, &mut reply).is_err());
+        assert!(status(2, Some(3)).accept(0, &mut reply).is_err());
+        assert!(status(1, Some(1)).accept(0, &mut reply).is_err());
     }
 
     #[test]
@@ -502,6 +665,7 @@ mod tests {
         assert!(!b.load(Ordering::Relaxed));
         let mut status = Status {
             waiting: [(4, (tile(), a)), (5, (tile(), b.clone()))].into(),
+            preparing: None,
             last_response: None,
             broken: false,
         };
@@ -517,6 +681,7 @@ mod tests {
         let now = Instant::now();
         let mut status = Status {
             waiting: HashMap::new(),
+            preparing: None,
             last_response: Some(now),
             broken: false,
         };
@@ -526,6 +691,33 @@ mod tests {
         assert!(!status.stalled(now + TIMEOUT));
         status.broken = true;
         assert!(status.stalled(now));
+    }
+
+    #[test]
+    fn failed_commit_crosses_the_renderer_pipe_and_covers_a_dead_child() {
+        let mut pipe = Vec::new();
+        write_reply(
+            &mut pipe,
+            0,
+            Reply {
+                epoch: 11,
+                event: Event::RendererLost,
+            },
+        )
+        .unwrap();
+        let (_, reply) = read_reply(&mut &pipe[..]).unwrap();
+        assert_eq!(reply.epoch, 11);
+        assert!(matches!(reply.event, Event::RendererLost));
+
+        let (tx, rx) = start(|| {});
+        tx.send(Request::CommitTab {
+            ticket: 9,
+            epoch: 12,
+        })
+        .unwrap();
+        let report = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(report.epoch, 12);
+        assert!(matches!(report.event, Event::RendererLost));
     }
 
     #[test]

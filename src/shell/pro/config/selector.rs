@@ -58,7 +58,7 @@ pub(in crate::shell::pro) fn selector(ui: Ui, tab: Tab, editing: Signal<bool>) -
 
 fn trigger(ui: Ui, target: Target, editing: Signal<bool>) -> View {
     let config = ui.pro.config;
-    let open = signal(false);
+    let open = super::super::view::menu_open();
     let anchor = element_ref();
     row()
         .h(px(32.))

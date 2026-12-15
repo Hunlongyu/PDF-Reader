@@ -20,6 +20,13 @@ fn available(tier: Tier) -> bool {
 }
 
 impl Workspace {
+    pub(super) fn installed_tier(self) -> Option<Tier> {
+        self.models
+            .installed
+            .get_untracked()
+            .then(|| self.ocr_tier())
+    }
+
     pub(in crate::shell) fn ocr_tier(self) -> Tier {
         self.models.tier.get_untracked()
     }
@@ -60,8 +67,10 @@ impl Models {
         this
     }
 
-    pub(super) fn unavailable(self, error: Option<&'static str>) {
+    pub(super) fn unavailable(self, ui: Ui, error: Option<&'static str>) {
         self.installed.set(false);
+        ui.disable_saved_ocr();
+        ui.pro.search_scans.set(false);
         self.error
             .set(error.filter(|key| *key != "pro.ocr.missing"));
     }
@@ -88,6 +97,9 @@ impl Models {
         }
         let p = ui.pro;
         p.recognition.cancel();
+        if p.chat.progress.get_untracked().is_some() {
+            p.chat.cancel();
+        }
         for job in [p.chat, p.translate] {
             if job.reading.get_untracked().is_some_and(|r| !r.selection) {
                 job.cancel();
@@ -96,6 +108,7 @@ impl Models {
         self.tier.set(tier);
         self.installed.set(available(tier));
         self.error.set(None);
+        ui.disable_saved_ocr();
         if p.search_scans.get_untracked() {
             p.search_scans.set(false);
             ui.submit_search();
@@ -331,6 +344,11 @@ pub(in crate::shell) fn ocr_settings(ui: Ui) -> View {
 }
 
 impl Ui {
+    fn disable_saved_ocr(self) {
+        self.panel.disable_saved_ocr();
+        self.send("disableSavedOcr");
+    }
+
     pub(in crate::shell) fn toggle_scan_search(self) {
         let p = self.pro;
         if !p.search_scans.get() && !p.models.installed.get() {
@@ -350,8 +368,7 @@ impl Ui {
             _ => "pro.ocr.failed",
         };
         if matches!(error, "pro.ocr.invalid" | "pro.ocr.missing") {
-            self.pro.models.unavailable(Some(error));
-            self.pro.search_scans.set(false);
+            self.pro.models.unavailable(self, Some(error));
         }
         show_error(t!("pro.ocr.title"), t!(error));
     }
@@ -442,7 +459,7 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                         },
                     ))
                     .child(
-                        input()
+                        p.editor(p.recognized, element_ref(), |o| &mut o.ocr)
                             .flex_1()
                             .min_h(px(0.))
                             .multiline(true)
@@ -457,7 +474,6 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                             .label(|| t!("pro.ocr.output"))
                             .placeholder(|| t!("pro.ocr.hint"))
                             .readonly(move || p.recognized_page.get().is_none())
-                            .value(p.recognized)
                             .on_change(move |s: &str| p.recognized.set(s.to_owned())),
                     )
                     .child(

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct Tree {
+    pub loaded: bool,
     pub rows: Outline,
     pub visible: Vec<usize>,
     pub folded: HashSet<usize>,
@@ -15,6 +16,7 @@ pub(super) struct Tree {
 
 impl Tree {
     pub fn install(&mut self, rows: Outline) {
+        self.loaded = true;
         self.rows = rows;
         self.branches = (0..self.rows.len()).filter(|&i| self.branch(i)).collect();
         self.folded

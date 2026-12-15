@@ -281,8 +281,27 @@ fn copy(ui: Ui) {
 pub(super) fn content(ui: Ui) -> View {
     // A narrow panel needs the whole line for timestamps and long titles.
     let stacked = computed(move || ui.state.with(|s| s.panel_width < 360));
+    let position = ui.panel.properties_y;
+    let node = element_ref();
+    let saved = std::cell::Cell::new(position.get());
+    watch_scroll(
+        move || node.node(),
+        move |e| {
+            if e.size.height.0 <= 0. || !ui.properties.with_untracked(|p| p.data.is_some()) {
+                return;
+            }
+            // The first layout only contains the loading label.
+            let max = (e.content_size.height.0 - e.size.height.0).max(0.);
+            if max > 0. && saved.get() > 0. {
+                node.scroll_to(point(px(0.), px(saved.take().min(max))), false);
+            } else if saved.get() == 0. {
+                position.replace(e.offset.y.0.max(0.));
+            }
+        },
+    );
     view().flex_1().min_h(px(0.)).child(
         scroll()
+            .element_ref(&node)
             .flex_1()
             .min_h(px(0.))
             .child(dynamic(move || details(ui, stacked.get()))),

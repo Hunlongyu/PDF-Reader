@@ -8,7 +8,7 @@ publish = false
 # The existing reader is Lite. Opt in to Pro at compile time.
 default = []
 pro = [
-    "dep:ureq", "dep:native-tls", "dep:sha2",
+    "dep:ureq", "dep:native-tls",
     "dep:qppocr", "dep:nsh-base",
     "windows/Win32_Security_Credentials", "dep:security-framework",
 ]
@@ -20,7 +20,7 @@ nsh-base = { version = "=0.9.0", default-features = false, optional = true }
 qppocr = { version = "=0.5.0", default-features = false, features = ["std", "parallel"], optional = true }
 ureq = { version = "2.12.1", default-features = false, features = ["native-tls"], optional = true }
 native-tls = { version = "0.2", optional = true }
-sha2 = { version = "0.11", optional = true }
+sha2 = "0.11"
 # Reuse the PNG decoder already built for NSH. No runtime SVG renderer.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Only OS fonts and native file paths are used. PDFium owns PDF fonts/images.

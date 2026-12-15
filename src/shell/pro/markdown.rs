@@ -9,9 +9,9 @@ use nsh_core::element::StyleRefinement;
 const MAX_BYTES: usize = 24 * 1024;
 const MAX_NODES: usize = 384;
 
-pub(super) fn answer(source: String) -> View {
+pub(super) fn answer(source: String, streaming: bool) -> View {
     let body = view().min_w(px(0.)).selectable(true);
-    let Some(document) = parse(&source) else {
+    let Some(document) = parse(&source, streaming) else {
         return body.child(
             text(source)
                 .text_size(px(HEADING))
@@ -64,7 +64,7 @@ fn styles() -> TextViewStyles {
     }
 }
 
-fn parse(source: &str) -> Option<Document> {
+fn parse(source: &str, streaming: bool) -> Option<Document> {
     // Bound parsing work before allocating a tree, including very wide tables
     // (the parser pads every row to the width of the header).
     if source.len() > MAX_BYTES
@@ -82,7 +82,9 @@ fn parse(source: &str) -> Option<Document> {
             links: false,
             math: false,
             preserve_line_breaks: true,
-            streaming: true,
+            // Repair partial Markdown only while receiving tokens. A final
+            // [1] is a citation, not the start of an unfinished hyperlink.
+            streaming,
             ..Default::default()
         })
         .markdown(source);
@@ -151,7 +153,7 @@ mod tests {
     fn native_blocks_keep_structure_and_wrap_fenced_code() {
         let raw = "# 结论\n\n**重点** 和 `x`\n\n1. First\n2. 第二项\n\n> 摘录\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\n";
         let code = "x".repeat(500);
-        let doc = parse(&format!("{raw}{code}\n```")).unwrap();
+        let doc = parse(&format!("{raw}{code}\n```"), false).unwrap();
         let [
             Block::Heading { .. },
             Block::Paragraph { content, .. },
@@ -173,8 +175,8 @@ mod tests {
 
     #[test]
     fn partial_emphasis_and_open_fences_remain_readable_during_streaming() {
-        assert_eq!(parse("Some **bold"), parse("Some **bold**"));
-        let doc = parse("```rust\nlet a = **b").unwrap();
+        assert_eq!(parse("Some **bold", true), parse("Some **bold**", true));
+        let doc = parse("```rust\nlet a = **b", true).unwrap();
         assert!(
             matches!(doc.blocks.as_slice(), [Block::CodeBlock(c)] if c.wrap && c.code == "let a = **b")
         );
@@ -182,7 +184,7 @@ mod tests {
 
     #[test]
     fn links_and_images_only_leave_text_and_html_stays_literal() {
-        let doc = parse("**[手册](https://example.org)** ![插图](file:///private.png)\n\n<img src=\"https://example.org/track\">").unwrap();
+        let doc = parse("**[手册](https://example.org)** ![插图](file:///private.png)\n\n<img src=\"https://example.org/track\">", false).unwrap();
         let plain = doc.plain_text();
         assert!(plain.contains("手册") && plain.contains("插图"));
         assert!(!plain.contains("private.png"));
@@ -198,8 +200,14 @@ mod tests {
 
     #[test]
     fn oversized_or_highly_fragmented_replies_use_plain_text() {
-        assert!(parse(&"a".repeat(MAX_BYTES + 1)).is_none());
-        assert!(parse(&"- a\n".repeat(200)).is_none());
-        assert!(parse(&"| x ".repeat(100)).is_none());
+        assert!(parse(&"a".repeat(MAX_BYTES + 1), false).is_none());
+        assert!(parse(&"- a\n".repeat(200), true).is_none());
+        assert!(parse(&"| x ".repeat(100), false).is_none());
+    }
+
+    #[test]
+    fn completed_answer_preserves_the_trailing_source_number() {
+        let doc = parse("第一点 [1]，第二点 [2]", false).unwrap();
+        assert!(doc.plain_text().contains("第一点 [1]，第二点 [2]"));
     }
 }

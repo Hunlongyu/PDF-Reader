@@ -2,7 +2,11 @@
 #[cfg(feature = "pro")]
 mod context;
 #[cfg(feature = "pro")]
+mod index;
+#[cfg(feature = "pro")]
 mod recognition;
+#[cfg(feature = "pro")]
+mod retrieval;
 mod source;
 use crate::{
     pdfium::{Document, Engine},
@@ -51,6 +55,10 @@ fn run(
     };
     let engine = OnceCell::new();
     let mut active: Option<Session<'_>> = None;
+    // Keep the epoch even if the current document failed to open. A new
+    // preparation must still receive an answer in the requesting epoch.
+    let mut current_epoch = 0;
+    let mut prepared: Option<(u64, Session<'_>)> = None;
     let mut awaiting_resume = false;
     loop {
         // After a validated swap, drain pre-swap requests without running
@@ -92,6 +100,8 @@ fn run(
                 recent,
             } => {
                 awaiting_resume = false;
+                current_epoch = epoch;
+                prepared = None;
                 active = None;
                 let event =
                     match Session::open(&engine, epoch, path, password.as_deref(), page, recent) {
@@ -103,11 +113,83 @@ fn run(
                     };
                 publish(Reply { epoch, event }, active.as_ref())?;
             }
+            Request::PrepareTab {
+                ticket,
+                path,
+                page,
+                preview_rotation,
+                restore_tool,
+            } => {
+                // Release any superseded candidate before opening another.
+                // Never ask for a password or run interactive work on it.
+                prepared = None;
+                let event = if !awaiting_resume
+                    && active.is_some()
+                    && let Some((session, event)) = Session::prepare_tab(
+                        &engine,
+                        current_epoch,
+                        ticket,
+                        path,
+                        page,
+                        preview_rotation,
+                        restore_tool,
+                    ) {
+                    prepared = Some((ticket, session));
+                    event
+                } else {
+                    Event::TabPrepared {
+                        ticket,
+                        count: 0,
+                        page: 0,
+                        size: (0., 0.),
+                        revision: None,
+                        fingerprint: None,
+                        preview: None,
+                    }
+                };
+                publish(
+                    Reply {
+                        epoch: current_epoch,
+                        event,
+                    },
+                    active.as_ref(),
+                )?;
+            }
+            Request::DiscardTab { ticket } => {
+                if prepared.as_ref().is_some_and(|(id, _)| *id == ticket) {
+                    prepared = None;
+                }
+            }
+            Request::CommitTab { ticket, epoch } => {
+                // The UI has already changed epochs. Even on a failed handoff
+                // no subsequent request may be interpreted against the old PDF.
+                current_epoch = epoch;
+                awaiting_resume = false;
+                active = prepared.take().and_then(|(id, mut session)| {
+                    if id != ticket || !session.watch.still_current() {
+                        return None;
+                    }
+                    session.epoch = epoch;
+                    // A restored viewport can have every visible tile already.
+                    session.wait_until = None;
+                    Some(session)
+                });
+                if active.is_none() {
+                    publish(
+                        Reply {
+                            epoch,
+                            event: Event::RendererLost,
+                        },
+                        None,
+                    )?;
+                }
+            }
             // End this session and release the engine after its last document.
             // The outer loop waits for the next Open on the same channel.
             Request::Close => return Some(()),
             Request::Resume { epoch } => {
                 if awaiting_resume && let Some(session) = &mut active {
+                    current_epoch = epoch;
                     session.epoch = epoch;
                     awaiting_resume = false;
                 }
@@ -170,6 +252,7 @@ fn run(
                 }
             }
             Request::Refresh { page, password } => {
+                prepared = None;
                 let Some(old) = &mut active else { continue };
                 if !old.watch.still_current() {
                     continue;
@@ -187,7 +270,6 @@ fn run(
                         Event::Ready {
                             count,
                             size,
-                            #[cfg(feature = "pro")]
                             revision,
                             ..
                         },
@@ -200,7 +282,6 @@ fn run(
                                 event: Event::Refreshed {
                                     count,
                                     size,
-                                    #[cfg(feature = "pro")]
                                     revision,
                                 },
                             },
@@ -352,6 +433,8 @@ impl SizeScan {
 struct Session<'a> {
     doc: Document<'a>,
     watch: Watch,
+    fingerprint: Option<source::Fingerprint>,
+    identify: bool,
     epoch: u64,
     renders: VecDeque<(Tile, Arc<AtomicBool>, bool)>,
     selection_boxes: Option<usize>,
@@ -360,6 +443,8 @@ struct Session<'a> {
     contexts: VecDeque<context::Read>,
     #[cfg(feature = "pro")]
     ocr: recognition::Pages,
+    #[cfg(feature = "pro")]
+    retrieval: retrieval::Retrieval,
     yield_copy: bool,
     word: Option<(u64, usize, Point, bool)>,
     end_boxes: Option<usize>,
@@ -376,6 +461,76 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
+    fn prepare_tab(
+        engine: &'a OnceCell<Engine>,
+        epoch: u64,
+        ticket: u64,
+        path: PathBuf,
+        page: usize,
+        preview_rotation: Option<u8>,
+        restore_tool: bool,
+    ) -> Option<(Self, Event)> {
+        let (
+            mut session,
+            Event::Ready {
+                count,
+                page,
+                size,
+                revision: Some(revision),
+                ..
+            },
+        ) = Self::open(engine, epoch, path, None, page, false).ok()?
+        else {
+            return None;
+        };
+        // Verify the incoming book while the old one is still on screen.
+        // Overlap the read with the preview and spend at most one frame
+        // waiting on the renderer. A slow read continues across CommitTab.
+        let mut fingerprint = source::Fingerprint::for_tab(&session.watch);
+        let deadline = Instant::now() + Duration::from_millis(16);
+        if restore_tool && fingerprint.is_none() {
+            session.fingerprint = source::Fingerprint::start(&session.watch);
+        }
+        // The preview is optional. A render failure should still let the
+        // viewport switch and request the visible page at its actual scale.
+        let preview = preview_rotation.and_then(|rotation| {
+            let tile = Tile::tab_preview(page, size, rotation)?;
+            let pixels = session
+                .doc
+                .render_cancellable(
+                    page,
+                    tile.full,
+                    tile.region,
+                    rotation,
+                    &AtomicBool::new(false),
+                    None,
+                )
+                .ok()?;
+            Some((tile, pixels))
+        });
+        if let Some(task) = &session.fingerprint
+            && let Some(id) = task.poll(deadline.saturating_duration_since(Instant::now()))
+        {
+            fingerprint = id;
+            session.fingerprint = None;
+        }
+        if !session.watch.still_current() {
+            return None;
+        }
+        Some((
+            session,
+            Event::TabPrepared {
+                ticket,
+                count,
+                page,
+                size,
+                revision: Some(revision),
+                fingerprint,
+                preview,
+            },
+        ))
+    }
+
     fn open(
         engine: &'a OnceCell<Engine>,
         epoch: u64,
@@ -393,7 +548,7 @@ impl<'a> Session<'a> {
             .expect("engine initialized")
             .open(&watch.path, password)?;
         let count = doc.len();
-        if count > 200_000 {
+        if count > crate::protocol::MAX_PAGES {
             return Err(PdfError::new("pdf.page_limit"));
         }
         let page = target.min(count - 1);
@@ -401,6 +556,8 @@ impl<'a> Session<'a> {
         let session = Self {
             doc,
             watch,
+            fingerprint: None,
+            identify: false,
             epoch,
             renders: VecDeque::new(),
             selection_boxes: None,
@@ -409,6 +566,8 @@ impl<'a> Session<'a> {
             contexts: VecDeque::new(),
             #[cfg(feature = "pro")]
             ocr: recognition::Pages::new(),
+            #[cfg(feature = "pro")]
+            retrieval: retrieval::Retrieval::default(),
             yield_copy: false,
             word: None,
             end_boxes: None,
@@ -425,7 +584,6 @@ impl<'a> Session<'a> {
             size_scan: SizeScan::new(page, size),
         };
         let recent = recent.then(|| session.watch.path.clone());
-        #[cfg(feature = "pro")]
         let revision = session.watch.revision();
         Ok((
             session,
@@ -434,7 +592,6 @@ impl<'a> Session<'a> {
                 page,
                 size,
                 recent,
-                #[cfg(feature = "pro")]
                 revision,
             },
         ))
@@ -442,6 +599,21 @@ impl<'a> Session<'a> {
 
     fn enqueue(&mut self, request: Request) {
         match request {
+            #[cfg(feature = "pro")]
+            Request::Retrieve {
+                id,
+                question,
+                tier,
+                pages,
+            } => self.retrieval.start(id, question, tier, pages),
+            #[cfg(feature = "pro")]
+            Request::CancelRetrieve(id) => self.retrieval.cancel(id),
+            Request::Identify => {
+                self.identify = true;
+                if self.fingerprint.is_none() {
+                    self.fingerprint = source::Fingerprint::start(&self.watch);
+                }
+            }
             Request::Render {
                 tile,
                 cancel,
@@ -523,6 +695,9 @@ impl<'a> Session<'a> {
             }
             Request::Ping
             | Request::Open { .. }
+            | Request::PrepareTab { .. }
+            | Request::DiscardTab { .. }
+            | Request::CommitTab { .. }
             | Request::ImageAt { .. }
             | Request::Properties { .. }
             | Request::Refresh { .. }
@@ -542,7 +717,19 @@ impl<'a> Session<'a> {
             return reply(Event::SourceChanged);
         }
         let deadline = self.watch.delay(now);
-        let idle = tile_timeout.map_or(deadline, |ttl| ttl.min(deadline));
+        let mut idle = tile_timeout.map_or(deadline, |ttl| ttl.min(deadline));
+        if self.identify {
+            if let Some(id) = self
+                .fingerprint
+                .as_ref()
+                .map_or(Some(None), |task| task.poll(Duration::ZERO))
+            {
+                self.identify = false;
+                self.fingerprint = None;
+                return reply(Event::Fingerprint(id));
+            }
+            idle = idle.min(Duration::from_millis(25));
+        }
         if let Some((page, at)) = self.link.take() {
             return match self.doc.link(page, at) {
                 Some(dest) => reply(Event::Jump(dest)),
@@ -793,6 +980,8 @@ impl<'a> Session<'a> {
                 return Step::Continue;
             }
         }
+        #[cfg(feature = "pro")]
+        let yield_to_sizes = self.searched_last && self.size_scan.next < count;
         self.searched_last = false;
         if let Some(until) = self.wait_until {
             if let Some(delay) = until.checked_duration_since(Instant::now()) {
@@ -806,6 +995,16 @@ impl<'a> Session<'a> {
         if self.need_outline {
             self.need_outline = false;
             return reply(Event::Outline(self.doc.outline()));
+        }
+        #[cfg(feature = "pro")]
+        if self.retrieval.active() && self.search.is_none() && !yield_to_sizes {
+            // Alternate with the page-size scan. In particular, waiting for
+            // OCR must not delay layout corrections in a mixed-size PDF.
+            let step = self.retrieval.step(&self.doc, &mut self.ocr, epoch);
+            if self.size_scan.next == count || !matches!(step, Step::Wait(_)) {
+                self.searched_last = true;
+                return step;
+            }
         }
         if self.size_scan.next < count {
             if let Some(changes) = self.size_scan.step(count, |page| self.doc.size(page).ok()) {
@@ -884,6 +1083,164 @@ mod tests {
     }
 
     #[test]
+    fn unprepared_commit_reports_the_new_epoch_and_drops_document_commands() {
+        let (tx, rx) = start(|| {});
+        let receive = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send(Request::CommitTab {
+            ticket: 1,
+            epoch: 35,
+        })
+        .unwrap();
+        assert!(matches!(
+            receive(),
+            Reply {
+                epoch: 35,
+                event: Event::RendererLost
+            }
+        ));
+        tx.send(Request::Properties { token: 1, page: 0 }).unwrap();
+        tx.send(Request::PrepareTab {
+            ticket: 2,
+            page: 0,
+            path: "missing.pdf".into(),
+            preview_rotation: Some(0),
+            restore_tool: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            receive(),
+            Reply {
+                epoch: 35,
+                event: Event::TabPrepared {
+                    ticket: 2,
+                    count: 0,
+                    revision: None,
+                    fingerprint: None,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    #[ignore = "Requires PDFium and the generated sample"]
+    fn tab_preparation_preserves_the_active_pdf_until_a_matching_commit() {
+        let _exclusive = crate::pdfium::ENGINE_TEST.lock().unwrap();
+        let a = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/samples/reading.pdf");
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("second.pdf");
+        std::fs::write(&b, concat!(
+            "%PDF-1.4\n",
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources <<>> >>\nendobj\n",
+            "xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n",
+            "0000000058 00000 n \n0000000115 00000 n \n",
+            "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n202\n%%EOF\n",
+        )).unwrap();
+        let watch = Watch::new(b.clone());
+        let expected = source::Fingerprint::start(&watch)
+            .unwrap()
+            .result()
+            .unwrap();
+        // Gate the worker between replies, so there are no timing assumptions
+        // about when the old outline or the new page-size scan will finish.
+        let (advance, gate) = mpsc::channel();
+        let (tx, rx) = start(move || {
+            let _ = gate.recv();
+        });
+        let send = |request| tx.send(request).unwrap();
+        let next = |epoch| {
+            let reply = rx.recv_timeout(Duration::from_secs(6)).unwrap();
+            assert_eq!(reply.epoch, epoch);
+            reply.event
+        };
+        let prepare = |ticket, path: &Path, preview_rotation| {
+            send(Request::PrepareTab {
+                ticket,
+                path: path.to_owned(),
+                page: 2,
+                preview_rotation,
+                restore_tool: true,
+            })
+        };
+        let resume = |epoch| {
+            advance.send(()).unwrap();
+            next(epoch)
+        };
+        send(Request::Open {
+            epoch: 1,
+            path: a.clone(),
+            password: None,
+            page: 0,
+            recent: false,
+        });
+        assert!(matches!(next(1), Event::Ready { count: 5, .. }));
+        prepare(1, &dir.path().join("missing.pdf"), Some(0));
+        assert!(matches!(
+            resume(1),
+            Event::TabPrepared {
+                ticket: 1,
+                revision: None,
+                preview: None,
+                ..
+            }
+        ));
+        prepare(2, &b, Some(1));
+        assert!(matches!(resume(1), Event::TabPrepared {
+            ticket: 2, page: 0, count: 1, size, revision, fingerprint: Some(id),
+            preview: Some((tile, pixels)),
+        } if size == (200., 300.) && revision == watch.revision() && id == expected
+            && tile.page == 0 && tile.rotation == 1 && tile.thumb
+            && tile.full == (600, 400) && pixels.len() == 600 * 400 * 4));
+        send(Request::Properties { token: 1, page: 0 });
+        assert!(matches!(resume(1), Event::Properties { data, .. } if data.count == 5));
+        prepare(3, &b, None);
+        assert!(matches!(
+            resume(1),
+            Event::TabPrepared {
+                ticket: 3,
+                count: 1,
+                preview: None,
+                ..
+            }
+        ));
+        send(Request::DiscardTab { ticket: 2 });
+        send(Request::CommitTab {
+            ticket: 3,
+            epoch: 2,
+        });
+        send(Request::Properties { token: 2, page: 0 });
+        assert!(matches!(resume(2), Event::Properties { data, .. } if data.count == 1));
+        prepare(4, &a, Some(0));
+        assert!(matches!(
+            resume(2),
+            Event::TabPrepared {
+                ticket: 4,
+                count: 5,
+                page: 2,
+                preview: Some((tile, pixels)),
+                ..
+            } if tile.page == 2 && pixels.iter().any(|&channel| channel < 128)
+        ));
+        send(Request::DiscardTab { ticket: 4 });
+        send(Request::CommitTab {
+            ticket: 4,
+            epoch: 3,
+        });
+        send(Request::Properties { token: 3, page: 0 });
+        send(Request::Ping);
+        assert!(matches!(resume(3), Event::RendererLost));
+        assert!(matches!(resume(0), Event::Pong));
+        drop(tx);
+        drop(advance);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
     #[ignore = "Requires PDFium and the generated sample"]
     fn auto_refresh_keeps_the_old_session_until_a_readable_replacement() {
         use std::fs;
@@ -944,13 +1301,28 @@ mod tests {
         assert!(matches!(receive(1), Event::SourceChanged));
         refresh();
         cancel(7);
+        tx.send(Request::PrepareTab {
+            ticket: 8,
+            path: path.clone(),
+            page: 1,
+            preview_rotation: None,
+            restore_tool: false,
+        })
+        .unwrap();
         let refreshed = receive(1);
         assert!(matches!(refreshed, Event::Refreshed { count: 5, .. }));
-        #[cfg(feature = "pro")]
         assert!(matches!(
             refreshed,
             Event::Refreshed { revision: Some(id), .. }
                 if Watch::new(path.clone()).revision() == Some(id)
+        ));
+        assert!(matches!(
+            receive(1),
+            Event::TabPrepared {
+                ticket: 8,
+                revision: None,
+                ..
+            }
         ));
         tx.send(Request::Resume { epoch: 2 }).unwrap();
         cancel(8);
@@ -1063,12 +1435,10 @@ mod tests {
                 page,
                 size,
                 recent,
-                #[cfg(feature = "pro")]
                 revision,
             } => {
                 assert_eq!((count, page, size), (5, 2, (612., 792.)));
                 assert_eq!(recent.as_ref(), Some(&path));
-                #[cfg(feature = "pro")]
                 assert!(revision.is_some());
             }
             Event::Failed(error) => panic!("{error:?}"),

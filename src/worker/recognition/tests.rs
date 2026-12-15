@@ -161,6 +161,44 @@ fn mixed_document_ocr_search_previews_and_translation_source() {
     let original = session.doc.copy_page_range(2, 0, None).unwrap();
     assert_eq!(extract(&mut session, 2, None, OcrMode::IfEmpty), original);
     assert!(!session.ocr.cached(2));
+
+    // A scan must not contribute text without a selected model. A subsequent
+    // lookup can use the local model and returns locatable evidence.
+    for tier in [None, Some(Tier::Tiny)] {
+        session.enqueue(Request::Retrieve {
+            id: 22,
+            question: "本地识别".into(),
+            tier,
+            pages: vec![1],
+        });
+        assert!(matches!(
+            next(&mut session),
+            Event::IndexProgress {
+                id: 22,
+                total: 1,
+                ..
+            }
+        ));
+        let Event::Retrieved {
+            id: 22,
+            result: Ok(sources),
+            skipped,
+        } = next(&mut session)
+        else {
+            panic!("missing full-text scan result")
+        };
+        if tier.is_some() {
+            assert_eq!(skipped, 0);
+            assert!(
+                sources
+                    .iter()
+                    .any(|s| s.page == 1 && s.text.contains("本地识别") && !s.rects.is_empty())
+            );
+        } else {
+            assert!(sources.is_empty());
+            assert_eq!(skipped, 1);
+        }
+    }
 }
 
 #[test]

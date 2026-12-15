@@ -307,6 +307,37 @@ pub struct Cache {
     retired: u64,
 }
 impl Cache {
+    // Move the last visible tiles into the tab cache without a GPU readback or
+    // a second pixel allocation. Never retain prefetches or distant pages.
+    pub fn keep_visible(&mut self, visible: &[Tile]) -> u64 {
+        self.items.retain(|tile, (used, _)| {
+            if tile.thumb {
+                *used == self.stamp
+            } else {
+                visible.contains(tile)
+            }
+        });
+        self.links
+            .retain(|page, _| visible.iter().any(|t| t.page == *page));
+        self.items.keys().map(Tile::bytes).sum()
+    }
+
+    // The active cache was checked against the drawing device at frame start.
+    // A metadata match alone permits previews, never cached links or hits.
+    pub fn resume(&mut self, _active: &Self, verified: bool) {
+        #[cfg(windows)]
+        if self.device != _active.device {
+            self.device.clone_from(&_active.device);
+            self.items.clear();
+            self.links.clear();
+        }
+        self.stamp += 1;
+        if !verified {
+            self.links.clear();
+            self.items.values_mut().for_each(|(used, _)| *used = 0);
+        }
+    }
+
     /// Outside the draw pass, after a substantial eviction and a quiet
     /// period, let the driver retire deferred allocations. Never change
     /// NSH's render targets, flush its context, or evict the working set.
@@ -433,7 +464,8 @@ impl Cache {
             let keep = if *used == 0 {
                 !complete && visible.contains(tile)
             } else if tile.thumb {
-                thumbs && *used == self.stamp
+                (thumbs && *used == self.stamp)
+                    || (!complete && visible.iter().any(|body| body.page == tile.page))
             } else {
                 retain_body(tile, visible, layout, dpi, complete)
             };

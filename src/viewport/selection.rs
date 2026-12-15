@@ -262,6 +262,10 @@ pub(super) struct Selection {
     // Keep pending requests across selection changes to discard stale replies.
     #[cfg(feature = "pro")]
     auto_reads: HashMap<u64, u64>,
+    // A citation follows the selection's lifetime but must never be hit-tested
+    // or copied as a user selection.
+    #[cfg(feature = "pro")]
+    pub(super) passage: Option<(usize, Vec<Rect>)>,
     pub(super) page: usize,
     pub(super) rects: Vec<Rect>,
     geometry: Geometry,
@@ -365,6 +369,7 @@ impl Selection {
         #[cfg(feature = "pro")]
         {
             self.gesture = context::Gesture::default();
+            self.passage = None;
         }
         self.points = None;
         self.rects.clear();
@@ -422,6 +427,8 @@ impl Selection {
 
 impl Reader {
     pub(super) fn clear_selection(&mut self) {
+        #[cfg(feature = "pro")]
+        self.clear_passage();
         if self.selection.started() || self.selection.word_pending {
             self.send(Request::CancelSelection);
         }
@@ -763,6 +770,20 @@ mod tests {
         assert!(!selection.hit(3, (0.4, 0.26)));
         selection.clear();
         assert!(!selection.hit(3, (0.4, 0.22)));
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn citation_is_dismissed_like_a_selection_without_enabling_copy() {
+        let mut selection = Selection {
+            page: 3,
+            passage: Some((3, vec![(0.1, 0.2, 0.45, 0.03)])),
+            ..Default::default()
+        };
+        assert!(!selection.hit(3, (0.4, 0.22)));
+        assert!(!selection.started());
+        selection.clear();
+        assert!(selection.passage.is_none());
     }
 
     #[test]

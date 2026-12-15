@@ -371,6 +371,13 @@ impl Ui {
                     self.send("selectionTick")
                 });
             }
+            "tabPrepared" => self.viewport.command("commitTab", event.data.clone()),
+            "tabTimer" => {
+                let ticket = event.data.clone();
+                set_timeout(Duration::from_millis(120), move || {
+                    self.viewport.command("tabWake", ticket)
+                });
+            }
             "trimTimer" => {
                 let delay = event.data.as_u64().unwrap_or(2500).clamp(1, 2501);
                 set_timeout(Duration::from_millis(delay), move || self.send("trimIdle"));
@@ -384,10 +391,15 @@ impl Ui {
             #[cfg(feature = "pro")]
             "proText" => self.receive_pro_text(&event.data),
             #[cfg(feature = "pro")]
+            "indexProgress" => self.index_progress(&event.data),
+            #[cfg(feature = "pro")]
+            "retrieved" => self.retrieved(&event.data),
+            #[cfg(feature = "pro")]
             "ocrError" => self.scan_error(event.data.as_str().unwrap_or_default()),
             #[cfg(feature = "pro")]
             "proSelection" => self.fill_translation(&event.data),
             "refreshed" => {
+                self.recheck_find();
                 #[cfg(feature = "pro")]
                 self.pro.refresh(event.data == Value::Bool(true));
                 self.reset_properties();
@@ -472,10 +484,13 @@ impl Ui {
                     event.data.as_str().unwrap_or("password.prompt").to_owned(),
                 ));
             }
-            "state" => {
+            // Snapshot the outgoing tools before changing tabs. Notify views
+            // and archive observers only after the incoming state is complete.
+            "state" => batch(|| {
                 let Ok(mut s) = State::deserialize(&event.data) else {
                     return;
                 };
+                let tabs_updated = s.tabs.is_some();
                 if let Some(paths) = s.tabs.take() {
                     self.selection_menu.set(None);
                     self.tab_context.set(None);
@@ -494,24 +509,37 @@ impl Ui {
                         self.reset_properties();
                         self.outline_query.set(String::new());
                         self.page_edit.set(false);
-                        self.find.set(false);
-                        self.query.set(String::new());
-                        self.sent.set(String::new());
                     }
                 }
                 if !self.page_edit.get() {
                     self.page.set(page_number(&s));
                 }
                 let ready = s.count > 0;
-                #[cfg(feature = "pro")]
-                if ready {
-                    self.pro.opened(s.revision);
-                }
+                let identified = s.fingerprint.filter(|id| {
+                    self.state.with_untracked(|prev| {
+                        tabs_updated || prev.fingerprint != Some(*id) || prev.active != s.active
+                    })
+                });
+                let unlocked = ready && !s.identifying;
+                let fingerprint = s.fingerprint;
                 self.state.set(s);
+                if let Some(id) = identified {
+                    self.reading_identified(id);
+                    #[cfg(feature = "pro")]
+                    {
+                        self.bookmarks_identified(id);
+                        self.migrate_chat();
+                    }
+                }
+                if unlocked {
+                    self.restore_find(fingerprint);
+                    #[cfg(feature = "pro")]
+                    self.pro.opened(self, fingerprint);
+                }
                 if ready && self.password.with(Option::is_none) {
                     self.drain_files();
                 }
-            }
+            }),
             _ => {}
         }
     }
@@ -556,6 +584,8 @@ impl Ui {
     }
 
     fn close_find(self) {
+        self.discard_pending_find();
+        self.find_generation.update(|g| *g = g.wrapping_add(1));
         self.find.set(false);
         #[cfg(feature = "pro")]
         self.pro.search_scans.set(false);
@@ -565,7 +595,20 @@ impl Ui {
         self.send("search");
     }
 
+    fn schedule_find(self) {
+        let generation = self.find_generation.get_untracked();
+        set_timeout(Duration::from_millis(120), move || {
+            if self.find_generation.get_untracked() == generation
+                && self.find.get_untracked()
+                && self.query.get_untracked() != self.sent.get_untracked()
+            {
+                self.submit_search();
+            }
+        });
+    }
+
     fn submit_search(self) {
+        self.discard_pending_find();
         let query = self.query.get();
         let request = json!({
             "query":query,
@@ -975,6 +1018,59 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
             .child(empty_toolbar(ui));
     }
     #[cfg(feature = "bench-stages")]
+    if stage == "tab-switch" && crate::perf::isolated() {
+        // Supply two local samples on the command line. Exercise both panel
+        // widths, then issue two switches within one frame to cancel the first.
+        set_timeout(Duration::from_millis(750), move || {
+            #[cfg(not(feature = "pro"))]
+            ui.show_tool(panel::Tab::Properties);
+            #[cfg(feature = "pro")]
+            ui.seed_switch_draft(panel::Tab::Chat);
+        });
+        #[cfg(feature = "pro")]
+        set_timeout(Duration::from_millis(980), move || ui.toggle_tools());
+        #[cfg(feature = "pro")]
+        set_timeout(Duration::from_millis(1160), move || {
+            assert_eq!(ui.state.with_untracked(|s| s.panel_width), 0);
+            ui.toggle_tools();
+        });
+        #[cfg(feature = "pro")]
+        for (step, tab) in [
+            (2, panel::Tab::Translate),
+            (4, panel::Tab::Chat),
+            (7, panel::Tab::Translate),
+        ] {
+            set_timeout(Duration::from_millis(1530 + 450 * step), move || {
+                ui.seed_switch_draft(tab)
+            });
+        }
+        #[cfg(feature = "pro")]
+        set_timeout(Duration::from_millis(5130), move || {
+            ui.show_tool(panel::Tab::Translate)
+        });
+        for step in 0..10 {
+            let delay = 1350 + step * 450;
+            set_timeout(Duration::from_millis(delay), move || ui.send("nextTab"));
+            set_timeout(Duration::from_millis(delay + 320), move || {
+                ui.state
+                    .with(|s| crate::perf::snapshot(ui.tabs.with(|(t, _)| t.len()), s));
+                #[cfg(feature = "pro")]
+                ui.verify_switch_draft(step);
+            });
+        }
+        set_timeout(Duration::from_millis(5900), move || {
+            ui.send("nextTab");
+            ui.send("nextTab");
+        });
+        set_timeout(Duration::from_millis(6300), move || {
+            ui.state
+                .with(|s| crate::perf::snapshot(ui.tabs.with(|(t, _)| t.len()), s));
+            #[cfg(feature = "pro")]
+            ui.verify_switch_draft(9);
+            desktop::quit();
+        });
+    }
+    #[cfg(feature = "bench-stages")]
     if stage == "side-buttons" && crate::perf::isolated() {
         // Run with the five-page sample. Exercise the same root handler as
         // NSH without sending system-wide input. Expected pages: 1,3,4,3,1,3,4.
@@ -1178,10 +1274,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                     move || ui.state.with(|s| s.outline_open),
                     move || navigation::outline(ui),
                 ))
-                .child(when(
-                    move || ui.state.with(|s| s.panel_width > 0),
-                    move || panel::panel(ui),
-                ))
+                .child(panel::panel(ui))
                 .child(when(ui.find, move || find_box(ui))),
         )
         .child(when(
@@ -1431,15 +1524,11 @@ fn find_box(ui: Ui) -> View {
                 .value(ui.query)
                 .submit_behavior(SubmitBehavior::Submit)
                 .on_change(move |s: &str| {
-                    let new = s.to_owned();
+                    ui.discard_pending_find();
                     ui.find_generation
                         .set(ui.find_generation.get().wrapping_add(1));
-                    ui.query.set(new.clone());
-                    set_timeout(Duration::from_millis(120), move || {
-                        if ui.query.get() == new && ui.sent.get() != new {
-                            ui.search(false);
-                        }
-                    });
+                    ui.query.set(s.to_owned());
+                    ui.schedule_find();
                 })
                 .on_submit(move |_: &str| ui.search(false)),
         )

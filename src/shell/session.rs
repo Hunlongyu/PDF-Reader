@@ -6,6 +6,7 @@ use recent::{same_path, valid};
 use serde::Serialize;
 
 const KEY: &str = "reader.session.v1";
+type Fingerprint = [u8; 32];
 
 // Keep the old position fields at the same level so older history still resumes.
 // The toolbar page can differ from the top edge of the viewport at a page break.
@@ -17,12 +18,23 @@ struct Bookmark {
     page: usize,
     #[serde(default)]
     count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<Fingerprint>,
 }
 
 impl Bookmark {
     fn progress(self) -> Option<(usize, usize)> {
         (self.page > 0 && self.page <= self.count && self.count <= 200_000)
             .then_some((self.page, self.count))
+    }
+
+    fn for_document(mut self, id: Fingerprint, count: usize) -> Option<Self> {
+        if (self.count != 0 && self.count != count) || self.position.place.page >= count {
+            return None;
+        }
+        self.position = checked(self.position)?;
+        self.fingerprint = Some(id);
+        Some(self)
     }
 }
 
@@ -35,6 +47,10 @@ pub(super) struct Reading {
     timer: bool,
     #[serde(skip)]
     unavailable: Vec<PathBuf>,
+    // Opening the moved file can itself evict its former path from recents.
+    // Keep just the evicted position until the next identification, in memory.
+    #[serde(skip)]
+    evicted: Option<Bookmark>,
 }
 
 fn includes(paths: &[PathBuf], path: &Path) -> bool {
@@ -77,19 +93,58 @@ impl Reading {
         }
     }
 
-    fn progress(&mut self, path: &Path, position: Position, page: usize, count: usize) -> bool {
-        let Some((_, current)) = self.entries.iter_mut().find(|(p, _)| same_path(p, path)) else {
+    fn identify(&mut self, path: &Path, id: Fingerprint, count: usize) -> Option<Position> {
+        // Do not recreate a recent entry removed while the worker was hashing.
+        let index = self.entries.iter().position(|(p, _)| same_path(p, path))?;
+        let prior = self.entries[index].1;
+        let evicted = self.evicted.take();
+        let matched = self
+            .entries
+            .iter()
+            .filter_map(|(_, mark)| *mark)
+            .chain(evicted)
+            .find(|mark| mark.fingerprint == Some(id))
+            // A pre-fingerprint bookmark can only be migrated at its old path.
+            .or_else(|| prior.filter(|mark| mark.fingerprint.is_none()))
+            .and_then(|mark| mark.for_document(id, count));
+        self.entries[index].1 = matched;
+        // A file may have been renamed, then immediately replaced at its old
+        // path. Give the next open a chance to recover the moved document.
+        self.evicted = prior.filter(|b| b.fingerprint.is_some_and(|old| old != id));
+        matched.map(|mark| mark.position)
+    }
+
+    fn progress(
+        &mut self,
+        path: &Path,
+        id: Fingerprint,
+        position: Position,
+        page: usize,
+        count: usize,
+    ) -> bool {
+        let Some(index) = self.entries.iter().position(|(p, _)| same_path(p, path)) else {
             return false;
         };
-        *current = checked(position).map(|position| Bookmark {
+        let Some(position) = checked(position) else {
+            return false;
+        };
+        let mark = Bookmark {
             position,
             page,
             count,
-        });
+            fingerprint: Some(id),
+        };
+        // Copies keep distinct recent-file and tab entries but share a position.
+        for (i, (_, current)) in self.entries.iter_mut().enumerate() {
+            if i == index || current.is_some_and(|b| b.fingerprint == Some(id)) {
+                *current = Some(mark);
+            }
+        }
         !std::mem::replace(&mut self.timer, true)
     }
 
     pub(super) fn forget_removed(&mut self, old: &RecentFiles, new: &RecentFiles) {
+        self.evicted = None;
         self.entries
             .retain(|(p, _)| !includes(old.paths(), p) || includes(new.paths(), p));
         if new.paths().is_empty() {
@@ -105,8 +160,19 @@ impl Reading {
     }
 
     fn lookup(&self, path: &Path) -> Option<Option<Position>> {
-        self.bookmark(path)
-            .map(|mark| mark.and_then(|b| checked(b.position)))
+        // Wait for identity and page-count checks. Only the oldest entries
+        // have neither, so their initial position still relies on the path.
+        self.bookmark(path).map(|mark| {
+            mark.filter(|b| b.fingerprint.is_none() && b.count == 0)
+                .and_then(|b| checked(b.position))
+        })
+    }
+
+    fn clear_positions(&mut self) {
+        self.evicted = None;
+        for (_, pos) in &mut self.entries {
+            *pos = None;
+        }
     }
 
     fn snapshot(
@@ -137,8 +203,13 @@ impl Reading {
                 self.active = 0;
             }
         }
-        self.entries
-            .retain(|(p, _)| includes(recent, p) || tabs.iter().flatten().any(|t| same_path(p, t)));
+        self.entries.retain(|(p, mark)| {
+            let keep = includes(recent, p) || tabs.iter().flatten().any(|t| same_path(p, t));
+            if !keep && mark.is_some_and(|b| b.fingerprint.is_some()) {
+                self.evicted = *mark;
+            }
+            keep
+        });
         self.unavailable
             .retain(|p| includes(recent, p) || tabs.iter().flatten().any(|t| same_path(p, t)));
     }
@@ -215,6 +286,21 @@ impl Ui {
         start
     }
 
+    pub(super) fn reading_identified(self, id: Fingerprint) {
+        let count = self.state.with_untracked(|s| s.count);
+        let pos = if self.logging() && self.preferences.positions.get_untracked() {
+            self.tabs.with_untracked(|(tabs, active)| {
+                let path = tabs.get(*active)?.as_deref()?;
+                self.session.with(|s| s.identify(path, id, count))
+            })
+        } else {
+            None
+        };
+        // Even without a match the viewport must publish its current position.
+        // It checks the id and rejects late restores after user navigation.
+        self.viewport.command("restorePosition", json!([id, pos]));
+    }
+
     pub(super) fn position_changed(self, data: &Value) {
         if !self.logging() || !self.preferences.positions.get_untracked() {
             return;
@@ -222,13 +308,19 @@ impl Ui {
         let Ok(position) = Position::deserialize(data) else {
             return;
         };
-        let (page, count) = self.state.with_untracked(|s| (s.page, s.count));
+        let (page, count, Some(id)) = self
+            .state
+            .with_untracked(|s| (s.page, s.count, s.fingerprint))
+        else {
+            // The provisional first page may belong to a replacement file.
+            return;
+        };
         let start_timer = self.tabs.with_untracked(|(tabs, active)| {
             tabs.get(*active)
                 .and_then(Option::as_ref)
                 .is_some_and(|path| {
                     self.session
-                        .with(|s| s.progress(path, position, page, count))
+                        .with(|s| s.progress(path, id, position, page, count))
                 })
         });
         if start_timer {
@@ -251,9 +343,7 @@ impl Ui {
                     .with_untracked(|recent| s.snapshot(tabs, *i, recent.paths(), restore))
             });
             if !positions {
-                for (_, pos) in &mut s.entries {
-                    *pos = None;
-                }
+                s.clear_positions();
             }
             if !positions && !restore || s.entries.is_empty() {
                 Storage::remove_item(KEY);
@@ -268,6 +358,8 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::layout::{Place, Scale};
+
+    const ID: Fingerprint = [7; 32];
 
     fn example() -> (PathBuf, PathBuf, Position) {
         let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
@@ -285,16 +377,16 @@ mod tests {
     }
 
     #[test]
-    fn startup_round_trip_keeps_order_home_and_target_page_without_opening_files() {
+    fn startup_keeps_order_and_home_but_waits_for_identity_to_restore_a_position() {
         let (a, b, pos) = example();
         let mut s = Reading::default();
         s.opened(&a);
         s.opened(&b);
-        assert!(s.progress(&a, pos, 132, 200));
-        assert!(!s.progress(&a, pos, 133, 200));
+        assert!(s.progress(&a, ID, pos, 132, 200));
+        assert!(!s.progress(&a, ID, pos, 133, 200));
         s.snapshot(&[Some(b.clone()), None, Some(a.clone())], 2, &[], true);
         let saved = serde_json::to_string(&s).unwrap();
-        let s: Reading = serde_json::from_str(&saved).unwrap();
+        let mut s: Reading = serde_json::from_str(&saved).unwrap();
         assert_eq!(
             s.bookmark(&a).flatten().unwrap().progress(),
             Some((133, 200))
@@ -303,8 +395,9 @@ mod tests {
         assert_eq!(start.active, 2);
         assert_eq!(
             start.tabs,
-            vec![Some((b, None)), None, Some((a, Some(pos)))]
+            vec![Some((b, None)), None, Some((a.clone(), None))]
         );
+        assert_eq!(s.identify(&a, ID, 200), Some(pos));
         assert!(s.restore(false).tabs[2].as_ref().unwrap().1.is_none());
         assert!(!saved.contains("timer"));
     }
@@ -318,13 +411,13 @@ mod tests {
             s.opened(path);
             recent.record(path.clone());
         }
-        s.progress(&a, pos, 132, 200);
+        s.progress(&a, ID, pos, 132, 200);
         s.snapshot(&[], 0, recent.paths(), true);
         assert!(s.restore(true).tabs.is_empty());
-        assert_eq!(s.lookup(&a), Some(Some(pos)));
+        assert_eq!(s.identify(&a, ID, 200), Some(pos));
         assert_eq!(
-            s.lookup(&a.with_file_name("手册.PDF")),
-            cfg!(windows).then_some(Some(pos))
+            s.identify(&a.with_file_name("手册.PDF"), ID, 200),
+            cfg!(windows).then_some(pos)
         );
         let mut remaining = recent.clone();
         remaining.remove(&a);
@@ -334,7 +427,7 @@ mod tests {
         assert_eq!(s.tabs, vec![Some(b.clone())]);
         assert_eq!(s.active, 0);
         s.forget_removed(&remaining, &RecentFiles::default());
-        assert!(!s.progress(&b, pos, 132, 200));
+        assert!(!s.progress(&b, ID, pos, 132, 200));
         s.snapshot(&tabs, 1, &[], true);
         assert!(s.entries.is_empty() && s.tabs.is_empty());
     }
@@ -344,12 +437,12 @@ mod tests {
         let (a, b, pos) = example();
         let mut s = Reading::default();
         s.opened(&a);
-        s.progress(&a, pos, 132, 200);
+        s.progress(&a, ID, pos, 132, 200);
         let tabs = [Some(a.clone()), Some(b), None];
         s.failed(a.clone());
         s.snapshot(&tabs, 1, &[], true);
         assert!(s.tabs.is_empty());
-        assert_eq!(s.lookup(&a), Some(Some(pos)));
+        assert_eq!(s.identify(&a, ID, 200), Some(pos));
         s.opened(&a);
         s.snapshot(&tabs, 1, &[], true);
         assert_eq!(s.tabs, vec![Some(a), None]);
@@ -363,11 +456,117 @@ mod tests {
         let old = serde_json::to_string(&position).unwrap();
         let mut mark: Bookmark = serde_json::from_str(&old).unwrap();
         assert_eq!(mark.position, position);
+        assert!(mark.fingerprint.is_none());
         assert_eq!(mark.progress(), None);
         for (page, count) in [(0, 1), (101, 100), (1, usize::MAX)] {
             mark.page = page;
             mark.count = count;
             assert_eq!(mark.progress(), None);
         }
+    }
+
+    #[test]
+    fn moved_or_copied_document_uses_latest_progress_and_separates_replacements() {
+        let (a, b, pos) = example();
+        let mut s = Reading::default();
+        s.opened(&a);
+        s.progress(&a, ID, pos, 132, 200);
+        let mut s: Reading = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        s.opened(&b);
+        assert_eq!(s.identify(&b, ID, 200), Some(pos));
+        let mut later = pos;
+        later.place.page = 170;
+        s.progress(&b, ID, later, 171, 200);
+        assert_eq!(s.identify(&a, ID, 200), Some(later));
+        assert_eq!(
+            s.bookmark(&a).flatten().unwrap().progress(),
+            Some((171, 200))
+        );
+        assert_eq!(s.identify(&a, [3; 32], 200), None);
+        assert!(s.bookmark(&a).flatten().is_none());
+        s.progress(&a, [3; 32], pos, 132, 200);
+        assert_eq!(s.identify(&b, ID, 200), Some(later));
+    }
+
+    #[test]
+    fn opening_moved_file_at_history_limit_can_claim_the_evicted_mark_once() {
+        let (a, b, pos) = example();
+        let mut s = Reading::default();
+        s.opened(&a);
+        s.progress(&a, ID, pos, 132, 200);
+        s.opened(&b);
+        s.snapshot(&[], 0, std::slice::from_ref(&b), false);
+        assert!(s.bookmark(&a).is_none());
+        assert!(!serde_json::to_string(&s).unwrap().contains("fingerprint"));
+        assert_eq!(s.identify(&b, ID, 200), Some(pos));
+        assert!(s.evicted.is_none());
+    }
+
+    #[test]
+    fn replacement_at_old_path_does_not_steal_a_moved_documents_position() {
+        let (a, b, pos) = example();
+        let mut s = Reading::default();
+        s.opened(&a);
+        s.progress(&a, ID, pos, 132, 200);
+        assert_eq!(s.identify(&a, [3; 32], 200), None);
+        s.progress(&a, [3; 32], Position::default(), 1, 200);
+        s.opened(&b);
+        assert_eq!(s.identify(&b, ID, 200), Some(pos));
+        assert_eq!(s.identify(&a, [3; 32], 200), Some(Position::default()));
+    }
+
+    #[test]
+    fn privacy_clear_or_removal_before_identification_prevents_late_restore() {
+        let (a, b, pos) = example();
+        let mut s = Reading::default();
+        let mut recent = RecentFiles::default();
+        for path in [&a, &b] {
+            s.opened(path);
+            recent.record(path.clone());
+        }
+        s.progress(&a, ID, pos, 132, 200);
+        let mut kept = recent.clone();
+        kept.remove(&b);
+        s.forget_removed(&recent, &kept);
+        assert_eq!(s.identify(&b, ID, 200), None);
+        assert!(!s.progress(&b, ID, pos, 132, 200));
+        s.opened(&b);
+        s.clear_positions();
+        assert_eq!(s.identify(&b, ID, 200), None);
+        assert_eq!(s.identify(&a, ID, 200), None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("fingerprint"));
+    }
+
+    #[test]
+    fn legacy_position_is_bound_only_after_reopening_the_original_path() {
+        let (a, b, pos) = example();
+        let mut s: Reading = serde_json::from_value(json!({
+            "entries": [[a,pos]], "tabs":[a], "active":0
+        }))
+        .unwrap();
+        assert_eq!(s.lookup(&a), Some(Some(pos)));
+        s.opened(&b);
+        assert_eq!(s.identify(&b, ID, 200), None);
+        assert_eq!(s.identify(&a, ID, 200), Some(pos));
+        assert_eq!(s.lookup(&a), Some(None));
+        assert_eq!(s.identify(&b, ID, 200), Some(pos));
+        assert_eq!(s.identify(&a, [5; 32], 200), None);
+    }
+
+    #[test]
+    fn untagged_history_with_page_count_waits_for_a_compatible_document() {
+        let (a, _, pos) = example();
+        let old = Bookmark {
+            position: pos,
+            page: 132,
+            count: 200,
+            fingerprint: None,
+        };
+        let saved = json!({"entries": [[a, old]], "tabs":[a], "active":0});
+        let mut s: Reading = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(s.lookup(&a), Some(None));
+        assert_eq!(s.identify(&a, ID, 199), None);
+        let mut s: Reading = serde_json::from_value(saved).unwrap();
+        assert_eq!(s.identify(&a, ID, 200), Some(pos));
     }
 }
