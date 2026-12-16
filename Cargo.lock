@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-reader"
-version = "0.6.0"
+version = "0.5.1"
 dependencies = [
  "dispatch2",
  "icu_segmenter",

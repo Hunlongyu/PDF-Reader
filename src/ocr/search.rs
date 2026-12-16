@@ -8,7 +8,7 @@ const MAX_RECTS: usize = 8192;
 const MAX_QUERY: usize = 16 * 1024;
 const MAX_PAGE: usize = 256 * 1024;
 
-fn han(c: char) -> bool {
+pub(super) fn han(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x3347f)
 }
 

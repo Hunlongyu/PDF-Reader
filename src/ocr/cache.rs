@@ -36,7 +36,7 @@ fn key(id: [u8; 32], tier: Tier, page: usize) -> (usize, String) {
 // Bump the format tag when the rasterization or recognition pipeline changes.
 fn checksum(name: &str, tier: Tier, data: &[u8]) -> [u8; CHECKSUM] {
     let mut hash = Sha256::new();
-    hash.update(b"ppocr-v6-page-v2");
+    hash.update(b"ppocr-v6-page-v3");
     for digest in models::fingerprints(tier) {
         hash.update(digest);
     }

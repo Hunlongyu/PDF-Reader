@@ -1,6 +1,7 @@
 //! Offline recognition. Only the installer can access the network; the renderer
 //! accepts pixels and loads pinned, verified model data from the active profile.
 pub(crate) mod cache;
+mod geometry;
 pub(crate) mod models;
 pub(crate) mod search;
 
@@ -134,6 +135,7 @@ impl Engine {
         };
         let mut lines = Vec::new();
         let mut bytes = 0;
+        let mut pixel_budget = width as usize * height as usize * 3;
         for line in result.lines {
             let rect = bounds(line.pts);
             if rect.2 <= 0. || rect.3 <= 0. || line.text.trim().is_empty() {
@@ -149,6 +151,7 @@ impl Engine {
                 chars: line.chars.into_iter().map(|c| bounds(c.pts)).collect(),
             };
             row.align_edges();
+            geometry::refine(&mut row, &image, &mut pixel_budget);
             lines.push(row);
         }
         Ok(lines)

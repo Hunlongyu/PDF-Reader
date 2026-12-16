@@ -462,5 +462,23 @@ fn switching_offline_models_drops_old_geometry_and_recognizes_again() {
             "{tier:?} {text}"
         );
         assert!(session.ocr.cached(0));
+
+        // The first two of four 24 pt ideographs begin at x=60 pt.
+        // Don't let detector padding or CTC timing move the search span.
+        let matches = crate::ocr::search::find(
+            &session.ocr.cache.entries[&0].raw,
+            "溪谷",
+            FindOptions::default(),
+        );
+        let (x, _, width, height) = matches.rects[0];
+        assert!((57.0..=63.0).contains(&(x * 612.)), "{tier:?} {x}");
+        assert!(
+            (105.0..=111.0).contains(&((x + width) * 612.)),
+            "{tier:?} {width}"
+        );
+        assert!(
+            (19.0..=28.0).contains(&(height * 792.)),
+            "{tier:?} {height}"
+        );
     }
 }
