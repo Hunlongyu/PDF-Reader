@@ -13,6 +13,8 @@ mod navigation;
 mod panels;
 #[cfg(feature = "pro")]
 mod passages;
+#[cfg(feature = "pro")]
+mod region;
 mod results;
 mod scroll;
 mod selection;
@@ -24,6 +26,8 @@ use marks::Marks;
 use panels::{DEFAULT_PANEL, MAX_PANEL, MIN_PANEL, RESULT_ROW, Side};
 use scroll::Bar;
 use selection::Selection;
+#[cfg(feature = "pro")]
+pub(crate) use selection::{OCR_INDEX, TextMap};
 use thumbnails::ThumbSlot;
 
 use crate::{
@@ -482,6 +486,11 @@ enum Drag {
         start: Point,
         origin: Point,
     },
+    #[cfg(feature = "pro")]
+    Region {
+        page: usize,
+        start: Point,
+    },
 }
 
 pub struct Viewport {
@@ -557,6 +566,12 @@ struct Reader {
     search: Search,
     #[cfg(feature = "pro")]
     retrieval: Option<u64>,
+    #[cfg(feature = "pro")]
+    ocr_cache: bool,
+    #[cfg(feature = "pro")]
+    ocr_tier: crate::ocr::Tier,
+    #[cfg(feature = "pro")]
+    region: Option<region::Region>,
     selection: Selection,
     image_copy: image_copy::ImageCopy,
     cache: Cache,
@@ -606,6 +621,12 @@ impl Viewport {
             search: Search::default(),
             #[cfg(feature = "pro")]
             retrieval: None,
+            #[cfg(feature = "pro")]
+            ocr_cache: false,
+            #[cfg(feature = "pro")]
+            ocr_tier: Default::default(),
+            #[cfg(feature = "pro")]
+            region: None,
             selection: Selection::default(),
             image_copy: image_copy::ImageCopy::default(),
             cache: Cache::default(),
@@ -647,6 +668,11 @@ impl Viewport {
                 && let Some(start) = value.and_then(|v| Startup::deserialize(v).ok())
             {
                 s.started = true;
+                #[cfg(feature = "pro")]
+                {
+                    s.ocr_cache = start.ocr_cache;
+                    s.ocr_tier = start.ocr_tier;
+                }
                 let files = s.tabs.restore(start);
                 // An explicit launch takes focus without opening the previous
                 // active PDF first. Background tabs only hold a path and anchor.
@@ -965,6 +991,8 @@ impl Reader {
         }
     }
     fn reset_document(&mut self) {
+        #[cfg(feature = "pro")]
+        self.cancel_region();
         self.cancel_switch();
         self.last_position = None;
         self.identity = Identity::default();
@@ -1230,6 +1258,8 @@ impl Reader {
 
     fn identify_layout(&mut self, verified: Option<[u8; 32]>) {
         let Some(l) = &self.layout else { return };
+        #[cfg(feature = "pro")]
+        self.send_ocr_settings();
         self.switching.loading = None;
         self.open_error = None;
         self.identity = Identity {
@@ -1258,6 +1288,7 @@ impl Reader {
         {
             // The refreshed notification cancels the shell's matching job.
             self.retrieval = None;
+            self.cancel_region();
         }
         self.cancel_all();
         self.send(Request::Resume { epoch: self.epoch });
@@ -1290,6 +1321,8 @@ impl Reader {
     }
 
     fn restart_renderer(&mut self, manual: bool) {
+        #[cfg(feature = "pro")]
+        self.cancel_region();
         self.cancel_switch();
         #[cfg(feature = "pro")]
         if let Some(id) = self.retrieval {
@@ -1339,6 +1372,10 @@ impl Reader {
             self.last_state = None;
         }
         self.identity.pending = false;
+        #[cfg(feature = "pro")]
+        if self.ocr_cache && id.is_some() {
+            self.selection.forget_idle_map();
+        }
         self.identity.id = id;
         self.identity.awaiting_position = id.is_some();
         self.restore_panel_content(id);
@@ -1350,6 +1387,8 @@ impl Reader {
         }
         match event {
             Event::Fingerprint(id) => self.identified(id),
+            #[cfg(feature = "pro")]
+            Event::OcrLayerChanged(page) => self.ocr_layer_changed(page),
             Event::TabPrepared { .. } => self.stage_switch(event, c),
             Event::RendererLost => self.restart_renderer(false),
             Event::SourceChanged => self.request_refresh(None),
@@ -1477,8 +1516,28 @@ impl Reader {
                 self.search.done = true;
                 self.search.resume = None;
             }
-            Event::SelectionBoxes { page, result } => self.selection_boxes(page, result),
-            Event::EndBoxes { page, result } => self.end_boxes(page, result),
+            Event::SelectionBoxes {
+                page,
+                result,
+                #[cfg(feature = "pro")]
+                ocr,
+            } => self.selection_boxes(
+                page,
+                result,
+                #[cfg(feature = "pro")]
+                ocr,
+            ),
+            Event::EndBoxes {
+                page,
+                result,
+                #[cfg(feature = "pro")]
+                ocr,
+            } => self.end_boxes(
+                page,
+                result,
+                #[cfg(feature = "pro")]
+                ocr,
+            ),
             Event::Part {
                 token,
                 page,
@@ -1992,6 +2051,10 @@ mod tests {
             ],
             active: 2,
             files: vec![("a.pdf".into(), None)],
+            #[cfg(feature = "pro")]
+            ocr_tier: Default::default(),
+            #[cfg(feature = "pro")]
+            ocr_cache: false,
         });
         tabs.set_default_zoom("width");
         assert_eq!(tabs.current().unwrap().scale, pos.scale);

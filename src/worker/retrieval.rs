@@ -18,6 +18,7 @@ pub(super) struct Retrieval {
     next: usize,
     skipped: usize,
     pending_ocr: Option<Tier>,
+    native_indexed: bool,
     blocked: Option<PdfError>,
     query: Option<Query>,
 }
@@ -97,6 +98,7 @@ impl Retrieval {
             _ => self.skipped += 1,
         }
         self.pending_ocr = None;
+        self.native_indexed = false;
         self.next += 1;
         Ok(())
     }
@@ -145,10 +147,13 @@ impl Retrieval {
                 let Some(result) = ocr.read(doc, page) else {
                     return Step::Wait(recognition::POLL);
                 };
-                result.map(|lines| self.index.push_ocr(page, lines))
+                result.map(|scan| self.index.push_ocr(page, scan.extra()) || self.native_indexed)
             } else {
                 let result = self.index.push(doc, page);
-                if let (Ok(false), Some(tier)) = (&result, self.tier) {
+                if let (Ok(native), Some(tier)) = (&result, self.tier)
+                    && (!native || doc.has_scan(page))
+                {
+                    self.native_indexed = *native;
                     self.pending_ocr = Some(tier);
                     return Step::Continue;
                 }

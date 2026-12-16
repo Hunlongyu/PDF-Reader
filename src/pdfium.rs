@@ -23,6 +23,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "pro")]
+pub(crate) use word::paragraph_from_boxes;
 
 type Handle = *mut c_void;
 type Rect = (f32, f32, f32, f32);
@@ -30,9 +32,9 @@ type Rect = (f32, f32, f32, f32);
 type Region = (u32, u32, u32, u32);
 const MAX_PIXELS: u32 = 16 * 1024 * 1024; // 64 MiB, including any overscan
 const MAX_SIDE: u32 = 1 << 20;
-const MAX_RECTS: usize = 8192;
+pub(crate) const MAX_RECTS: usize = 8192;
 const MAX_PAGE_LINKS: usize = 2048;
-const MAX_SELECTION_BOXES: usize = 65_536; // At most 1 MiB of normalized geometry.
+pub(crate) const MAX_SELECTION_BOXES: usize = 65_536; // At most 1 MiB of normalized geometry.
 pub(crate) const MAX_COPY_CHARS: usize = 1_000_000;
 const GRID: i32 = 1 << 20;
 const CANCELLED: &str = "pdf.cancelled";

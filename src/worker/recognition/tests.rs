@@ -4,13 +4,13 @@ use crate::protocol::{FindOptions, OcrMode, PreviewRequest, ProTextRange};
 #[test]
 fn cache_remembers_empty_scans_and_evicts_the_oldest_page_first() {
     let mut cache = Cache::default();
-    cache.insert(0, Vec::new());
-    assert!(cache.entries[&0].is_empty());
+    cache.insert(0, Scan::default(), true);
+    assert!(cache.entries[&0].raw.is_empty());
     // Simulate a full cache without reserving the entire memory budget.
     let extra = CACHE_BYTES - cache.bytes;
     cache.order.front_mut().unwrap().1 += extra;
     cache.bytes += extra;
-    cache.insert(1, Vec::new());
+    cache.insert(1, Scan::default(), true);
     assert!(!cache.entries.contains_key(&0));
     assert!(cache.entries.contains_key(&1));
     assert_eq!(cache.bytes, cache.order.front().unwrap().1);
@@ -24,7 +24,7 @@ fn next(session: &mut Session<'_>) -> Event {
             Step::Wait(delay) => std::thread::sleep(delay.min(POLL)),
             Step::Continue => {}
             Step::Reply(reply) => match reply.event {
-                Event::Outline(_) | Event::Sizes(_) => {}
+                Event::Outline(_) | Event::Sizes(_) | Event::OcrLayerChanged(_) => {}
                 Event::OcrError { error, .. } => panic!("OCR failed: {error:?}"),
                 event => return event,
             },
@@ -60,7 +60,7 @@ fn search(session: &mut Session<'_>, token: u64, query: &str, ocr: bool) -> Vec<
                 for (page, matches) in pages {
                     assert_eq!(matches.groups.len(), 1);
                     let (start, end) = matches.groups[0];
-                    assert_eq!(start < 0, page < 2);
+                    assert_eq!(start < 0, page < 2 && query != "42");
                     assert_eq!(end, matches.rects.len());
                     assert!(end > 0);
                     for (x, y, w, h) in matches.rects {
@@ -131,11 +131,33 @@ fn mixed_document_ocr_search_previews_and_translation_source() {
     let engine = OnceCell::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
     let path = root.join("samples/ocr-scan.pdf");
-    let (mut session, _) = Session::open(&engine, 1, path, None, 0, false).unwrap();
-    session.ocr.dir = Some(root.join("ocr-sample"));
+    let (mut session, _) = Session::open(&engine, 1, path.clone(), None, 0, false).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path().join("tiny");
+    std::fs::create_dir(&dir).unwrap();
+    for asset in ["dict.txt", "det.onnx", "rec.onnx"] {
+        std::fs::copy(root.join("ocr-sample/tiny").join(asset), dir.join(asset)).unwrap();
+    }
+    session.ocr.dir = Some(profile.path().to_owned());
     session.wait_until = None;
+    session.enqueue(Request::Identify);
+    let Event::Fingerprint(Some(id)) = next(&mut session) else {
+        panic!("no fingerprint")
+    };
+    session.enqueue(Request::OcrSettings {
+        tier: Tier::Tiny,
+        cache: true,
+    });
+    let heading = OcrMode::Region((0.06, 0.04, 0.55, 0.09));
+    let crop = extract(&mut session, 0, None, heading);
+    assert!(
+        crop.to_uppercase().contains("ATLAS") && !crop.contains("本地识别"),
+        "{crop}"
+    );
+    assert!(!session.ocr.cached(0));
+    assert!(!profile.path().join("cache").exists());
     assert_eq!(search(&mut session, 1, "ATLAS", false), [2]);
-    assert!(session.ocr.worker.is_none());
+    assert_eq!(search(&mut session, 1, "42", false), [1]);
 
     // Change the query while page 1 is in flight. The replacement search
     // may reuse the pixels but must only publish its own token and matches.
@@ -145,31 +167,59 @@ fn mixed_document_ocr_search_previews_and_translation_source() {
         Event::OcrProgress { token: 2, .. }
     ));
     assert!(matches!(session.step(), Step::Wait(_)));
-    assert_eq!(session.ocr.pending, Some(0));
+    assert_eq!(session.ocr.pending, Some((0, None)));
     assert_eq!(search(&mut session, 3, "ATLAS", true), [0, 1, 2]);
     assert_eq!(search(&mut session, 4, "本地识别", true), [0, 1]);
     assert_eq!(search(&mut session, 5, "ATLAS", false), [2]);
+    assert_eq!(search(&mut session, 6, "42", true), [1]);
+    let extras = session.ocr.cache.entries[&1].extra();
+    let scan_key = crate::ocr::search::find(extras, "ATLAS", FindOptions::default()).groups[0].0;
+    let native_key = session
+        .doc
+        .find(1, "42", FindOptions::default())
+        .unwrap()
+        .groups[0]
+        .0;
+    session.enqueue(Request::Previews(PreviewRequest {
+        token: 7,
+        page: 1,
+        first: 0,
+        starts: vec![native_key, scan_key],
+    }));
+    let Event::Previews { lines, .. } = next(&mut session) else {
+        panic!()
+    };
+    assert_eq!(lines[0].text, "42");
+    assert!(lines[1].text.to_uppercase().contains("ATLAS"));
 
     for page in 0..2 {
-        let text = extract(&mut session, page, None, OcrMode::IfEmpty);
+        let text = extract(&mut session, page, None, OcrMode::IfNeeded);
         assert!(text.contains("本地识别"), "{text}");
         assert!(text.to_uppercase().contains("ATLAS"), "{text}");
         // Neither a selected range nor an opt-out may acquire the full scan.
-        assert!(extract(&mut session, page, Some(1), OcrMode::IfEmpty).is_empty());
-        assert!(extract(&mut session, page, None, OcrMode::Off).is_empty());
+        let native = if page == 0 { "" } else { "42" };
+        assert_eq!(
+            extract(&mut session, page, Some(1), OcrMode::IfNeeded),
+            native
+        );
+        assert_eq!(extract(&mut session, page, None, OcrMode::Off), native);
+        if page == 1 {
+            assert_eq!(text.matches("42").count(), 1);
+        }
+        check_selection(&mut session, page);
     }
     let original = session.doc.copy_page_range(2, 0, None).unwrap();
-    assert_eq!(extract(&mut session, 2, None, OcrMode::IfEmpty), original);
+    assert_eq!(extract(&mut session, 2, None, OcrMode::IfNeeded), original);
     assert!(!session.ocr.cached(2));
 
     // A scan must not contribute text without a selected model. A subsequent
     // lookup can use the local model and returns locatable evidence.
-    for tier in [None, Some(Tier::Tiny)] {
+    for (tier, page) in [(None, 0), (None, 1), (Some(Tier::Tiny), 1)] {
         session.enqueue(Request::Retrieve {
             id: 22,
             question: "本地识别".into(),
             tier,
-            pages: vec![1],
+            pages: vec![page],
         });
         assert!(matches!(
             next(&mut session),
@@ -196,8 +246,188 @@ fn mixed_document_ocr_search_previews_and_translation_source() {
             );
         } else {
             assert!(sources.is_empty());
-            assert_eq!(skipped, 1);
+            // Page two has a readable native folio even without a model.
+            assert_eq!(skipped, usize::from(page == 0));
         }
+    }
+
+    // Reload a renamed copy without a model worker. Permission is checked
+    // even for an otherwise valid disk entry and an explicit region.
+    drop(session);
+    let renamed = profile.path().join("renamed.pdf");
+    std::fs::copy(&path, &renamed).unwrap();
+    let (mut again, _) = Session::open(&engine, 2, renamed, None, 0, false).unwrap();
+    again.ocr.dir = Some(profile.path().to_owned());
+    again.enqueue(Request::Identify);
+    let Event::Fingerprint(verified) = next(&mut again) else {
+        panic!()
+    };
+    assert_eq!(verified, Some(id));
+    assert!(again.ocr.layer(&again.doc, 0).is_none());
+    again.enqueue(Request::OcrSettings {
+        tier: Tier::Tiny,
+        cache: true,
+    });
+    check_selection(&mut again, 0);
+    assert!(again.ocr.worker.is_none());
+    again.enqueue(Request::ReadRange(ReadRange {
+        token: 91,
+        page: 0,
+        last_page: 0,
+        start: crate::viewport::OCR_INDEX,
+        end: crate::viewport::OCR_INDEX + 4,
+        action: crate::protocol::SelectionAction::Copy,
+    }));
+    again.contexts.push_back(context::Read::new(ProTextRange {
+        id: 92,
+        page: 0,
+        last_page: 0,
+        start: crate::viewport::OCR_INDEX,
+        end: Some(crate::viewport::OCR_INDEX + 4),
+        ocr: OcrMode::Off,
+        tier: Tier::Tiny,
+    }));
+    again.enqueue(Request::Previews(PreviewRequest {
+        token: 93,
+        page: 1,
+        first: 0,
+        starts: vec![native_key],
+    }));
+    again.enqueue(Request::OcrSettings {
+        tier: Tier::Small,
+        cache: true,
+    });
+    assert!(again.read_range.is_none() && again.contexts.is_empty());
+    assert!(matches!(
+        next(&mut again),
+        Event::Previews { token: 93, .. }
+    ));
+    assert!(again.ocr.layer(&again.doc, 0).is_none());
+    assert!(
+        again
+            .ocr
+            .copy(&again.doc, 0, crate::viewport::OCR_INDEX, None, false)
+            .is_err()
+    );
+    drop(again);
+
+    let path = root.join("samples/ocr-scan-restricted.pdf");
+    let (mut denied, _) = Session::open(&engine, 3, path, None, 0, false).unwrap();
+    denied.ocr.dir = Some(profile.path().to_owned());
+    denied.ocr.fingerprint = Some(id);
+    denied.ocr.persist = true;
+    assert!(denied.ocr.layer(&denied.doc, 0).is_none());
+    assert!(matches!(denied.ocr.read(&denied.doc, 0), Some(Err(e)) if e.key() == "pdf.no_copy"));
+    assert!(
+        matches!(denied.ocr.region(&denied.doc, 0, (0., 0., 0.5, 0.5)), Some(Err(e)) if e.key() == "pdf.no_copy")
+    );
+    assert!(denied.ocr.worker.is_none());
+}
+
+fn check_selection(session: &mut Session<'_>, page: usize) {
+    use crate::viewport::OCR_INDEX;
+    session.enqueue(Request::SelectionBoxes { page });
+    let Event::SelectionBoxes {
+        ocr: true,
+        result: Ok(Some(boxes)),
+        ..
+    } = next(session)
+    else {
+        panic!("missing temporary OCR layer")
+    };
+    let lines = session.ocr.cache.entries[&page].layer().unwrap();
+    if page == 0 {
+        let title = lines
+            .iter()
+            .find(|line| line.text.contains("溪谷观察"))
+            .unwrap();
+        let (_, y, _, h) = title.rect;
+        let (word, _) = layer::text_at(lines, (612., 792.), (0.102, y + h / 2.), false).unwrap();
+        assert!(word.starts_with('溪'), "left edge missed the first glyph");
+    }
+    let top = &lines[0].text;
+    let i = top.to_uppercase().find("ATLAS").unwrap();
+    let pos = top[..i].encode_utf16().count();
+    let (x, y, w, h) = boxes[pos + 2];
+    session.enqueue(Request::Word {
+        token: 1,
+        page,
+        at: (x + w * 0.5, y + h * 0.5),
+        paragraph: false,
+    });
+    let Event::Word {
+        result: Ok((word, marks)),
+        ..
+    } = next(session)
+    else {
+        panic!()
+    };
+    assert_eq!(word.to_uppercase(), "ATLAS");
+    assert!(!marks.is_empty());
+    let start = OCR_INDEX | pos;
+    let end = start + 4;
+    session.enqueue(Request::ReadRange(ReadRange {
+        token: 2,
+        page,
+        last_page: page,
+        start,
+        end,
+        action: crate::protocol::SelectionAction::Copy,
+    }));
+    let Event::RangeText {
+        result: Ok(copied), ..
+    } = next(session)
+    else {
+        panic!()
+    };
+    assert_eq!(copied, word);
+    session.contexts.push_back(context::Read::new(ProTextRange {
+        id: 81,
+        page,
+        last_page: page,
+        start,
+        end: Some(end),
+        ocr: OcrMode::Off,
+        tier: Tier::Tiny,
+    }));
+    let Event::ProText {
+        result: Ok(excerpt),
+        ..
+    } = next(session)
+    else {
+        panic!()
+    };
+    assert_eq!(excerpt, word);
+}
+
+#[test]
+fn enabling_disk_cache_never_opts_an_old_request_in() {
+    let mut pages = Pages::new();
+    pages.set_persist(true);
+    assert!(!pages.pending_save);
+    pages.pending_save = true;
+    pages.set_persist(false);
+    pages.set_persist(true);
+    assert!(!pages.pending_save);
+}
+
+#[test]
+fn crop_is_bounded_and_invalid_rects_never_fall_back_to_whole_page() {
+    assert_eq!(
+        raster((600., 800.), None).unwrap(),
+        ((1500, 2000), (0, 0, 1500, 2000))
+    );
+    assert_eq!(
+        raster((600., 800.), Some((0.25, 0.5, 0.5, 0.25))).unwrap(),
+        ((4000, 5333), (1000, 2666, 2000, 1334))
+    );
+    for area in [
+        (0., 0., 0., 0.1),
+        (-0.1, 0., 0.5, 0.5),
+        (0.8, 0., 0.3, 0.2),
+        (f32::NAN, 0., 1., 1.),
+    ] {
+        assert!(raster((600., 800.), Some(area)).is_err());
     }
 }
 

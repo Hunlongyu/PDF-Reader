@@ -283,6 +283,8 @@ impl ReaderView {
         let cursor = match reader.cursor(point) {
             Cursor::Pointer => NSCursor::pointingHandCursor(),
             Cursor::Text => NSCursor::IBeamCursor(),
+            #[cfg(feature = "pro")]
+            Cursor::Crosshair => NSCursor::crosshairCursor(),
             Cursor::Auto | Cursor::Grab => NSCursor::openHandCursor(),
             Cursor::Grabbing => NSCursor::closedHandCursor(),
             #[allow(deprecated)]

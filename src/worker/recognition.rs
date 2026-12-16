@@ -2,7 +2,12 @@
 //! one page at a time, so neither a long search nor a slow model stalls tiles.
 use super::*;
 use crate::ocr::{Bitmap, Engine as Recognizer, Line, MODEL_DIR, Tier};
+use crate::protocol::Rect;
 use std::collections::HashMap;
+
+pub(super) mod layer;
+pub(super) mod mixed;
+use mixed::Scan;
 
 #[cfg(test)]
 mod tests;
@@ -13,32 +18,34 @@ type Output = Result<Vec<Line>, PdfError>;
 
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<usize, Vec<Line>>,
+    entries: HashMap<usize, Scan>,
     order: VecDeque<(usize, usize)>,
+    changed: VecDeque<Option<usize>>,
     bytes: usize,
 }
 
 impl Cache {
-    fn insert(&mut self, page: usize, lines: Vec<Line>) {
-        let size = 128
-            + lines.capacity() * size_of::<Line>()
-            + lines
-                .iter()
-                .map(|line| {
-                    line.text.capacity()
-                        + line.chars.capacity() * size_of::<crate::protocol::Rect>()
-                })
-                .sum::<usize>();
+    fn insert(&mut self, page: usize, scan: Scan, notify: bool) {
+        let size = scan.cost();
         while self.bytes + size > CACHE_BYTES {
             let Some((old, cost)) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&old);
+            if self
+                .entries
+                .remove(&old)
+                .is_some_and(|s| s.layer().is_some())
+            {
+                self.changed.push_back(Some(old));
+            }
             self.bytes -= cost;
         }
         self.bytes += size;
         self.order.push_back((page, size));
-        self.entries.insert(page, lines);
+        if notify && scan.layer().is_some() {
+            self.changed.push_back(Some(page));
+        }
+        self.entries.insert(page, scan);
     }
 }
 
@@ -75,15 +82,21 @@ impl Inference {
 pub(super) struct Pages {
     cache: Cache,
     dir: Option<PathBuf>,
-    tier: Tier,
+    pub(super) fingerprint: Option<[u8; 32]>,
+    persist: bool,
+    pending_save: bool,
+    pub(super) tier: Tier,
     worker: Option<Inference>,
-    pending: Option<usize>,
+    pending: Option<(usize, Option<Rect>)>,
 }
 
 impl Pages {
     pub(super) fn new() -> Self {
         Self {
             cache: Cache::default(),
+            fingerprint: None,
+            persist: false,
+            pending_save: false,
             tier: Tier::default(),
             dir: std::env::var_os(MODEL_DIR)
                 .map(PathBuf::from)
@@ -97,6 +110,7 @@ impl Pages {
         if self.tier != tier {
             self.worker = None;
             self.cache = Cache::default();
+            self.cache.changed.push_back(None);
             self.pending = None;
             self.tier = tier;
         }
@@ -106,46 +120,138 @@ impl Pages {
         self.cache.entries.contains_key(&page)
     }
 
+    pub(super) fn set_persist(&mut self, enabled: bool) {
+        self.persist = enabled;
+        // Enabling or re-enabling must not retroactively persist an old job.
+        self.pending_save &= enabled;
+    }
+
+    pub(super) fn changed(&mut self) -> Option<Option<usize>> {
+        self.cache.changed.pop_front()
+    }
+
+    fn disk(&self) -> Option<(&std::path::Path, [u8; 32])> {
+        if !self.persist {
+            return None;
+        }
+        Some((self.dir.as_deref()?, self.fingerprint?))
+    }
+
+    // Disk entries are never an alternative path around document permissions.
+    fn restore(&mut self, doc: &Document<'_>, page: usize, notify: bool) {
+        if !self.cached(page)
+            && let Some((root, id)) = self.disk()
+            && page < doc.len()
+            && doc.check_copy_permission().is_ok()
+            && let Some(raw) = crate::ocr::cache::load(root, id, self.tier, page)
+        {
+            self.cache.insert(page, Scan::new(raw, doc, page), notify);
+        }
+    }
+
+    // Gestures can reuse a completed page, but never launch inference or
+    // silently expand a selection to the rest of a page.
+    pub(super) fn layer(&mut self, doc: &Document<'_>, page: usize) -> Option<&[Line]> {
+        doc.check_copy_permission().ok()?;
+        self.restore(doc, page, false);
+        self.cache.entries.get(&page)?.layer()
+    }
+
+    pub(super) fn copy(
+        &mut self,
+        doc: &Document<'_>,
+        page: usize,
+        start: usize,
+        end: Option<usize>,
+        interior: bool,
+    ) -> Result<String, PdfError> {
+        doc.check_copy_permission()?;
+        let marked = layer::is_ocr(start) || end.is_some_and(layer::is_ocr);
+        if marked || interior {
+            if let Some(lines) = self.layer(doc, page) {
+                return layer::copy_page_range(lines, start, end);
+            }
+            if marked {
+                return Err("pdf.selection".into());
+            }
+        }
+        match end {
+            Some(end) => doc.copy_range(page, start, end),
+            None => doc.copy_page_range(page, start, None),
+        }
+    }
+
+    // Inference is single-flight. Completing an interrupted full page while
+    // waiting for a crop can populate its own cache, never the crop's reply.
+    fn poll(&mut self, doc: &Document<'_>, page: usize, area: Option<Rect>) -> Option<Output> {
+        if let Some((previous, crop)) = self.pending {
+            let result = match self.worker.as_ref().unwrap().rx.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    Err("pro.ocr.failed".into())
+                }
+                Ok(result) => result,
+            };
+            self.pending = None;
+            if (previous, crop) == (page, area) {
+                return Some(result);
+            }
+            if crop.is_none()
+                && let Ok(lines) = result
+            {
+                self.remember(doc, previous, lines);
+            }
+        }
+        self.start(doc, page, area).err().map(Err)
+    }
+
+    fn remember(&mut self, doc: &Document<'_>, page: usize, raw: Vec<Line>) {
+        if self.cached(page) {
+            return;
+        }
+        if self.pending_save
+            && let Some((root, id)) = self.disk()
+        {
+            crate::ocr::cache::save(root, id, self.tier, page, &raw);
+        }
+        self.cache.insert(page, Scan::new(raw, doc, page), true);
+    }
+
+    pub(super) fn region(&mut self, doc: &Document<'_>, page: usize, area: Rect) -> Option<Output> {
+        self.poll(doc, page, Some(area))
+    }
+
     // Pending work is never assigned to a different page or document. A new
     // query may reuse its result, but only the current token publishes hits.
     pub(super) fn read(
         &mut self,
         doc: &Document<'_>,
         page: usize,
-    ) -> Option<Result<&[Line], PdfError>> {
-        if let Some(previous) = self.pending {
-            let result = self.worker.as_ref().unwrap().rx.try_recv();
-            match result {
-                Err(TryRecvError::Empty) => {
-                    return self
-                        .cache
-                        .entries
-                        .get(&page)
-                        .map(|lines| Ok(lines.as_slice()));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.worker = None;
-                    self.pending = None;
-                    return Some(Err("pro.ocr.failed".into()));
-                }
-                Ok(result) => {
-                    self.pending = None;
-                    match result {
-                        Ok(lines) => self.cache.insert(previous, lines),
-                        Err(error) if previous == page => return Some(Err(error)),
-                        Err(_) => {}
-                    }
-                }
-            }
+    ) -> Option<Result<&Scan, PdfError>> {
+        if let Err(error) = doc.check_copy_permission() {
+            return Some(Err(error));
+        }
+        if self.pending.is_none() {
+            self.restore(doc, page, true);
         }
         if !self.cached(page) {
-            return self.start(doc, page).err().map(Err);
+            match self.poll(doc, page, None)? {
+                Ok(lines) => self.remember(doc, page, lines),
+                Err(error) => return Some(Err(error)),
+            }
         }
         Some(Ok(&self.cache.entries[&page]))
     }
 
-    fn start(&mut self, doc: &Document<'_>, page: usize) -> Result<(), PdfError> {
+    fn start(
+        &mut self,
+        doc: &Document<'_>,
+        page: usize,
+        area: Option<Rect>,
+    ) -> Result<(), PdfError> {
         doc.check_copy_permission()?;
+        let (full, region) = raster(doc.size(page)?, area)?;
         if self.worker.is_none() {
             let dir = self
                 .dir
@@ -155,12 +261,8 @@ impl Pages {
                 .ok_or("pro.ocr.missing")?;
             self.worker = Some(Inference::start(dir, self.tier)?);
         }
-        let (w, h) = doc.size(page)?;
-        // Use a predictable resolution independent of DPI, view zoom or dark mode.
-        let scale = 2000. / w.max(h);
-        let width = (w * scale).round().max(1.) as u32;
-        let height = (h * scale).round().max(1.) as u32;
-        let bgra = doc.render(page, (width, height), (0, 0, width, height))?;
+        let (_, _, width, height) = region;
+        let bgra = doc.render(page, full, region)?;
         self.worker
             .as_ref()
             .unwrap()
@@ -171,7 +273,32 @@ impl Pages {
                 bgra,
             })
             .map_err(|_| PdfError::new("pro.ocr.failed"))?;
-        self.pending = Some(page);
+        self.pending = Some((page, area));
+        self.pending_save = self.persist && area.is_none();
         Ok(())
     }
+}
+
+type Raster = ((u32, u32), (u32, u32, u32, u32));
+
+fn raster((w, h): Point, area: Option<Rect>) -> Result<Raster, PdfError> {
+    let (x, y, a, b) = area.unwrap_or((0., 0., 1., 1.));
+    if !(x >= 0. && y >= 0. && a > 0. && b > 0. && x + a <= 1.000001 && y + b <= 1.000001) {
+        return Err("pdf.render_area".into());
+    }
+    // Limit upscaling for small regions. PDFium renders only the crop, and
+    // the recognizer sees no pixels from the rest of the page.
+    let scale = (2000. / (w * a).max(h * b)).min(8000. / w.max(h));
+    let axis = |length: f32, offset: f32, fraction: f32| {
+        let full = (length * scale).round().max(1.);
+        let start = (offset * full).floor() as u32;
+        let end = ((offset + fraction) * full).ceil().min(full) as u32;
+        (full as u32, start, end.saturating_sub(start))
+    };
+    let (width, left, dx) = axis(w, x, a);
+    let (height, top, dy) = axis(h, y, b);
+    if dx == 0 || dy == 0 {
+        return Err("pdf.render_area".into());
+    }
+    Ok(((width, height), (left, top, dx, dy)))
 }

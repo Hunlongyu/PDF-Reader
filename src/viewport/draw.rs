@@ -72,6 +72,10 @@ impl Reader {
         }
         let (w, h) = self.size;
         let rail = self.rail();
+        #[cfg(feature = "pro")]
+        if self.region.is_some() && self.columns().right == 0. {
+            self.cancel_region();
+        }
         let area = self.area();
         c.fill((0., 0., w, h), self.tone(0xe9ecf1, 0x17191e));
         let Some(l) = self.layout.as_mut() else {
@@ -171,6 +175,23 @@ impl Reader {
             }
             for &r in self.selection.highlights(t.page) {
                 c.tint(map(r), 0x4285fa, 0.34)
+            }
+            #[cfg(feature = "pro")]
+            if let Drag::Region { page, start } = self.drag
+                && page == t.page
+                && let Some(rect) =
+                    region::bounds(l, page, start, (self.mouse.0 - rail, self.mouse.1))
+            {
+                let (x, y, w, h) = map(rect);
+                c.tint((x, y, w, h), 0x4285fa, 0.16);
+                for edge in [
+                    (x, y, w, 1.5),
+                    (x, y + h - 1.5, w, 1.5),
+                    (x, y, 1.5, h),
+                    (x + w - 1.5, y, 1.5, h),
+                ] {
+                    c.fill(edge, 0x2672d9);
+                }
             }
         }
         c.end_clip();

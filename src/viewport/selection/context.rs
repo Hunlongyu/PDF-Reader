@@ -60,7 +60,7 @@ impl Selection {
                 start: 0,
                 last_page: current,
                 end: None,
-                ocr: OcrMode::IfEmpty,
+                ocr: OcrMode::IfNeeded,
                 tier: Default::default(),
             });
         }
@@ -164,6 +164,54 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_offsets_survive_copy_and_pro_requests_without_affecting_geometry() {
+        let boxes = vec![(0.1, 0.1, 0.1, 0.05), (0.2, 0.1, 0.1, 0.05)];
+        let size = (600., 800.);
+        let mut s = Selection {
+            page: 4,
+            points: Some(((0.25, 0.12), (0.15, 0.12))),
+            geometry: geometry(Ok(Some(boxes.clone())), size, true),
+            ..Selection::default()
+        };
+        assert!(s.update().is_none());
+        let (start, end) = s.range.unwrap();
+        assert_eq!((start, end), (OCR_INDEX, OCR_INDEX | 1));
+        assert_eq!(s.rects.len(), 1);
+        assert!((s.rects[0].2 - 0.2).abs() < 1e-6);
+        let round_trip = |request: Request| {
+            serde_json::from_slice::<Request>(&serde_json::to_vec(&request).unwrap()).unwrap()
+        };
+        let Request::ReadRange(copy) = round_trip(Request::ReadRange(ReadRange {
+            token: s.token,
+            action: SelectionAction::Copy,
+            page: s.page,
+            start,
+            last_page: s.page,
+            end,
+        })) else {
+            panic!()
+        };
+        assert_eq!((copy.start, copy.end), (start, end));
+
+        let mut span = Span::new(3);
+        span.anchor.update(&s.geometry, (0.25, 0.12), false, true);
+        span.geometry = geometry(Ok(Some(boxes)), size, false);
+        span.end.update(&span.geometry, (0.15, 0.12), true, false);
+        s.span = Some(span);
+        let Source::Read(range) = s.context(1, 4, true) else {
+            panic!()
+        };
+        let Request::ProText(range) = round_trip(Request::ProText(range)) else {
+            panic!()
+        };
+        assert_eq!(
+            (range.page, range.start, range.last_page, range.end),
+            (3, 0, 4, Some(end))
+        );
+        assert!(range.ocr == OcrMode::Off);
+    }
 
     #[test]
     fn notify_once_when_the_pointer_and_both_span_edges_are_ready() {

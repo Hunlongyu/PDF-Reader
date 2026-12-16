@@ -6,6 +6,9 @@ pub(super) struct Read {
     page: usize,
     text: String,
     chars: usize,
+    // A native page can include a raster body. Hold its text across polls
+    // so missing models or failed inference never hide the original text.
+    native: Option<String>,
 }
 
 impl Read {
@@ -15,6 +18,7 @@ impl Read {
             range,
             text: String::new(),
             chars: 0,
+            native: None,
         }
     }
 
@@ -38,7 +42,49 @@ impl Read {
     }
 
     pub(super) fn waiting_for_image(&self) -> bool {
-        self.range.ocr == OcrMode::Image
+        self.native.is_some() || matches!(self.range.ocr, OcrMode::Image | OcrMode::Region(_))
+    }
+
+    fn whole_page(
+        &mut self,
+        doc: &Document<'_>,
+        pages: &mut recognition::Pages,
+    ) -> Option<Result<(), PdfError>> {
+        if self.range.ocr == OcrMode::IfNeeded && self.native.is_none() {
+            match doc.copy_page_range(self.page, 0, None) {
+                Err(e) => return Some(Err(e)),
+                Ok(text) if !text.trim().is_empty() && !doc.has_scan(self.page) => {
+                    return Some(self.append(&text));
+                }
+                Ok(text) => self.native = Some(text),
+            }
+        }
+        pages.select(self.range.tier);
+        if let OcrMode::Region(rect) = self.range.ocr {
+            return Some(
+                pages
+                    .region(doc, self.page, rect)?
+                    .and_then(|lines| lines.iter().try_for_each(|line| self.append(&line.text))),
+            );
+        }
+        let result = pages.read(doc, self.page)?;
+        let native = self.native.take().filter(|s| !s.trim().is_empty());
+        Some(match result {
+            Ok(scan) => {
+                let lines = if self.range.ocr == OcrMode::Image {
+                    &scan.raw
+                } else if let Some(layer) = scan.layer() {
+                    layer
+                } else {
+                    return Some(self.append(native.as_deref().unwrap_or_default()));
+                };
+                lines.iter().try_for_each(|line| self.append(&line.text))
+            }
+            Err(error) => match native {
+                Some(text) if error.key() != "pdf.no_copy" => self.append(&text),
+                _ => Err(error),
+            },
+        })
     }
 
     pub(super) fn step(
@@ -56,22 +102,20 @@ impl Read {
         // Only an explicit whole-page request may fall back to OCR. Never
         // expand a selected range to a full page, even when the range is empty.
         let whole = last && self.page == self.range.page && start == 0 && end.is_none();
-        let native = if whole && self.waiting_for_image() {
-            Ok(String::new())
+        let result = if whole && self.range.ocr != OcrMode::Off {
+            self.whole_page(doc, pages)?
+        } else if matches!(self.range.ocr, OcrMode::Region(_)) {
+            Err("pdf.render_area".into())
         } else {
-            doc.copy_page_range(self.page, start, end)
-        };
-        let result = if whole
-            && self.range.ocr != OcrMode::Off
-            && native.as_ref().is_ok_and(|text| text.trim().is_empty())
-        {
-            self.range.ocr = OcrMode::Image;
-            pages.select(self.range.tier);
             pages
-                .read(doc, self.page)?
-                .and_then(|lines| lines.iter().try_for_each(|line| self.append(&line.text)))
-        } else {
-            native.and_then(|item| self.append(&item))
+                .copy(
+                    doc,
+                    self.page,
+                    start,
+                    end,
+                    self.page != self.range.page && !last,
+                )
+                .and_then(|item| self.append(&item))
         };
         if result.is_ok() && !last {
             self.page += 1;

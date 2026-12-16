@@ -2,7 +2,8 @@
 
 Run python scripts/make-ocr-sample.py. Set PDF_READER_TEST_FONT to a CJK
 font outside Windows, as for make-sample.py. With OCR enabled, ATLAS should
-match once on each page and 本地识别 once on each of the two scans.
+match once on each page and 本地识别 once on each of the two scans. Only
+the second scan has a native folio. Also create a copy-restricted fixture.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.utils import ImageReader
+from reportlab.lib.pdfencrypt import StandardEncryption
 from reportlab.pdfgen.canvas import Canvas
 
 
@@ -51,9 +53,11 @@ def make(output):
     output.parent.mkdir(parents=True, exist_ok=True)
     book = Canvas(str(output), pagesize=(W, H), invariant=1, pageCompression=1)
     book.setTitle("PDF Reader OCR sample")
-    for page in SCANS:
-        # The entire page is a single raster. No hidden text or annotations.
+    for index, page in enumerate(SCANS):
         book.drawImage(scan(font, *page), 0, 0, W, H)
+        if index == 1:
+            book.setFont("Helvetica", 16)
+            book.drawString(290, 42, "42")
         book.showPage()
     book.setFont("Helvetica-Bold", 20)
     book.drawString(60, H - 76, "FIELD ATLAS")
@@ -64,6 +68,13 @@ def make(output):
     book.showPage()
     book.save()
     print(output.resolve())
+    restricted = output.with_name(output.stem + "-restricted.pdf")
+    book = Canvas(str(restricted), pagesize=(W, H), invariant=1,
+                  encrypt=StandardEncryption("", "fixture-owner", canCopy=False))
+    book.drawImage(scan(font, *SCANS[0]), 0, 0, W, H)
+    book.showPage()
+    book.save()
+    print(restricted.resolve())
 
 
 if __name__ == "__main__":

@@ -90,6 +90,14 @@ impl Drag {
 }
 
 impl Reader {
+    #[cfg(feature = "pro")]
+    pub(super) fn send_ocr_settings(&self) {
+        self.send(Request::OcrSettings {
+            tier: self.ocr_tier,
+            cache: self.ocr_cache,
+        });
+    }
+
     pub(super) fn command(&mut self, name: &str, arg: &Value) {
         let active = self.tabs.active;
         let index = arg.as_u64().map(|n| n as usize).unwrap_or(active);
@@ -191,6 +199,12 @@ impl Reader {
             #[cfg(feature = "pro")]
             "retrieve" => self.retrieve(arg),
             #[cfg(feature = "pro")]
+            "ocrRegion" => self.arm_region(arg),
+            #[cfg(feature = "pro")]
+            "cancelOcrRegion" | "selectionMenu" | "escape" if self.region.is_some() => {
+                self.cancel_region()
+            }
+            #[cfg(feature = "pro")]
             "cancelRetrieve" => {
                 if let Some(id) = arg.as_u64() {
                     self.cancel_retrieval(id);
@@ -202,8 +216,23 @@ impl Reader {
             "clearPassage" => self.clear_chat_passages(arg.as_bool().unwrap_or(false)),
             #[cfg(feature = "pro")]
             "disableSavedOcr" => {
+                self.cancel_region();
                 self.tabs.disable_saved_ocr();
                 self.search.options.ocr = false;
+            }
+            #[cfg(feature = "pro")]
+            "ocrCache" => {
+                self.ocr_cache = arg.as_bool().unwrap_or(false);
+                if self.ocr_cache {
+                    self.selection.forget_idle_map();
+                }
+                self.send_ocr_settings();
+            }
+            #[cfg(feature = "pro")]
+            "ocrTier" => {
+                self.ocr_layer_changed(None);
+                self.ocr_tier = crate::ocr::Tier::from_key(arg.as_str());
+                self.send_ocr_settings();
             }
             _ if self.tabs.current().is_none() => {}
             "properties" => {
@@ -239,7 +268,10 @@ impl Reader {
             }
             "showResults" => {
                 #[cfg(feature = "pro")]
-                self.clear_passage();
+                {
+                    self.cancel_region();
+                    self.clear_passage();
+                }
                 self.cancel_resize();
                 self.panel = if arg.as_bool().unwrap_or(false) {
                     self.compact_side = Side::Right;
@@ -255,7 +287,10 @@ impl Reader {
             }
             "showTool" => {
                 #[cfg(feature = "pro")]
-                self.clear_passage();
+                {
+                    self.cancel_region();
+                    self.clear_passage();
+                }
                 self.cancel_resize();
                 self.panel = Panel::Tool;
                 self.compact_side = Side::Right;
@@ -478,6 +513,10 @@ impl Reader {
             return Cursor::Auto;
         }
         if let Some((page, at)) = self.page_point(p) {
+            #[cfg(feature = "pro")]
+            if self.region.is_some() {
+                return Cursor::Crosshair;
+            }
             let selecting = matches!(self.drag, Drag::Select { .. }) && self.selection.started();
             page_cursor(self.cache.links(page), at, selecting, self.web_links)
         } else {
@@ -545,6 +584,11 @@ impl Reader {
             PointerKind::Leave => {
                 // Leave carries a sentinel. Captured moves keep reporting the
                 // real drag position even outside the viewport.
+                #[cfg(feature = "pro")]
+                if matches!(self.drag, Drag::Region { .. }) {
+                    self.mouse = old;
+                    return true;
+                }
                 self.mouse = if matches!(self.drag, Drag::Select { .. }) {
                     old
                 } else {
@@ -553,6 +597,8 @@ impl Reader {
                 return true;
             }
             PointerKind::Cancel => {
+                #[cfg(feature = "pro")]
+                self.cancel_region();
                 self.cancel_resize();
                 self.drag = Drag::None;
                 self.mouse = (-1., -1.);
@@ -634,6 +680,13 @@ impl Reader {
                 } else if !self.in_gutter(pos) {
                     let hand = alt_pan(e.alt, e.ctrl);
                     if !hand {
+                        #[cfg(feature = "pro")]
+                        if self.region.is_some()
+                            && let Some((page, start)) = self.page_point(pos)
+                        {
+                            self.drag = Drag::Region { page, start };
+                            return true;
+                        }
                         self.clear_selection();
                         if matches!(e.clicks, 2 | 3)
                             && let Some((page, at)) = self.page_point(pos)
@@ -676,6 +729,11 @@ impl Reader {
                 return !matches!(self.drag, Drag::Resize { .. }) || self.columns() != columns;
             }
             PointerKind::Up => {
+                #[cfg(feature = "pro")]
+                if let Drag::Region { page, start } = self.drag {
+                    self.finish_region(page, start, (e.x - rail, e.y));
+                    return true;
+                }
                 if let Drag::Mark {
                     token,
                     index,

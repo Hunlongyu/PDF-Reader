@@ -275,6 +275,11 @@ impl Ui {
             Startup::default()
         };
         start.zoom = self.preferences.zoom.get_untracked().to_string();
+        #[cfg(feature = "pro")]
+        {
+            start.ocr_cache = pro::cache_enabled();
+            start.ocr_tier = self.pro.ocr_tier();
+        }
         for arg in std::env::args_os().skip(1) {
             if let Ok(path) = std::path::absolute(arg)
                 && valid(&path)

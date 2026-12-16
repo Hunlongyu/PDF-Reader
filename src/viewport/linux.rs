@@ -123,6 +123,8 @@ impl ReaderView {
             Some(match reader.cursor(reader.mouse) {
                 Cursor::Pointer => "pointer",
                 Cursor::Text => "text",
+                #[cfg(feature = "pro")]
+                Cursor::Crosshair => "crosshair",
                 Cursor::Auto | Cursor::Grab => "grab",
                 Cursor::Grabbing => "grabbing",
                 Cursor::EwResize => "ew-resize",

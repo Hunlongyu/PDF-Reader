@@ -6,6 +6,11 @@ use crate::ocr::{Tier, models};
 use std::sync::atomic::AtomicU8;
 
 const KEY: &str = "reader.pro.ocr_model";
+const CACHE: &str = "reader.pro.ocr_cache";
+
+pub(in crate::shell) fn cache_enabled() -> bool {
+    !crate::perf::isolated() && Storage::get_item(CACHE).as_deref() == Some("true")
+}
 
 fn model_name(tier: Tier) -> &'static str {
     match tier {
@@ -101,11 +106,12 @@ impl Models {
             p.chat.cancel();
         }
         for job in [p.chat, p.translate] {
-            if job.reading.get_untracked().is_some_and(|r| !r.selection) {
+            if job.reading.get_untracked().is_some() {
                 job.cancel();
             }
         }
         self.tier.set(tier);
+        ui.viewport.command("ocrTier", json!(tier));
         self.installed.set(available(tier));
         self.error.set(None);
         ui.disable_saved_ocr();
@@ -228,6 +234,87 @@ fn model_control(ui: Ui) -> View {
     }))
 }
 
+fn cache_settings(ui: Ui) -> View {
+    let enabled = signal(cache_enabled());
+    let busy = signal(false);
+    let confirm = signal(false);
+    let status = signal(None);
+    let current = move || {
+        if ui.home.get() {
+            return None;
+        }
+        ui.state
+            .with(|s| s.fingerprint.filter(|_| !s.identifying && s.count > 0))
+    };
+    let clear = move |id| {
+        if busy.get_untracked() {
+            return;
+        }
+        confirm.set(false);
+        busy.set(true);
+        status.set(Some("pro.ocr.cache_clearing"));
+        spawn(async move {
+            let cleared = blocking(move || {
+                ocr_dir().is_some_and(|root| crate::ocr::cache::clear(&root, id).is_ok())
+            })
+            .await
+            .unwrap_or(false);
+            busy.set(false);
+            status.set(Some(if cleared {
+                "pro.ocr.cache_cleared"
+            } else {
+                "pro.ocr.cache_failed"
+            }));
+        });
+    };
+    view()
+        .gap(px(6.))
+        .child(settings::switch_with(
+            "pro.ocr.cache",
+            "pro.ocr.cache_hint",
+            enabled,
+            move |next| {
+                if !storage_mode::can_save() || Storage::set_item(CACHE, next.to_string()).is_err()
+                {
+                    show_error(t!("pro.ocr.title"), t!("pro.config.storage"));
+                    return;
+                }
+                enabled.set(next);
+                confirm.set(false);
+                ui.viewport.command("ocrCache", json!(next));
+            },
+        ))
+        .child(dynamic(move || {
+            let buttons = row().gap(px(6.)).justify_end();
+            if confirm.get() {
+                return buttons
+                    .child(small_action("pro.prompt.cancel", move || {
+                        confirm.set(false)
+                    }))
+                    .child(primary("pro.ocr.cache_confirm", move || clear(None)));
+            }
+            buttons
+                .child(
+                    small_action("pro.ocr.cache_document", move || {
+                        if let Some(id) = current() {
+                            clear(Some(id));
+                        }
+                    })
+                    .disabled(move || busy.get() || current().is_none())
+                    .disabled_style(|s| s.opacity(0.45)),
+                )
+                .child(small_action("pro.ocr.cache_all", move || confirm.set(true)).disabled(busy))
+        }))
+        .child(when(
+            move || status.get().is_some(),
+            move || {
+                text(move || status.get().map(|key| t!(key)).unwrap_or_default())
+                    .text_size(px(CONTROL))
+                    .text_color(SUBTLE)
+            },
+        ))
+}
+
 pub(in crate::shell) fn ocr_settings(ui: Ui) -> View {
     let models = ui.pro.models;
     let options = Tier::ALL.map(move |tier| {
@@ -341,9 +428,51 @@ pub(in crate::shell) fn ocr_settings(ui: Ui) -> View {
                 .text_size(px(CONTROL))
                 .text_color(SUBTLE),
         )
+        .child(view().h(px(1.)).bg(LINE))
+        .child(cache_settings(ui))
 }
 
 impl Ui {
+    fn start_ocr_region(self) {
+        let p = self.pro;
+        self.cancel_tool(Tab::Ocr);
+        let id = p.next_id();
+        p.region.set(Some(id));
+        self.viewport
+            .command("ocrRegion", json!([id, p.ocr_tier()]));
+    }
+
+    pub(in crate::shell) fn cancel_ocr_region(self) -> bool {
+        if self.pro.region.get_untracked().is_none() {
+            return false;
+        }
+        self.pro.region.set(None);
+        self.send("cancelOcrRegion");
+        true
+    }
+
+    pub(in crate::shell) fn receive_ocr_region(self, data: &Value) {
+        let p = self.pro;
+        let Some(id) = data[0]
+            .as_u64()
+            .filter(|&id| p.region.get_untracked() == Some(id))
+        else {
+            return;
+        };
+        p.region.set(None);
+        // Keep the previous editable result if the gesture was cancelled.
+        if data[1] == true {
+            p.recognized.set(String::new());
+            p.recognized_source.set(None);
+            p.recognition.reading.set(Some(Reading {
+                id,
+                selection: false,
+                auto_fill: false,
+                auto_translate: false,
+            }));
+        }
+    }
+
     fn disable_saved_ocr(self) {
         self.panel.disable_saved_ocr();
         self.send("disableSavedOcr");
@@ -396,6 +525,14 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                         .text_size(px(HEADING))
                         .text_color(INK),
                 )
+                .child(dynamic(move || match p.recognized_source.get() {
+                    Some((page, _)) => page_link(ui, page),
+                    None => row().child(
+                        text(move || t!("find.page", page = ui.state.with(|s| s.page)))
+                            .text_size(px(CONTROL))
+                            .text_color(SUBTLE),
+                    ),
+                }))
                 .child(
                     action(
                         || t!("pro.ocr.settings"),
@@ -429,33 +566,64 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                     .flex_1()
                     .min_h(px(0.))
                     .gap(px(9.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .flex_none()
-                            .justify_between()
-                            .child(dynamic(move || match p.recognized_page.get() {
-                                Some(page) => page_link(ui, page),
-                                None => row().child(
-                                    text(move || t!("find.page", page = ui.state.with(|s| s.page)))
+                    .child(dynamic(move || {
+                        let actions = row().gap(px(6.)).flex_none().justify_end();
+                        if p.region.get().is_some() {
+                            return actions
+                                .child(
+                                    text(|| t!("pro.ocr.region_hint"))
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .text_size(px(CONTROL))
                                         .text_color(SUBTLE),
-                                ),
-                            }))
-                            .child(dynamic(move || {
-                                if job.reading.get().is_some() {
-                                    small_action("pro.stop", move || job.cancel()).bg(TINT)
-                                } else {
-                                    primary("pro.ocr.run", move || ui.extract(Tab::Ocr, false))
-                                }
-                            })),
-                    )
+                                )
+                                .child(
+                                    small_action("pro.ocr.region_cancel", move || {
+                                        ui.cancel_ocr_region();
+                                    })
+                                    .bg(TINT),
+                                );
+                        }
+                        if job.reading.get().is_some() {
+                            return actions
+                                .child(small_action("pro.stop", move || job.cancel()).bg(TINT));
+                        }
+                        actions
+                            .child(
+                                small_action("pro.ocr.region", move || ui.start_ocr_region())
+                                    .h(px(32.))
+                                    .bg(TINT),
+                            )
+                            .child(
+                                primary("pro.ocr.run", move || ui.extract(Tab::Ocr, false))
+                                    .px(px(9.)),
+                            )
+                    }))
                     .child(when(
                         move || job.reading.get().is_some() || job.error.get().is_some(),
                         move || {
                             text(move || t!(job.error.get().unwrap_or("pro.ocr.running")))
                                 .text_size(px(CONTROL))
                                 .text_color(SUBTLE)
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            p.recognized_source
+                                .get()
+                                .is_some_and(|(_, tier)| tier != p.models.tier.get())
+                        },
+                        move || {
+                            text(move || {
+                                p.recognized_source
+                                    .get()
+                                    .map(|(_, tier)| {
+                                        t!("pro.ocr.previous", model = model_name(tier))
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(CONTROL))
+                            .text_color(SUBTLE)
                         },
                     ))
                     .child(
@@ -473,7 +641,7 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                             .text_size(px(HEADING))
                             .label(|| t!("pro.ocr.output"))
                             .placeholder(|| t!("pro.ocr.hint"))
-                            .readonly(move || p.recognized_page.get().is_none())
+                            .readonly(move || p.recognized_source.get().is_none())
                             .on_change(move |s: &str| p.recognized.set(s.to_owned())),
                     )
                     .child(
@@ -492,7 +660,7 @@ pub(in crate::shell) fn ocr_panel(ui: Ui) -> View {
                                     ui.show_tool(Tab::Translate);
                                     ui.set_translation_source(
                                         &p.recognized.get(),
-                                        p.recognized_page.get(),
+                                        p.recognized_source.get().map(|(page, _)| page),
                                         p.config.auto_translate.get(),
                                     );
                                 })

@@ -72,6 +72,12 @@ pub struct Position {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Startup {
+    #[cfg(feature = "pro")]
+    #[serde(default)]
+    pub ocr_cache: bool,
+    #[cfg(feature = "pro")]
+    #[serde(default)]
+    pub ocr_tier: crate::ocr::Tier,
     pub zoom: String,
     pub tabs: Vec<Option<(PathBuf, Option<Position>)>>,
     pub active: usize,
@@ -282,8 +288,10 @@ pub struct ProTextRange {
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OcrMode {
     Off,
-    IfEmpty,
+    IfNeeded,
     Image,
+    /// Normalized coordinates on one unrotated page. Never a whole-page fallback.
+    Region(Rect),
 }
 
 #[cfg(feature = "pro")]
@@ -304,6 +312,11 @@ pub enum Part {
 pub enum Request {
     Ping,
     Identify,
+    #[cfg(feature = "pro")]
+    OcrSettings {
+        tier: crate::ocr::Tier,
+        cache: bool,
+    },
     #[cfg(feature = "pro")]
     Retrieve {
         id: u64,
@@ -494,8 +507,12 @@ pub enum Event {
         token: u64,
         error: PdfError,
     },
+    #[cfg(feature = "pro")]
+    OcrLayerChanged(Option<usize>),
     SelectionBoxes {
         page: usize,
+        #[cfg(feature = "pro")]
+        ocr: bool,
         /// None asks the viewport to fall back to worker-side selection.
         result: Result<Option<Vec<Rect>>, PdfError>,
     },
@@ -517,6 +534,8 @@ pub enum Event {
     },
     EndBoxes {
         page: usize,
+        #[cfg(feature = "pro")]
+        ocr: bool,
         result: Result<Option<Vec<Rect>>, PdfError>,
     },
     Part {

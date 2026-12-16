@@ -233,6 +233,8 @@ impl Ui {
         if self.dialog_open() || self.picker.get() || self.password.with(Option::is_some) {
             return false;
         }
+        #[cfg(feature = "pro")]
+        self.cancel_ocr_region();
         self.selection_menu.set(None);
         self.tab_context.set(None);
         self.tab_menu.set(false);
@@ -390,6 +392,8 @@ impl Ui {
             "properties" => self.receive_properties(&event.data),
             #[cfg(feature = "pro")]
             "proText" => self.receive_pro_text(&event.data),
+            #[cfg(feature = "pro")]
+            "ocrRegion" => self.receive_ocr_region(&event.data),
             #[cfg(feature = "pro")]
             "indexProgress" => self.index_progress(&event.data),
             #[cfg(feature = "pro")]
@@ -636,6 +640,10 @@ impl Ui {
     }
 
     fn escape(self) {
+        #[cfg(feature = "pro")]
+        if self.cancel_ocr_region() {
+            return;
+        }
         if self.settings.get() {
             self.settings.set(false);
         } else if self.tab_context.with(Option::is_some) {

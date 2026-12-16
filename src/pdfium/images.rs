@@ -6,6 +6,58 @@ const IMAGE: i32 = 3;
 const FORM: i32 = 5;
 const UNREADABLE: &str = "pdf.extract_image";
 
+#[cfg(feature = "pro")]
+impl Document<'_> {
+    // A selectable folio or header does not rule out a scanned body. Walk
+    // forms as well as top-level images, without decoding any bitmap here.
+    pub(crate) fn has_scan(&self, index: usize) -> bool {
+        self.page(index)
+            .is_ok_and(|page| self.has_raster(page.0, 0, &mut 32_768))
+    }
+
+    fn has_raster(&self, parent: Handle, depth: u8, budget: &mut usize) -> bool {
+        let api = self.api;
+        // SAFETY: child objects are borrowed only while the page is open.
+        unsafe {
+            let count = if depth == 0 {
+                (api.FPDFPage_CountObjects)(parent)
+            } else {
+                (api.FPDFFormObj_CountObjects)(parent)
+            };
+            for i in 0..count {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let object = if depth == 0 {
+                    (api.FPDFPage_GetObject)(parent, i)
+                } else {
+                    (api.FPDFFormObj_GetObject)(parent, i as c_ulong)
+                };
+                if object.is_null() {
+                    continue;
+                }
+                match (api.FPDFPageObj_GetType)(object) {
+                    IMAGE => {
+                        let (mut w, mut h) = (0, 0);
+                        if (api.FPDFImageObj_GetImagePixelSize)(object, &mut w, &mut h) != 0
+                            && w.min(h) >= 12
+                            && w.max(h) >= 96
+                        {
+                            return true;
+                        }
+                    }
+                    FORM if depth < 16 && self.has_raster(object, depth + 1, budget) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+}
+
 // Transform a point into the object's local coordinates. Image XObjects
 // occupy a unit square even when rotated, mirrored or skewed by a form.
 fn local_point([a, b, c, d, e, f]: [f32; 6], at: (f64, f64)) -> Option<(f64, f64)> {

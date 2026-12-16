@@ -75,10 +75,7 @@ impl Workspace {
             return;
         };
         let total = if pages.is_empty() { count } else { pages.len() };
-        let id = self.next.with(|n| {
-            *n = n.wrapping_add(1);
-            *n
-        });
+        let id = self.next_id();
         // Built-in summary commands don't contain any document keywords.
         // Sample across the chosen scope while keeping the user's prompt intact.
         let query = if question == t!("pro.prompt.summarize_text")

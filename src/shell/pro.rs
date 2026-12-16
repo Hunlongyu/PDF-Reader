@@ -23,7 +23,7 @@ use super::panel::Tab;
 use automatic::Automatic;
 use config::Config;
 pub(super) use config::{ai_settings, translation_settings};
-pub(super) use ocr::{ocr_panel, ocr_settings};
+pub(super) use ocr::{cache_enabled, ocr_panel, ocr_settings};
 pub(super) use proxy_settings::proxy_settings;
 pub(super) use view::{chat, translation};
 
@@ -91,7 +91,7 @@ pub(super) struct Document {
     languages: Option<(&'static str, &'static str)>,
     translation: Option<(String, String)>,
     recognized: String,
-    recognized_page: Option<usize>,
+    recognized_source: Option<(usize, crate::ocr::Tier)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -327,8 +327,9 @@ pub(super) struct Workspace {
     chat: Job,
     translate: Job,
     recognition: Job,
+    region: Signal<Option<u64>>,
     recognized: Signal<String>,
-    recognized_page: Signal<Option<usize>>,
+    recognized_source: Signal<Option<(usize, crate::ocr::Tier)>>,
     models: ocr::Models,
     pub(super) search_scans: Signal<bool>,
     automatic: Automatic,
@@ -374,8 +375,9 @@ impl Workspace {
             chat: Job::new(),
             translate: Job::new(),
             recognition: Job::new(),
+            region: signal(None),
             recognized: signal(String::new()),
-            recognized_page: signal(None),
+            recognized_source: signal(None),
             models: ocr::Models::new(),
             search_scans: signal(false),
             automatic: Automatic::new(),
@@ -402,9 +404,10 @@ impl Workspace {
 
     pub(super) fn refresh(self, replaced: bool) {
         self.pending_selection.replace(None);
+        self.region.set(None);
         self.recognition.cancel();
         self.recognized.set(String::new());
-        self.recognized_page.set(None);
+        self.recognized_source.set(None);
         if replaced {
             self.clear_session();
             self.revision.replace(None);
@@ -440,7 +443,7 @@ impl Workspace {
             languages: Some((self.from.get_untracked(), self.to.get_untracked())),
             translation: self.translation.get_untracked(),
             recognized: self.recognized.get_untracked(),
-            recognized_page: self.recognized_page.get_untracked(),
+            recognized_source: self.recognized_source.get_untracked(),
         }
     }
 
@@ -448,6 +451,7 @@ impl Workspace {
     // opened (and, if necessary, unlocked) it before restoring any excerpts.
     pub(super) fn switch_to(self, doc: Document) {
         self.pending_selection.replace(None);
+        self.region.set(None);
         self.restoring.set(doc.revision.is_some());
         self.deferred.replace(doc.revision.map(|_| doc));
         self.restore(Document::default());
@@ -477,7 +481,7 @@ impl Workspace {
         self.saved.replace(doc.saved);
         self.recognition.cancel();
         self.recognized.set(doc.recognized);
-        self.recognized_page.set(doc.recognized_page);
+        self.recognized_source.set(doc.recognized_source);
         self.chat.cancel();
         self.automatic.cancel();
         self.translate.cancel();
@@ -496,6 +500,13 @@ impl Workspace {
         self.chat.resume(doc.chat);
         self.translate.resume(doc.translate);
         self.recognition.resume(doc.recognition);
+    }
+
+    fn next_id(self) -> u64 {
+        self.next.with(|n| {
+            *n = n.wrapping_add(1);
+            *n
+        })
     }
 
     fn job(self, tab: Tab) -> Job {
@@ -550,7 +561,7 @@ impl Ui {
                 job.error.set(error);
             } else if tab == Tab::Ocr {
                 p.recognized.set(text.to_owned());
-                p.recognized_page.set(Some(page));
+                p.recognized_source.set(Some((page, p.ocr_tier())));
             } else if tab == Tab::Chat {
                 p.excerpt.set(Some(Excerpt {
                     page,
@@ -729,6 +740,9 @@ impl Ui {
         if tab == Tab::Translate {
             self.pro.automatic.cancel();
         }
+        if tab == Tab::Ocr {
+            self.cancel_ocr_region();
+        }
         self.pro.job(tab).cancel();
     }
 
@@ -749,7 +763,7 @@ impl Ui {
             self.pro.excerpt.set(None);
         } else if tab == Tab::Ocr {
             self.pro.recognized.set(String::new());
-            self.pro.recognized_page.set(None);
+            self.pro.recognized_source.set(None);
         } else {
             self.pro.source.set(String::new());
             self.pro.source_page.set(None);
@@ -760,10 +774,7 @@ impl Ui {
 
     fn request_text(self, tab: Tab, selection: bool, gesture: Option<&Value>) {
         let p = self.pro;
-        let id = p.next.with(|n| {
-            *n = n.wrapping_add(1);
-            *n
-        });
+        let id = p.next_id();
         p.job(tab).reading.set(Some(Reading {
             id,
             selection,

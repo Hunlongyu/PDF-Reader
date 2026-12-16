@@ -337,7 +337,7 @@ struct Search {
     batch: SearchBatch,
     no_text: bool,
     #[cfg(feature = "pro")]
-    image: bool,
+    image: Option<PageMatches>,
     #[cfg(feature = "pro")]
     reported_error: bool,
 }
@@ -438,7 +438,7 @@ struct Session<'a> {
     epoch: u64,
     renders: VecDeque<(Tile, Arc<AtomicBool>, bool)>,
     selection_boxes: Option<usize>,
-    read_range: Option<(ReadRange, String, usize)>,
+    read_range: Option<(ReadRange, String, usize, bool)>,
     #[cfg(feature = "pro")]
     contexts: VecDeque<context::Read>,
     #[cfg(feature = "pro")]
@@ -516,6 +516,10 @@ impl<'a> Session<'a> {
         }
         if !session.watch.still_current() {
             return None;
+        }
+        #[cfg(feature = "pro")]
+        {
+            session.ocr.fingerprint = fingerprint;
         }
         Some((
             session,
@@ -600,6 +604,29 @@ impl<'a> Session<'a> {
     fn enqueue(&mut self, request: Request) {
         match request {
             #[cfg(feature = "pro")]
+            Request::OcrSettings { tier, cache } => {
+                self.ocr.set_persist(cache);
+                if self.ocr.tier != tier {
+                    self.ocr.select(tier);
+                    // The shell cancels pending extraction on a model change.
+                    // Never use a previous layer's indices against the new tier.
+                    self.contexts.clear();
+                    self.enqueue(Request::CancelSelection);
+                    self.selection_boxes = None;
+                    self.retrieval = Default::default();
+                    if self
+                        .previews
+                        .as_ref()
+                        .is_some_and(|r| r.starts.iter().any(|&i| i < 0))
+                    {
+                        self.previews = None;
+                    }
+                    if self.search.as_ref().is_some_and(|s| s.options.ocr) {
+                        self.search = None;
+                    }
+                }
+            }
+            #[cfg(feature = "pro")]
             Request::Retrieve {
                 id,
                 question,
@@ -643,7 +670,7 @@ impl<'a> Session<'a> {
                     batch: SearchBatch::default(),
                     no_text: !invalid,
                     #[cfg(feature = "pro")]
-                    image: false,
+                    image: None,
                     #[cfg(feature = "pro")]
                     reported_error: false,
                 });
@@ -654,7 +681,7 @@ impl<'a> Session<'a> {
             Request::ProText(_) => unreachable!(),
             Request::SelectionBoxes { page } => self.selection_boxes = Some(page),
             Request::ReadRange(range) => {
-                self.read_range = Some((range, String::new(), 0));
+                self.read_range = Some((range, String::new(), 0, true));
                 self.yield_copy = false;
             }
             Request::CancelSelection => {
@@ -716,6 +743,10 @@ impl<'a> Session<'a> {
         if self.watch.changed(now) {
             return reply(Event::SourceChanged);
         }
+        #[cfg(feature = "pro")]
+        if let Some(page) = self.ocr.changed() {
+            return reply(Event::OcrLayerChanged(page));
+        }
         let deadline = self.watch.delay(now);
         let mut idle = tile_timeout.map_or(deadline, |ttl| ttl.min(deadline));
         if self.identify {
@@ -726,6 +757,10 @@ impl<'a> Session<'a> {
             {
                 self.identify = false;
                 self.fingerprint = None;
+                #[cfg(feature = "pro")]
+                {
+                    self.ocr.fingerprint = id;
+                }
                 return reply(Event::Fingerprint(id));
             }
             idle = idle.min(Duration::from_millis(25));
@@ -737,6 +772,17 @@ impl<'a> Session<'a> {
             };
         }
         if let Some((token, page, at, paragraph)) = self.word.take() {
+            #[cfg(feature = "pro")]
+            if let Some(lines) = self.ocr.layer(&self.doc, page) {
+                return reply(Event::Word {
+                    token,
+                    page,
+                    result: self
+                        .doc
+                        .size(page)
+                        .and_then(|size| recognition::layer::text_at(lines, size, at, paragraph)),
+                });
+            }
             return reply(Event::Word {
                 token,
                 page,
@@ -744,10 +790,19 @@ impl<'a> Session<'a> {
             });
         }
         if !(std::mem::take(&mut self.yield_copy) && self.renders.iter().any(|(t, _, _)| !t.thumb))
-            && let Some((mut range, mut text, mut units)) = self.read_range.take()
+            && let Some((mut range, mut text, mut units, _first)) = self.read_range.take()
         {
             // Yield to the request loop between pages, including empty scans.
             let last = range.page == range.last_page;
+            #[cfg(feature = "pro")]
+            let page_text = self.ocr.copy(
+                &self.doc,
+                range.page,
+                range.start,
+                last.then_some(range.end),
+                !_first && !last,
+            );
+            #[cfg(not(feature = "pro"))]
             let page_text = if last {
                 self.doc.copy_range(range.page, range.start, range.end)
             } else {
@@ -773,7 +828,7 @@ impl<'a> Session<'a> {
             if result.is_ok() && !last {
                 range.start = 0;
                 range.page += 1;
-                self.read_range = Some((range, text, units));
+                self.read_range = Some((range, text, units, false));
                 self.yield_copy = true;
                 return Step::Continue;
             }
@@ -784,18 +839,50 @@ impl<'a> Session<'a> {
             });
         }
         if let Some(page) = self.selection_boxes.take() {
+            #[cfg(feature = "pro")]
+            let layer = self.ocr.layer(&self.doc, page);
             return reply(Event::SelectionBoxes {
                 page,
+                #[cfg(feature = "pro")]
+                ocr: layer.is_some(),
+                #[cfg(feature = "pro")]
+                result: layer.map_or_else(
+                    || self.doc.selection_boxes(page),
+                    recognition::layer::selection_boxes,
+                ),
+                #[cfg(not(feature = "pro"))]
                 result: self.doc.selection_boxes(page),
             });
         }
         if let Some(page) = self.end_boxes.take() {
+            #[cfg(feature = "pro")]
+            let layer = self.ocr.layer(&self.doc, page);
             return reply(Event::EndBoxes {
                 page,
+                #[cfg(feature = "pro")]
+                ocr: layer.is_some(),
+                #[cfg(feature = "pro")]
+                result: layer.map_or_else(
+                    || self.doc.selection_boxes(page),
+                    recognition::layer::selection_boxes,
+                ),
+                #[cfg(not(feature = "pro"))]
                 result: self.doc.selection_boxes(page),
             });
         }
         if let Some((token, page, part)) = self.parts.pop_front() {
+            #[cfg(feature = "pro")]
+            if let Some(lines) = self.ocr.layer(&self.doc, page) {
+                return reply(Event::Part {
+                    token,
+                    page,
+                    part,
+                    result: self
+                        .doc
+                        .size(page)
+                        .and_then(|size| recognition::layer::highlight_part(lines, size, part)),
+                });
+            }
             return reply(Event::Part {
                 token,
                 page,
@@ -804,6 +891,17 @@ impl<'a> Session<'a> {
             });
         }
         if let Some((token, page, from, to)) = self.selection.take() {
+            #[cfg(feature = "pro")]
+            if let Some(lines) = self.ocr.layer(&self.doc, page) {
+                return reply(Event::Selection {
+                    token,
+                    page,
+                    result: self
+                        .doc
+                        .size(page)
+                        .and_then(|size| recognition::layer::select(lines, size, from, to)),
+                });
+            }
             return reply(Event::Selection {
                 token,
                 page,
@@ -852,10 +950,11 @@ impl<'a> Session<'a> {
                 return reply(event);
             }
             let waiting = read.waiting_for_image();
-            self.contexts.push_back(read);
             if waiting {
+                self.contexts.push_front(read);
                 return Step::Wait(idle.min(recognition::POLL));
             }
+            self.contexts.push_back(read);
             return Step::Continue;
         }
 
@@ -872,14 +971,23 @@ impl<'a> Session<'a> {
             // Negative keys address OCR text, including hits on a page whose
             // bounded cache entry has since been evicted.
             #[cfg(feature = "pro")]
-            if req.starts.first().is_some_and(|&i| i < 0) {
+            if req.starts.iter().any(|&i| i < 0) {
                 let Some(result) = self.ocr.read(&self.doc, req.page) else {
                     self.previews = Some(req);
                     return Step::Wait(idle.min(recognition::POLL));
                 };
-                let lines = result
-                    .map(|lines| crate::ocr::search::previews(lines, &req.starts))
+                let mut lines = result
+                    .map(|scan| crate::ocr::search::previews(scan.extra(), &req.starts))
                     .unwrap_or_else(|_| vec![Default::default(); req.starts.len()]);
+                let native: Vec<_> = req.starts.iter().copied().filter(|&i| i >= 0).collect();
+                if !native.is_empty()
+                    && let Ok(previews) = self.doc.previews(req.page, &native)
+                {
+                    let targets = lines.iter_mut().zip(&req.starts).filter(|(_, i)| **i >= 0);
+                    for ((slot, _), preview) in targets.zip(previews) {
+                        *slot = preview;
+                    }
+                }
                 return reply(Event::Previews {
                     token: req.token,
                     first: req.first,
@@ -903,7 +1011,11 @@ impl<'a> Session<'a> {
         if let Some(search) = &mut self.search {
             let token = search.token;
             // Check between pages, including empty pages, before SearchDone.
-            if search.batch.ready(now, search.remaining == 0) {
+            #[cfg(feature = "pro")]
+            let flush = search.image.is_some();
+            #[cfg(not(feature = "pro"))]
+            let flush = false;
+            if search.batch.ready(now, search.remaining == 0 || flush) {
                 return reply(Event::Found {
                     token,
                     pages: search.batch.take(now),
@@ -923,12 +1035,12 @@ impl<'a> Session<'a> {
                 #[cfg(not(feature = "pro"))]
                 let result = self.doc.find(page, &search.query, search.options);
                 #[cfg(feature = "pro")]
-                let result = if search.image {
+                let result: Result<PageMatches, PdfError> = if search.image.is_some() {
                     self.ocr.select(search.options.tier);
                     let Some(result) = self.ocr.read(&self.doc, page) else {
                         return Step::Wait(idle.min(recognition::POLL));
                     };
-                    search.image = false;
+                    let native = search.image.take().unwrap();
                     if let Err(error) = &result {
                         if matches!(
                             error.key(),
@@ -940,18 +1052,32 @@ impl<'a> Session<'a> {
                             search.reported_error = true;
                             search.next = (page + 1) % count;
                             search.remaining -= 1;
+                            search.no_text = false;
+                            if !native.groups.is_empty() {
+                                // The previous batch is flushed before starting OCR.
+                                let _ = search.batch.push(page, native, now);
+                            }
                             return reply(Event::OcrError {
                                 token,
                                 error: error.clone(),
                             });
                         }
                     }
-                    result
-                        .map(|lines| crate::ocr::search::find(lines, &search.query, search.options))
+                    Ok(match result {
+                        Ok(scan) => recognition::mixed::combine(
+                            native,
+                            crate::ocr::search::find(scan.extra(), &search.query, search.options),
+                        ),
+                        Err(_) => native,
+                    })
                 } else {
                     let result = self.doc.find(page, &search.query, search.options);
-                    if search.options.ocr && result.as_ref().is_ok_and(|m| !m.has_text) {
-                        search.image = true;
+                    if search.options.ocr
+                        && result
+                            .as_ref()
+                            .is_ok_and(|m| !m.has_text || self.doc.has_scan(page))
+                    {
+                        search.image = result.ok();
                         if self.ocr.cached(page) {
                             return Step::Continue;
                         }
@@ -1568,7 +1694,10 @@ mod tests {
         let queued = render(visible, false);
         send(Request::SelectionBoxes { page: 4 });
         send(Request::SelectionBoxes { page: 0 });
-        let Event::SelectionBoxes { page: 0, result } = next(1) else {
+        let Event::SelectionBoxes {
+            page: 0, result, ..
+        } = next(1)
+        else {
             panic!("expected character boxes for the latest page")
         };
         let chars = result.unwrap().expect("sample fits the selection cache");

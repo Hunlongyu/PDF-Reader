@@ -96,6 +96,10 @@ fn files(tier: Tier) -> &'static [Asset; 3] {
     }
 }
 
+pub(super) fn fingerprints(tier: Tier) -> [&'static str; 3] {
+    files(tier).each_ref().map(|asset| asset.sha256)
+}
+
 pub(crate) fn size_mb(tier: Tier) -> String {
     let bytes: usize = files(tier).iter().map(|file| file.size).sum();
     format!("{:.2} MB", bytes as f64 / 1_000_000.)

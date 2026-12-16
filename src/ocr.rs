@@ -1,5 +1,6 @@
 //! Offline recognition. Only the installer can access the network; the renderer
 //! accepts pixels and loads pinned, verified model data from the active profile.
+pub(crate) mod cache;
 pub(crate) mod models;
 pub(crate) mod search;
 
@@ -44,10 +45,41 @@ impl Tier {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Line {
     pub text: String,
     pub rect: Rect,
     pub chars: Vec<Rect>,
+}
+
+impl Line {
+    // CTC timing can leave the start of the first glyph outside every
+    // character box. Fit the row to its detected edges while retaining the
+    // relative widths of the glyphs and spaces. Leave rotated runs alone.
+    fn align_edges(&mut self) {
+        let (x, y, width, height) = self.rect;
+        let Some(&(left, _, _, _)) = self.chars.first() else {
+            return;
+        };
+        let &(u, _, w, _) = self.chars.last().unwrap();
+        let span = u + w - left;
+        if span < width * 0.5
+            || span > width * 1.01
+            || self.chars.len() != self.text.chars().count()
+            || self.chars.iter().any(|&(_, top, a, b)| {
+                a <= 0. || b <= 0. || (top + b * 0.5 - y - height * 0.5).abs() > height * 0.25
+            })
+            || self.chars.windows(2).any(|pair| pair[0].0 > pair[1].0)
+        {
+            return;
+        }
+        let project = |v: f32| x + ((v - left) / span).clamp(0., 1.) * width;
+        for r in &mut self.chars {
+            let end = project(r.0 + r.2);
+            r.0 = project(r.0);
+            r.2 = end - r.0;
+        }
+    }
 }
 
 pub(crate) struct Bitmap {
@@ -111,12 +143,36 @@ impl Engine {
             if bytes > 256 * 1024 {
                 return Err("pdf.selection_limit".into());
             }
-            lines.push(Line {
+            let mut row = Line {
                 text: line.text,
                 rect,
                 chars: line.chars.into_iter().map(|c| bounds(c.pts)).collect(),
-            });
+            };
+            row.align_edges();
+            lines.push(row);
         }
         Ok(lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inset_first_glyph_uses_the_entire_detected_row() {
+        let mut line = Line {
+            text: "溪谷".into(),
+            rect: (0.1, 0.2, 0.1, 0.05),
+            chars: vec![(0.12, 0.2, 0.04, 0.05), (0.16, 0.2, 0.04, 0.05)],
+        };
+        line.align_edges();
+        assert_eq!(line.chars[0].0, 0.1);
+        assert!((line.chars[1].0 - 0.15).abs() < 1e-6);
+        assert!((line.chars[1].0 + line.chars[1].2 - 0.2).abs() < 1e-6);
+        line.chars.reverse();
+        let original = line.chars.clone();
+        line.align_edges();
+        assert_eq!(line.chars, original);
     }
 }

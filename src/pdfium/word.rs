@@ -87,6 +87,26 @@ fn paragraph_range(
     Some(lines[first].range.start..lines[last].range.end)
 }
 
+// The recognizer returns normalized, top-down page coordinates. Use the same
+// paragraph rules as native text after converting distances to PDF points.
+#[cfg(feature = "pro")]
+pub(crate) fn paragraph_from_boxes(
+    text: &str,
+    target: usize,
+    boxes: &[Rect],
+    size: Point,
+) -> Option<Range<usize>> {
+    paragraph_range(text, target, |i| {
+        let &(x, y, w, h) = boxes.get(i)?;
+        Some(FsRectF {
+            left: x * size.0,
+            right: (x + w) * size.0,
+            top: (1. - y) * size.1,
+            bottom: (1. - y - h) * size.1,
+        })
+    })
+}
+
 impl Document<'_> {
     /// Double and triple clicks share hit testing, permissions, and the same
     /// character range for highlighting, copying, and web search.

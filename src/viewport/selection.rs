@@ -6,6 +6,11 @@ use crate::protocol::{Part, PdfError};
 #[cfg(feature = "pro")]
 mod context;
 
+// PDFium indices are non-negative i32s. Preserve the source of each endpoint
+// through the renderer's JSON requests, even if the page is evicted on a drag.
+#[cfg(feature = "pro")]
+pub(crate) const OCR_INDEX: usize = 1 << 31;
+
 #[derive(Clone, Copy)]
 struct Run {
     first: usize,
@@ -72,22 +77,34 @@ fn runs(boxes: &[Rect], size: Point) -> Vec<Run> {
     rows
 }
 
-struct TextMap {
+pub(crate) struct TextMap {
     size: Point,
     boxes: Vec<Rect>,
     rows: Vec<Run>,
+    #[cfg(feature = "pro")]
+    ocr: bool,
 }
 
 impl TextMap {
-    fn new(boxes: Vec<Rect>, size: Point) -> Self {
+    pub(crate) fn new(boxes: Vec<Rect>, size: Point) -> Self {
         Self {
             rows: runs(&boxes, size),
             boxes,
             size,
+            #[cfg(feature = "pro")]
+            ocr: false,
         }
     }
 
-    fn hit(&self, at: Point, anchor: bool) -> Option<usize> {
+    fn range_index(&self, hit: usize) -> usize {
+        #[cfg(feature = "pro")]
+        if self.ocr {
+            return OCR_INDEX | hit;
+        }
+        hit
+    }
+
+    pub(crate) fn hit(&self, at: Point, anchor: bool) -> Option<usize> {
         let distance = |(x, y, w, h): Rect| {
             let dx = ((x - at.0).max(at.0 - x - w)).max(0.) * self.size.0;
             let dy = ((y - at.1).max(at.1 - y - h)).max(0.) * self.size.1;
@@ -138,7 +155,7 @@ impl TextMap {
         hit
     }
 
-    fn highlight(&self, start: usize, end: usize, out: &mut Vec<Rect>) {
+    pub(crate) fn highlight(&self, start: usize, end: usize, out: &mut Vec<Rect>) {
         out.clear();
         let first = self.rows.partition_point(|row| row.last < start);
         for row in &self.rows[first..] {
@@ -200,13 +217,14 @@ impl Edge {
             Geometry::Ready(map) => {
                 // A scan has no glyphs. A drag ending there still includes
                 // text on preceding pages. It cannot start there.
-                let index = map
+                let hit = map
                     .hit(at, anchor)
                     .or_else(|| (!anchor && map.boxes.is_empty()).then_some(0));
+                let index = hit.map(|i| map.range_index(i));
                 if index != self.index {
                     self.index = index;
                     self.rects.clear();
-                    if let Some(hit) = index {
+                    if let Some(hit) = hit {
                         let (start, end) = if first { (hit, usize::MAX) } else { (0, hit) };
                         map.highlight(start, end, &mut self.rects);
                     }
@@ -393,17 +411,42 @@ impl Selection {
         Some(Request::SelectionBoxes { page })
     }
 
+    #[cfg(feature = "pro")]
+    pub(super) fn forget_idle_map(&mut self) {
+        if !self.started()
+            && !self.word_pending
+            && self.word.is_none()
+            && matches!(self.geometry, Geometry::Ready(_))
+        {
+            self.geometry = Geometry::Empty;
+        }
+    }
+
+    #[cfg(feature = "pro")]
+    fn invalidate_layer(&mut self, page: Option<usize>) -> bool {
+        let page = page.unwrap_or(self.page);
+        if page == self.page {
+            // Also forget an empty map cached before recognition completed.
+            self.geometry = Geometry::Empty;
+            return true;
+        }
+        self.span.as_ref().is_some_and(|span| {
+            (self.page.min(span.page)..=self.page.max(span.page)).contains(&page)
+        })
+    }
+
     fn update(&mut self) -> Option<Request> {
         let (from, to) = self.points?;
         match &mut self.geometry {
             Geometry::Ready(map) => {
-                let range = map
+                let hits = map
                     .hit(from, true)
                     .zip(map.hit(to, false))
                     .map(|(a, b)| (a.min(b), a.max(b)));
+                let range = hits.map(|(a, b)| (map.range_index(a), map.range_index(b)));
                 if range != self.range {
                     self.range = range;
-                    if let Some((start, end)) = range {
+                    if let Some((start, end)) = hits {
                         map.highlight(start, end, &mut self.rects);
                     } else {
                         self.rects.clear();
@@ -426,6 +469,19 @@ impl Selection {
 }
 
 impl Reader {
+    #[cfg(feature = "pro")]
+    pub(super) fn ocr_layer_changed(&mut self, page: Option<usize>) {
+        let s = &mut self.selection;
+        if s.invalidate_layer(page)
+            && (s.started()
+                || s.word_pending
+                || s.word.is_some()
+                || matches!(self.drag, Drag::Select { .. }))
+        {
+            self.clear_selection();
+        }
+    }
+
     pub(super) fn clear_selection(&mut self) {
         #[cfg(feature = "pro")]
         self.clear_passage();
@@ -497,7 +553,12 @@ impl Reader {
         }
     }
 
-    pub(super) fn end_boxes(&mut self, page: usize, boxes: Result<Option<Vec<Rect>>, PdfError>) {
+    pub(super) fn end_boxes(
+        &mut self,
+        page: usize,
+        boxes: Result<Option<Vec<Rect>>, PdfError>,
+        #[cfg(feature = "pro")] ocr: bool,
+    ) {
         let Some(span) = &mut self.selection.span else {
             return;
         };
@@ -505,7 +566,12 @@ impl Reader {
             return;
         }
         let Some(l) = &self.layout else { return };
-        span.geometry = geometry(boxes, l.document_size(page));
+        span.geometry = geometry(
+            boxes,
+            l.document_size(page),
+            #[cfg(feature = "pro")]
+            ocr,
+        );
         self.update_span();
     }
 
@@ -587,13 +653,19 @@ impl Reader {
         &mut self,
         page: usize,
         boxes: Result<Option<Vec<Rect>>, PdfError>,
+        #[cfg(feature = "pro")] ocr: bool,
     ) {
         let s = &mut self.selection;
         if s.page != page || !matches!(s.geometry, Geometry::Loading) {
             return;
         }
         let Some(layout) = &self.layout else { return };
-        s.geometry = geometry(boxes, layout.document_size(page));
+        s.geometry = geometry(
+            boxes,
+            layout.document_size(page),
+            #[cfg(feature = "pro")]
+            ocr,
+        );
         if s.span.is_some() {
             return self.update_span();
         }
@@ -693,13 +765,22 @@ impl Reader {
     }
 }
 
-fn geometry(boxes: Result<Option<Vec<Rect>>, PdfError>, size: Point) -> Geometry {
+fn geometry(
+    boxes: Result<Option<Vec<Rect>>, PdfError>,
+    size: Point,
+    #[cfg(feature = "pro")] ocr: bool,
+) -> Geometry {
     match boxes {
         Ok(None) => Geometry::Large {
             sent: None,
             text: String::new(),
         },
-        Ok(Some(boxes)) => Geometry::Ready(TextMap::new(boxes, size)),
+        Ok(Some(boxes)) => {
+            let map = TextMap::new(boxes, size);
+            #[cfg(feature = "pro")]
+            let map = TextMap { ocr, ..map };
+            Geometry::Ready(map)
+        }
         Err(_) => Geometry::Empty,
     }
 }
@@ -707,6 +788,29 @@ fn geometry(boxes: Result<Option<Vec<Rect>>, PdfError>, size: Point) -> Geometry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "pro")]
+    #[test]
+    fn new_layers_invalidate_empty_maps_and_only_affected_selections() {
+        let mut s = Selection {
+            page: 7,
+            geometry: geometry(Ok(Some(vec![])), (600., 800.), false),
+            ..Default::default()
+        };
+        assert!(!s.invalidate_layer(Some(8)));
+        assert!(s.prepare(7).is_none());
+        assert!(s.invalidate_layer(Some(7)));
+        assert!(matches!(
+            s.prepare(7),
+            Some(Request::SelectionBoxes { page: 7 })
+        ));
+        s.span = Some(Span::new(3));
+        assert!(!s.invalidate_layer(Some(2)));
+        assert!(s.invalidate_layer(Some(3)));
+        assert!(s.invalidate_layer(Some(5)));
+        assert!(s.invalidate_layer(None));
+        assert!(matches!(s.geometry, Geometry::Empty));
+    }
 
     #[test]
     fn forward_and_reverse_spans_copy_in_document_order_and_skip_empty_scan_endpoints() {
