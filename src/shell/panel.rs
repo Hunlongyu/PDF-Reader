@@ -314,6 +314,8 @@ impl Ui {
 
     pub(super) fn toggle_tools(self) {
         if self.state.with(|s| s.panel_width > 0) {
+            #[cfg(feature = "pro")]
+            self.keep_split_reading();
             self.viewport.command("showResults", json!(false));
         } else {
             #[cfg(feature = "pro")]
@@ -375,15 +377,17 @@ fn body_document(tabs: Tabs) -> Memo<Option<PathBuf>> {
     computed(move || tabs.with(|(paths, i)| paths.get(*i).cloned().flatten()))
 }
 
-pub(super) fn panel(ui: Ui) -> View {
+pub(super) fn layers(ui: Ui) -> impl IntoIterator<Item = View> {
     // Collapsing the strip must not remove the editors owned by open books.
     let panel = view().absolute().top(px(0.)).right(px(0.)).child(when(
         move || ui.state.with(|s| s.panel_width > 0),
         move || strip_and_body(ui),
     ));
     #[cfg(feature = "pro")]
-    let panel = panel.child(retained::layers(ui));
-    panel
+    let layers = [ui.parallel_reader(), panel.child(retained::layers(ui))];
+    #[cfg(not(feature = "pro"))]
+    let layers = [panel];
+    layers
 }
 
 fn strip_and_body(ui: Ui) -> View {

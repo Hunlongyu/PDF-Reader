@@ -1,5 +1,7 @@
 use super::*;
-use crate::protocol::{FindOptions, OcrMode, PreviewRequest, ProTextRange};
+use crate::protocol::{
+    FindOptions, OcrMode, ParallelResult, ParallelTarget, PreviewRequest, ProTextRange,
+};
 
 #[test]
 fn cache_remembers_empty_scans_and_evicts_the_oldest_page_first() {
@@ -124,12 +126,138 @@ fn extract(session: &mut Session<'_>, page: usize, end: Option<usize>, ocr: OcrM
     result.unwrap()
 }
 
+// Keep all cases requiring the downloaded Tiny model in the opt-in OCR
+// fixture test. Release builds run other ignored tests without model assets.
+fn check_translation_pages(engine: &OnceCell<Engine>, root: &std::path::Path) {
+    use crate::protocol::TranslationSource;
+    let path = root.join("samples/ocr-scan.pdf");
+    let (mut session, _) = Session::open(engine, 1, path, None, 0, false).unwrap();
+    session.ocr.dir = None;
+    session.wait_until = None;
+    let pull = |id, page, tier| Request::TranslationPage {
+        id,
+        page,
+        tier,
+        passages: false,
+    };
+    let reply = |s: &mut Session<'_>, expected| {
+        let Event::TranslationPage { id, page, result } = next(s) else {
+            panic!("missing translation page")
+        };
+        assert_eq!((id, page), expected);
+        result.map(|(source, partial)| {
+            let TranslationSource::Text(text) = source else {
+                panic!("expected text")
+            };
+            (text, partial)
+        })
+    };
+    let located = |s: &mut Session<'_>, id, page, tier| {
+        s.enqueue(Request::TranslationPage {
+            id,
+            page,
+            tier,
+            passages: true,
+        });
+        let Event::TranslationPage {
+            id: actual,
+            page: target,
+            result,
+        } = next(s)
+        else {
+            panic!("missing passages")
+        };
+        assert_eq!((actual, target), (id, page));
+        result.map(|(source, partial)| {
+            let TranslationSource::Passages(rows) = source else {
+                panic!("expected passages")
+            };
+            assert!(rows.iter().all(|p| p.page == page && !p.rects.is_empty()));
+            (rows, partial)
+        })
+    };
+    session.enqueue(pull(1, 0, None));
+    assert_eq!(reply(&mut session, (1, 0)).unwrap(), (String::new(), true));
+    session.enqueue(pull(2, 1, None));
+    assert_eq!(reply(&mut session, (2, 1)).unwrap(), ("42".into(), true));
+    assert_eq!(located(&mut session, 10, 0, None).unwrap(), (vec![], true));
+    let (folio, partial) = located(&mut session, 11, 1, None).unwrap();
+    assert!(partial && folio.len() == 1 && folio[0].text == "42");
+    assert_eq!(
+        located(&mut session, 12, 1, Some(Tier::Tiny)).unwrap(),
+        (folio, true)
+    );
+    assert!(session.ocr.worker.is_none());
+    session.enqueue(pull(3, 1, Some(Tier::Tiny)));
+    assert_eq!(reply(&mut session, (3, 1)).unwrap(), ("42".into(), true));
+    session.enqueue(pull(4, 0, Some(Tier::Tiny)));
+    assert_eq!(
+        reply(&mut session, (4, 0)).unwrap_err().key(),
+        "pro.ocr.missing"
+    );
+
+    session.ocr.dir = Some(root.join("ocr-sample"));
+    session.enqueue(Request::TranslationPage {
+        id: 5,
+        page: 0,
+        tier: Some(Tier::Tiny),
+        passages: true,
+    });
+    assert!(matches!(session.step(), Step::Wait(_)));
+    assert_eq!(session.ocr.pending, Some((0, None)));
+    session.enqueue(Request::CancelTranslationPage(5));
+    assert!(session.translation.is_none());
+    session.enqueue(pull(6, 1, Some(Tier::Tiny)));
+    session.enqueue(Request::CancelTranslationPage(5));
+    let (text, partial) = reply(&mut session, (6, 1)).unwrap();
+    assert!(!partial);
+    assert!(text.contains("山脊观察") && !text.contains("溪谷观察"));
+    assert_eq!(text.matches("42").count(), 1);
+    // Exercise pending OCR on a fresh scan as well as a cached mixed page.
+    let mixed = session.ocr.cache.entries.remove(&1).unwrap();
+    session.ocr.cache = Cache::default();
+    session.ocr.cache.insert(1, mixed, false);
+    for page in 0..2 {
+        let (rows, partial) =
+            located(&mut session, 13 + page as u64, page, Some(Tier::Tiny)).unwrap();
+        assert!(!partial);
+        assert!(rows.iter().any(|p| p.text.contains("本地识别")));
+        let text = rows.iter().map(|p| p.text.as_str()).collect::<String>();
+        assert_eq!(text.matches("42").count(), page);
+        let first = session.ocr.cache.entries[&page].layer().unwrap()[0].rect;
+        assert_eq!(rows[0].rects[0], first);
+    }
+    session.enqueue(pull(7, 2, Some(Tier::Tiny)));
+    let native = session.doc.copy_page_range(2, 0, None).unwrap();
+    assert_eq!(reply(&mut session, (7, 2)).unwrap(), (native, false));
+    session.enqueue(pull(8, 3, None));
+    assert_eq!(
+        reply(&mut session, (8, 3)).unwrap_err().key(),
+        "pdf.page_index"
+    );
+    drop(session);
+
+    let denied_path = root.join("samples/ocr-scan-restricted.pdf");
+    let (mut denied, _) = Session::open(engine, 2, denied_path, None, 0, false).unwrap();
+    denied.ocr.dir = Some(root.join("ocr-sample"));
+    denied.enqueue(pull(9, 0, Some(Tier::Tiny)));
+    assert_eq!(reply(&mut denied, (9, 0)).unwrap_err().key(), "pdf.no_copy");
+    for tier in [None, Some(Tier::Tiny)] {
+        assert_eq!(
+            located(&mut denied, 15, 0, tier).unwrap_err().key(),
+            "pdf.no_copy"
+        );
+    }
+    assert!(denied.ocr.worker.is_none());
+}
+
 #[test]
 #[ignore = "Local PDFium, scripts/make-ocr-sample.py and PP-OCR models in target/ocr-sample/tiny"]
 fn mixed_document_ocr_search_previews_and_translation_source() {
     let _lock = crate::pdfium::ENGINE_TEST.lock().unwrap();
     let engine = OnceCell::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    check_translation_pages(&engine, &root);
     let path = root.join("samples/ocr-scan.pdf");
     let (mut session, _) = Session::open(&engine, 1, path.clone(), None, 0, false).unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -316,6 +444,15 @@ fn mixed_document_ocr_search_previews_and_translation_source() {
     denied.ocr.dir = Some(profile.path().to_owned());
     denied.ocr.fingerprint = Some(id);
     denied.ocr.persist = true;
+    let range = ParallelTarget::Selection {
+        start: crate::viewport::OCR_INDEX,
+        end: crate::viewport::OCR_INDEX + 4,
+    };
+    assert!(matches!(denied.parallel_lookup(0, range), ParallelResult::Text(s) if s.is_empty()));
+    assert!(matches!(
+        denied.parallel_lookup(0, ParallelTarget::Phrase("ATLAS".into())),
+        ParallelResult::Hits(h) if h.rects.is_empty()
+    ));
     assert!(denied.ocr.layer(&denied.doc, 0).is_none());
     assert!(matches!(denied.ocr.read(&denied.doc, 0), Some(Err(e)) if e.key() == "pdf.no_copy"));
     assert!(
@@ -366,6 +503,14 @@ fn check_selection(session: &mut Session<'_>, page: usize) {
     assert!(!marks.is_empty());
     let start = OCR_INDEX | pos;
     let end = start + 4;
+    let lookup = |ticket, target| Request::ParallelLookup {
+        ticket,
+        page,
+        target,
+    };
+    session.enqueue(lookup(1, Some(ParallelTarget::Phrase("STALE".into()))));
+    session.enqueue(lookup(2, Some(ParallelTarget::Selection { start, end })));
+    session.enqueue(lookup(1, None));
     session.enqueue(Request::ReadRange(ReadRange {
         token: 2,
         page,
@@ -381,6 +526,24 @@ fn check_selection(session: &mut Session<'_>, page: usize) {
         panic!()
     };
     assert_eq!(copied, word);
+    assert!(matches!(
+        next(session),
+        Event::ParallelLookup { ticket:2, result:ParallelResult::Text(text), .. } if text == copied
+    ));
+    session.enqueue(lookup(3, Some(ParallelTarget::Phrase(copied))));
+    let Event::ParallelLookup {
+        ticket: 3,
+        result: ParallelResult::Hits(hits),
+        ..
+    } = next(session)
+    else {
+        panic!("missing local phrase hit")
+    };
+    assert_eq!(hits.groups.len(), 1);
+    assert!(crate::paint::contains(
+        hits.rects[0],
+        (x + w * 0.5, y + h * 0.5)
+    ));
     session.contexts.push_back(context::Read::new(ProTextRange {
         id: 81,
         page,

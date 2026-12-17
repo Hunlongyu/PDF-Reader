@@ -18,6 +18,12 @@ fn error_text(locale: Locale, error: &PdfError) -> Cow<'static, str> {
         .into()
 }
 
+fn paper(c: &Canvas, (x, y, w, h): Rect) {
+    c.tint((x - 1., y, w + 2., h + 3.), 0x0c1426, 0.07);
+    c.tint((x - 2., y + 2., w + 4., h + 2.), 0x0c1426, 0.04);
+    c.fill((x, y, w, h), 0xffffff);
+}
+
 impl Reader {
     fn tone(&self, light: u32, dark: u32) -> u32 {
         if self.dark { dark } else { light }
@@ -25,7 +31,7 @@ impl Reader {
     pub(super) fn open_button(&self) -> Rect {
         let columns = self.columns();
         (
-            (columns.left + columns.end()) * 0.5 - 78.,
+            (columns.left + columns.document_end()) * 0.5 - 78.,
             self.size.1 * 0.48 + 20.,
             156.,
             42.,
@@ -78,7 +84,8 @@ impl Reader {
         }
         let area = self.area();
         c.fill((0., 0., w, h), self.tone(0xe9ecf1, 0x17191e));
-        let Some(l) = self.layout.as_mut() else {
+        self.resize_document(area);
+        let Some(l) = self.layout.as_ref() else {
             if rail > 0. {
                 self.draw_rail(c, &mut Vec::new(), 0);
             }
@@ -90,7 +97,6 @@ impl Reader {
             }
             return;
         };
-        l.resize(area);
         let mut needed = l.tiles(c.dpi);
         let current = l.current();
         let mut drawn = 0;
@@ -101,9 +107,7 @@ impl Reader {
             let (mut x, y, w, h) = l.rect(t.page);
             x += rail;
             let bounds = (x, y, w, h);
-            c.tint((x - 1., y, w + 2., h + 3.), 0x0c1426, 0.07);
-            c.tint((x - 2., y + 2., w + 4., h + 2.), 0x0c1426, 0.04);
-            c.fill(bounds, 0xffffff);
+            paper(c, bounds);
             if group.iter().any(|tile| !self.cache.has(tile)) {
                 previews &=
                     self.cache
@@ -173,6 +177,10 @@ impl Reader {
                     highlight(r, 0xff8200);
                 }
             }
+            #[cfg(feature = "pro")]
+            for &r in self.parallel_marks(t.page) {
+                c.tint(map(r), 0x4285fa, 0.34);
+            }
             for &r in self.selection.highlights(t.page) {
                 c.tint(map(r), 0x4285fa, 0.34)
             }
@@ -195,6 +203,15 @@ impl Reader {
             }
         }
         c.end_clip();
+        #[cfg(feature = "pro")]
+        if self.parallel_split {
+            let origin = self.columns().document_end();
+            c.clip((origin, 0., area.0, area.1));
+            for &(_, (x, y, w, h)) in self.parallel_frames.collect(l, &needed) {
+                paper(c, (origin + x, y, w, h));
+            }
+            c.end_clip();
+        }
         let next = needed.last().map(|t| t.page + 1);
         if rail > 0. {
             self.draw_rail(c, &mut needed, current)
@@ -364,7 +381,7 @@ impl Reader {
     }
     fn document_status(&self, c: &mut Canvas) {
         let columns = self.columns();
-        let (x, w, h) = (columns.left, columns.end() - columns.left, self.size.1);
+        let (x, w, h) = (columns.left, columns.document_width(), self.size.1);
         let center = h * 0.48;
         let (title, message) = match &self.open_error {
             Some(error) => ("reader.failed", error_text(self.locale, error)),

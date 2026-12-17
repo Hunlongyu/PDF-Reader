@@ -25,6 +25,10 @@ fn available(tier: Tier) -> bool {
 }
 
 impl Workspace {
+    pub(super) fn observed_tier(self) -> Option<Tier> {
+        self.models.installed.get().then(|| self.models.tier.get())
+    }
+
     pub(super) fn installed_tier(self) -> Option<Tier> {
         self.models
             .installed
@@ -102,6 +106,7 @@ impl Models {
         }
         let p = ui.pro;
         p.recognition.cancel();
+        p.book.reset();
         if p.chat.progress.get_untracked().is_some() {
             p.chat.cancel();
         }

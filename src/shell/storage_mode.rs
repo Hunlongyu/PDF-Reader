@@ -76,6 +76,13 @@ pub(crate) fn ocr_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("ocr").join("ppocr-v6"))
 }
 
+#[cfg(feature = "pro")]
+pub(super) fn translation_dir() -> Option<PathBuf> {
+    active_dir()
+        .or_else(system_dir)
+        .map(|dir| dir.join("translations"))
+}
+
 pub(super) fn instance_id(dir: Option<&Path>) -> String {
     let Some(dir) = dir else { return APP_ID.into() };
     // Keep a portable launch out of another copy's single-instance queue.

@@ -442,6 +442,10 @@ struct Session<'a> {
     #[cfg(feature = "pro")]
     contexts: VecDeque<context::Read>,
     #[cfg(feature = "pro")]
+    translation: Option<context::TranslationPage>,
+    #[cfg(feature = "pro")]
+    parallel: Option<(u64, usize, crate::protocol::ParallelTarget)>,
+    #[cfg(feature = "pro")]
     ocr: recognition::Pages,
     #[cfg(feature = "pro")]
     retrieval: retrieval::Retrieval,
@@ -569,6 +573,10 @@ impl<'a> Session<'a> {
             #[cfg(feature = "pro")]
             contexts: VecDeque::new(),
             #[cfg(feature = "pro")]
+            translation: None,
+            #[cfg(feature = "pro")]
+            parallel: None,
+            #[cfg(feature = "pro")]
             ocr: recognition::Pages::new(),
             #[cfg(feature = "pro")]
             retrieval: retrieval::Retrieval::default(),
@@ -611,6 +619,8 @@ impl<'a> Session<'a> {
                     // The shell cancels pending extraction on a model change.
                     // Never use a previous layer's indices against the new tier.
                     self.contexts.clear();
+                    self.translation = None;
+                    self.parallel = None;
                     self.enqueue(Request::CancelSelection);
                     self.selection_boxes = None;
                     self.retrieval = Default::default();
@@ -635,6 +645,33 @@ impl<'a> Session<'a> {
             } => self.retrieval.start(id, question, tier, pages),
             #[cfg(feature = "pro")]
             Request::CancelRetrieve(id) => self.retrieval.cancel(id),
+            #[cfg(feature = "pro")]
+            Request::TranslationPage {
+                id,
+                page,
+                tier,
+                passages,
+            } => {
+                self.translation = Some(context::TranslationPage::new(id, page, tier, passages));
+            }
+            #[cfg(feature = "pro")]
+            Request::CancelTranslationPage(id) => {
+                if self.translation.as_ref().is_some_and(|task| task.id == id) {
+                    self.translation = None;
+                }
+            }
+            #[cfg(feature = "pro")]
+            Request::ParallelLookup {
+                ticket,
+                page,
+                target,
+            } => {
+                if let Some(target) = target {
+                    self.parallel = Some((ticket, page, target));
+                } else if self.parallel.as_ref().is_some_and(|p| p.0 == ticket) {
+                    self.parallel = None;
+                }
+            }
             Request::Identify => {
                 self.identify = true;
                 if self.fingerprint.is_none() {
@@ -730,6 +767,42 @@ impl<'a> Session<'a> {
             | Request::Refresh { .. }
             | Request::Resume { .. }
             | Request::Close => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "pro")]
+    fn parallel_lookup(
+        &mut self,
+        page: usize,
+        target: crate::protocol::ParallelTarget,
+    ) -> crate::protocol::ParallelResult {
+        use crate::protocol::{MAX_PRO_TEXT_CHARS, ParallelResult, ParallelTarget};
+        match target {
+            ParallelTarget::Selection { start, end } => {
+                let text = self
+                    .ocr
+                    .copy(&self.doc, page, start, Some(end), false)
+                    .ok()
+                    .filter(|s| s.chars().nth(MAX_PRO_TEXT_CHARS).is_none())
+                    .unwrap_or_default();
+                ParallelResult::Text(text)
+            }
+            ParallelTarget::Phrase(phrase) => {
+                // Use the same layer as selection. A mixed layer already
+                // contains the native rows, so each match is counted once.
+                let options = crate::protocol::FindOptions {
+                    match_case: true,
+                    ..Default::default()
+                };
+                let hits = if self.doc.check_copy_permission().is_err() {
+                    PageMatches::default()
+                } else if let Some(lines) = self.ocr.layer(&self.doc, page) {
+                    crate::ocr::search::find(lines, &phrase, options)
+                } else {
+                    self.doc.find(page, &phrase, options).unwrap_or_default()
+                };
+                ParallelResult::Hits(hits)
+            }
         }
     }
 
@@ -908,6 +981,14 @@ impl<'a> Session<'a> {
                 result: self.doc.select(page, from, to),
             });
         }
+        #[cfg(feature = "pro")]
+        if let Some((ticket, page, target)) = self.parallel.take() {
+            return reply(Event::ParallelLookup {
+                ticket,
+                page,
+                result: self.parallel_lookup(page, target),
+            });
+        }
         if !self.renders.is_empty() {
             let index = self
                 .renders
@@ -956,6 +1037,17 @@ impl<'a> Session<'a> {
             }
             self.contexts.push_back(read);
             return Step::Continue;
+        }
+
+        // Translation has its own slot so pausing a batch never cancels a
+        // user's selection, chat quotation or manual OCR task.
+        #[cfg(feature = "pro")]
+        if let Some(task) = &mut self.translation {
+            if let Some(event) = task.step(&self.doc, &mut self.ocr) {
+                self.translation = None;
+                return reply(event);
+            }
+            return Step::Wait(idle.min(recognition::POLL));
         }
 
         // Never delay the first bitmap or user interactions for URL detection.
@@ -1736,6 +1828,25 @@ mod tests {
             assert_eq!(result.unwrap(), expected);
         }
         expect_image(visible, &queued);
+        #[cfg(feature = "pro")]
+        {
+            use crate::protocol::{ParallelResult, ParallelTarget};
+            let lookup = |ticket, target| {
+                send(Request::ParallelLookup {
+                    ticket,
+                    page: 0,
+                    target: Some(target),
+                })
+            };
+            lookup(5, ParallelTarget::Selection { start, end: start });
+            assert!(matches!(next(1), Event::ParallelLookup {
+                ticket: 5, page: 0, result: ParallelResult::Text(text)
+            } if text == "等"));
+            lookup(6, ParallelTarget::Phrase("等高线".into()));
+            assert!(matches!(next(1), Event::ParallelLookup {
+                ticket: 6, page: 0, result: ParallelResult::Hits(hits)
+            } if hits.rects.contains(&(x, y, w, h))));
+        }
         send(Request::ReadRange(ReadRange {
             token: 22,
             action: SelectionAction::Copy,

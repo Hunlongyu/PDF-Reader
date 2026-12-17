@@ -2,6 +2,8 @@
 //! objects. All document and text handles live on the worker thread.
 mod document_panel;
 mod draw;
+#[cfg(feature = "pro")]
+mod frames;
 mod image_copy;
 mod input;
 #[cfg(target_os = "linux")]
@@ -12,6 +14,8 @@ mod marks;
 mod navigation;
 mod panels;
 #[cfg(feature = "pro")]
+mod parallel;
+#[cfg(feature = "pro")]
 mod passages;
 #[cfg(feature = "pro")]
 mod region;
@@ -20,6 +24,8 @@ mod scroll;
 mod selection;
 mod switching;
 mod thumbnails;
+#[cfg(feature = "pro")]
+mod translation;
 pub(crate) mod words;
 pub(crate) use input::alt_pan;
 use marks::Marks;
@@ -567,6 +573,14 @@ struct Reader {
     #[cfg(feature = "pro")]
     retrieval: Option<u64>,
     #[cfg(feature = "pro")]
+    translation: translation::Pending,
+    #[cfg(feature = "pro")]
+    parallel: Option<parallel::Watch>,
+    #[cfg(feature = "pro")]
+    parallel_split: bool,
+    #[cfg(feature = "pro")]
+    parallel_frames: frames::Frames,
+    #[cfg(feature = "pro")]
     ocr_cache: bool,
     #[cfg(feature = "pro")]
     ocr_tier: crate::ocr::Tier,
@@ -621,6 +635,14 @@ impl Viewport {
             search: Search::default(),
             #[cfg(feature = "pro")]
             retrieval: None,
+            #[cfg(feature = "pro")]
+            translation: translation::Pending::default(),
+            #[cfg(feature = "pro")]
+            parallel: None,
+            #[cfg(feature = "pro")]
+            parallel_split: false,
+            #[cfg(feature = "pro")]
+            parallel_frames: frames::Frames::default(),
             #[cfg(feature = "pro")]
             ocr_cache: false,
             #[cfg(feature = "pro")]
@@ -782,14 +804,21 @@ impl Viewport {
             s.sync_link_hover();
             s.publish();
             #[cfg(feature = "pro")]
-            s.publish_selection();
+            {
+                s.publish_frames();
+                s.publish_selection();
+                s.publish_parallel();
+            }
             s.publish_position();
         }
     }
-    fn handle_wheel(&self, e: &Wheel) {
+    fn handle_wheel(&self, e: &Wheel) -> bool {
         let mut s = self.reader.borrow_mut();
-        s.wheel(e);
+        if !s.wheel(e) {
+            return false;
+        }
         s.cx.redraw();
+        true
     }
     fn handle_pointer(&self, e: &Pointer) {
         let mut s = self.reader.borrow_mut();
@@ -818,15 +847,15 @@ impl NativeComponent for Viewport {
     fn draw(&self, dc: &Dc, size: Point) {
         self.render(dc, size);
     }
-    fn hit(&self, _x: f32, _y: f32, _size: Point) -> bool {
-        self.reader.borrow().tabs.current().is_some()
+    fn hit(&self, x: f32, _y: f32, _size: Point) -> bool {
+        let s = self.reader.borrow();
+        s.tabs.current().is_some() && !s.columns().translation_at(x)
     }
     fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
         Some(self.reader.borrow().cursor((x, y)))
     }
     fn wheel(&mut self, e: &Wheel) -> bool {
-        self.handle_wheel(e);
-        true
+        self.handle_wheel(e)
     }
     fn pointer(&mut self, e: &Pointer) -> bool {
         self.handle_pointer(e);
@@ -873,7 +902,7 @@ impl Reader {
     }
     fn area(&self) -> Point {
         let columns = self.columns();
-        let outer = ((columns.end() - columns.left).max(1.), self.size.1.max(1.));
+        let outer = (columns.document_width().max(1.), self.size.1.max(1.));
         self.layout
             .as_ref()
             .map_or(outer, |l| l.reading_area(outer, SCROLL_TRACK))
@@ -1004,6 +1033,9 @@ impl Reader {
         #[cfg(feature = "pro")]
         {
             self.retrieval = None;
+            self.translation = Default::default();
+            self.parallel = None;
+            self.parallel_frames = Default::default();
         }
         self.rail_scroll = 0.;
         self.rail_current = None;
@@ -1288,6 +1320,9 @@ impl Reader {
         {
             // The refreshed notification cancels the shell's matching job.
             self.retrieval = None;
+            self.translation = Default::default();
+            self.parallel = None;
+            self.parallel_frames = Default::default();
             self.cancel_region();
         }
         self.cancel_all();
@@ -1327,6 +1362,12 @@ impl Reader {
         #[cfg(feature = "pro")]
         if let Some(id) = self.retrieval {
             self.retrieved(id, Err("pdf.renderer_lost".into()), 0);
+        }
+        #[cfg(feature = "pro")]
+        {
+            self.parallel = None;
+            self.parallel_frames = Default::default();
+            self.fail_translation_page("pdf.renderer_lost");
         }
         self.remember();
         let Some(tab) = self.tabs.current_mut() else {
@@ -1413,6 +1454,8 @@ impl Reader {
                     self.cx.emit("openFailed", json!(tab.path));
                 }
                 self.open_error = Some(error);
+                #[cfg(feature = "pro")]
+                self.send_translation_chapters();
             }
             Event::Sizes(sizes) => {
                 if let Some(l) = &mut self.layout {
@@ -1420,7 +1463,11 @@ impl Reader {
                     l.update(sizes)
                 }
             }
-            Event::Outline(o) => self.outline.install(o),
+            Event::Outline(o) => {
+                self.outline.install(o);
+                #[cfg(feature = "pro")]
+                self.send_translation_chapters();
+            }
             Event::Properties { token, data } => self.cx.emit("properties", json!([token, data])),
             Event::ImageAt { token, result } => self.image_reply(token, result),
             Event::Image {
@@ -1570,6 +1617,14 @@ impl Reader {
             } => self.retrieved(id, result, skipped),
             #[cfg(feature = "pro")]
             Event::ProText { id, page, result } => self.pro_text_reply(id, page, result.as_deref()),
+            #[cfg(feature = "pro")]
+            Event::TranslationPage { id, page, result } => self.translation_reply(id, page, result),
+            #[cfg(feature = "pro")]
+            Event::ParallelLookup {
+                ticket,
+                page,
+                result,
+            } => self.parallel_reply(ticket, page, result),
             Event::RangeText {
                 token,
                 action,

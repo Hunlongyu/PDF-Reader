@@ -1,5 +1,5 @@
-//! Selection notices contain only document and gesture IDs. Pro text is
-//! extracted only when the shell requests it with a proText command.
+//! Automatic translation notices contain only document and gesture IDs.
+//! The split view has its own local selection matching path.
 use super::*;
 use crate::protocol::{MAX_PRO_TEXT_CHARS, OcrMode, ProTextRange};
 
@@ -14,6 +14,7 @@ pub(super) enum Gesture {
     Waiting,
     Released,
     Done,
+    Cancelled,
 }
 
 impl Selection {
@@ -25,7 +26,7 @@ impl Selection {
             PointerKind::Up if self.started() || self.word_pending || self.word.is_some() => {
                 self.gesture = Gesture::Released;
             }
-            PointerKind::Cancel => self.gesture = Gesture::Done,
+            PointerKind::Cancel => self.gesture = Gesture::Cancelled,
             _ => {}
         }
     }

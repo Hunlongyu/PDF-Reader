@@ -6,6 +6,12 @@ use crate::protocol::{Part, PdfError};
 #[cfg(feature = "pro")]
 mod context;
 
+#[cfg(feature = "pro")]
+pub(super) enum ParallelSource<'a> {
+    Cached(&'a str),
+    Range(usize, usize),
+}
+
 // PDFium indices are non-negative i32s. Preserve the source of each endpoint
 // through the renderer's JSON requests, even if the page is evicted on a drag.
 #[cfg(feature = "pro")]
@@ -328,6 +334,42 @@ impl SelectionAction {
 }
 
 impl Selection {
+    #[cfg(feature = "pro")]
+    pub(super) fn parallel_selection(
+        &self,
+        page: usize,
+        dragging: bool,
+    ) -> (&[Rect], Option<ParallelSource<'_>>) {
+        if self.gesture == context::Gesture::Cancelled {
+            return (&[], None);
+        }
+        let rects = self.highlights(page);
+        let source = if dragging || rects.is_empty() {
+            None
+        } else {
+            self.parallel_source(page)
+        };
+        (rects, source)
+    }
+
+    // The parallel pane only needs the exact range on its own page. A
+    // cross-page drag can highlight its rows without reading the rest of it.
+    #[cfg(feature = "pro")]
+    fn parallel_source(&self, page: usize) -> Option<ParallelSource<'_>> {
+        if page != self.page || self.span.is_some() || self.word_pending {
+            return None;
+        }
+        if let Some(word) = self.word.as_deref() {
+            return Some(ParallelSource::Cached(word));
+        }
+        self.points?;
+        if let Geometry::Large { sent: None, text } = &self.geometry {
+            return Some(ParallelSource::Cached(text));
+        }
+        self.range
+            .map(|(start, end)| ParallelSource::Range(start, end))
+    }
+
     pub(super) fn hit(&self, page: usize, at: Point) -> bool {
         self.highlights(page).iter().any(|&rect| contains(rect, at))
     }
@@ -874,6 +916,54 @@ mod tests {
         assert!(!selection.hit(3, (0.4, 0.26)));
         selection.clear();
         assert!(!selection.hit(3, (0.4, 0.22)));
+    }
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn parallel_matching_never_expands_a_selection_or_consumes_a_pending_clipboard_action() {
+        let mut s = Selection {
+            page: 3,
+            points: Some(((0.1, 0.1), (0.2, 0.1))),
+            rects: vec![(0.1, 0.1, 0.1, 0.02)],
+            range: Some((OCR_INDEX | 3, OCR_INDEX | 7)),
+            when_ready: Some(SelectionAction::Copy),
+            ..Default::default()
+        };
+        assert!(
+            matches!(s.parallel_source(3), Some(ParallelSource::Range(a, b))
+            if (a, b) == (OCR_INDEX | 3, OCR_INDEX | 7))
+        );
+        assert!(s.parallel_source(4).is_none());
+        s.span = Some(Span::new(4));
+        assert!(s.parallel_source(3).is_none());
+        s.span = None;
+        s.range = None;
+        s.geometry = Geometry::Large {
+            sent: s.points,
+            text: "stale".to_string(),
+        };
+        assert!(s.parallel_source(3).is_none());
+        s.geometry = Geometry::Large {
+            sent: None,
+            text: "selected".to_string(),
+        };
+        assert!(matches!(
+            s.parallel_source(3),
+            Some(ParallelSource::Cached("selected"))
+        ));
+        assert_eq!(s.when_ready, Some(SelectionAction::Copy));
+        assert!(s.parallel_selection(3, true).1.is_none());
+        s.track_release(&PointerKind::Cancel);
+        let (rects, source) = s.parallel_selection(3, false);
+        assert!(rects.is_empty() && source.is_none());
+        assert!(!s.highlights(3).is_empty());
+        s.clear();
+        assert!(s.parallel_source(3).is_none());
+        s.word = Some("word".into());
+        assert!(matches!(
+            s.parallel_source(3),
+            Some(ParallelSource::Cached("word"))
+        ));
     }
 
     #[test]

@@ -179,6 +179,15 @@ impl ReaderView {
         click.set_button(gdk::BUTTON_PRIMARY);
         let view = self.clone();
         click.connect_pressed(move |c, count, x, y| {
+            if view
+                .viewport
+                .reader
+                .borrow()
+                .columns()
+                .translation_at(x as f32)
+            {
+                return;
+            }
             if let Some(widget) = c.widget() {
                 widget.grab_focus();
             }
@@ -213,7 +222,7 @@ impl ReaderView {
         // Scroll and touchpad pinch events have no position in GTK 4.
         Some(if reader.mouse == (-1., -1.) {
             (
-                (reader.columns().end() + reader.rail()) / 2.,
+                (reader.columns().document_end() + reader.rail()) / 2.,
                 reader.size.1 / 2.,
             )
         } else {
@@ -228,14 +237,18 @@ impl ReaderView {
             let Some(anchor) = view.anchor() else {
                 return glib::Propagation::Proceed;
             };
-            view.viewport.handle_wheel(&Wheel::scroll(
+            let handled = view.viewport.handle_wheel(&Wheel::scroll(
                 anchor,
                 dx as f32,
                 dy as f32,
                 c.unit() == gdk::ScrollUnit::Surface,
                 c.current_event_state(),
             ));
-            glib::Propagation::Stop
+            if handled {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
         });
         area.add_controller(scroll);
 

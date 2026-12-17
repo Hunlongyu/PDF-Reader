@@ -54,6 +54,28 @@ fn wheel_zooms(
     ctrl || (enabled && !shift_or_alt && !precise && vertical != 0.)
 }
 
+fn wheel_scale(factor: f32, notches: f32) -> Scale {
+    Scale::Custom(factor * 0.75 * 1.15f32.powf(-notches))
+}
+
+fn scroll_pixels(l: &mut Layout, dx: f32, dy: f64) {
+    l.x += dx;
+    l.y += dy;
+    l.clamp();
+}
+
+#[cfg(feature = "pro")]
+fn parallel_delta(command: &str, arg: &Value) -> Option<(f32, f64)> {
+    let (dx, dy) = if let Some(delta) = arg.as_f64() {
+        (0., delta)
+    } else if command == "parallelPan" {
+        <(f32, f64)>::deserialize(arg).ok()?
+    } else {
+        return None;
+    };
+    (dx.is_finite() && dy.is_finite() && (dx != 0. || dy != 0.)).then_some((dx, dy))
+}
+
 impl Drag {
     fn document(pos: Point, page: Option<(usize, Point)>, hand: bool) -> Self {
         if !hand && let Some((page, start)) = page {
@@ -199,6 +221,20 @@ impl Reader {
             #[cfg(feature = "pro")]
             "retrieve" => self.retrieve(arg),
             #[cfg(feature = "pro")]
+            "translationPage" => self.read_translation_page(arg),
+            #[cfg(feature = "pro")]
+            "cancelTranslationPage" => {
+                if let Some(id) = arg.as_u64() {
+                    self.cancel_translation_page(id);
+                }
+            }
+            #[cfg(feature = "pro")]
+            "translationChapters" => {
+                if let Some(id) = arg.as_u64() {
+                    self.request_translation_chapters(id);
+                }
+            }
+            #[cfg(feature = "pro")]
             "ocrRegion" => self.arm_region(arg),
             #[cfg(feature = "pro")]
             "cancelOcrRegion" | "selectionMenu" | "escape" if self.region.is_some() => {
@@ -211,7 +247,38 @@ impl Reader {
                 }
             }
             #[cfg(feature = "pro")]
-            "showPassage" => self.show_passage(arg),
+            "parallelSplit" => self.set_parallel_split(arg.as_bool().unwrap_or(false)),
+            #[cfg(feature = "pro")]
+            "parallelZoom" | "parallelPan" => {
+                if self.parallel_split
+                    && !matches!(self.drag, Drag::Resize { .. })
+                    && let Some((dx, dy)) = parallel_delta(name, arg)
+                    && let Some(l) = &mut self.layout
+                {
+                    self.identity.resume = None;
+                    self.image_copy.dismiss();
+                    if name == "parallelPan" {
+                        crate::perf::start(self.epoch, "scroll");
+                        scroll_pixels(l, dx, dy);
+                    } else {
+                        crate::perf::start(self.epoch, "zoom");
+                        self.zoom_burst.input(Instant::now());
+                        let pivot = (l.view.0 * 0.5, l.view.1 * 0.5);
+                        l.zoom(wheel_scale(l.factor, dy as f32), pivot);
+                    }
+                }
+            }
+            #[cfg(feature = "pro")]
+            "parallelMark" => self.mark_parallel(arg),
+            #[cfg(feature = "pro")]
+            "parallelWatch" => self.watch_parallel(arg),
+            #[cfg(feature = "pro")]
+            "parallelScroll" => self.scroll_parallel(arg),
+            #[cfg(feature = "pro")]
+            "showPassage" => {
+                self.show_passage(arg);
+                self.sync_parallel_jump();
+            }
             #[cfg(feature = "pro")]
             "clearPassage" => self.clear_chat_passages(arg.as_bool().unwrap_or(false)),
             #[cfg(feature = "pro")]
@@ -231,7 +298,11 @@ impl Reader {
             #[cfg(feature = "pro")]
             "ocrTier" => {
                 self.ocr_layer_changed(None);
-                self.ocr_tier = crate::ocr::Tier::from_key(arg.as_str());
+                let tier = crate::ocr::Tier::from_key(arg.as_str());
+                if tier != self.ocr_tier {
+                    self.fail_translation_page("pdf.cancelled");
+                }
+                self.ocr_tier = tier;
                 self.send_ocr_settings();
             }
             _ if self.tabs.current().is_none() => {}
@@ -310,7 +381,7 @@ impl Reader {
                     && matches!(self.drag, Drag::None)
                     && x >= self.rail()
                     && self.columns().divider(x).is_none()
-                    && x < self.columns().end()
+                    && x < self.columns().document_end()
                     && !self.in_gutter((x, y))
                     && let Some((page, at)) = self.page_point((x, y))
                 {
@@ -395,13 +466,16 @@ impl Reader {
             }
         }
     }
-    pub(super) fn wheel(&mut self, e: &Wheel) {
+    pub(super) fn wheel(&mut self, e: &Wheel) -> bool {
+        let columns = self.columns();
+        if columns.translation_at(e.x) {
+            return false;
+        }
         self.identity.resume = None;
         self.image_copy.dismiss();
         if matches!(self.drag, Drag::Resize { .. }) {
-            return;
+            return true;
         }
-        let columns = self.columns();
         let rail = columns.left;
         if e.x < rail {
             self.rail_scroll = (self.rail_scroll + e.dy).clamp(0., self.rail_max());
@@ -420,22 +494,20 @@ impl Reader {
             ) {
                 crate::perf::start(self.epoch, "zoom");
                 self.zoom_burst.input(Instant::now());
-                let ratio = 1.15f32.powf(-e.notches_y);
-                l.zoom(Scale::Custom(l.factor * 0.75 * ratio), (e.x - rail, e.y))
+                l.zoom(wheel_scale(l.factor, e.notches_y), (e.x - rail, e.y))
             } else {
                 crate::perf::start(self.epoch, "scroll");
                 if e.shift {
-                    l.x += e.dy + e.dx
+                    scroll_pixels(l, e.dy + e.dx, 0.)
                 } else {
-                    l.y += e.dy as f64;
-                    l.x += e.dx
+                    scroll_pixels(l, e.dx, f64::from(e.dy))
                 }
-                l.clamp()
             }
         }
         if let Drag::Select { start, .. } = self.drag {
             self.select_to(start, self.mouse);
         }
+        true
     }
     fn edge_speed(&self, y: f32) -> f32 {
         let Some(l) = &self.layout else { return 0. };
@@ -529,7 +601,7 @@ impl Reader {
     pub(super) fn sync_link_hover(&mut self) {
         let hover = self.layout.is_some()
             && self.mouse.0 >= self.rail()
-            && self.mouse.0 < self.columns().end()
+            && self.mouse.0 < self.columns().document_end()
             && matches!(self.cursor(self.mouse), Cursor::Pointer);
         if self.link_hover != hover {
             self.link_hover = hover;
@@ -551,8 +623,11 @@ impl Reader {
     }
     fn page_point(&self, p: Point) -> Option<(usize, Point)> {
         let l = self.layout.as_ref()?;
-        let page = l.page_at(l.y + p.1 as f64);
         let local = (p.0 - self.rail(), p.1);
+        if !(0.0..l.view.0).contains(&local.0) || !(0.0..l.view.1).contains(&local.1) {
+            return None;
+        }
+        let page = l.page_at(l.y + p.1 as f64);
         contains(l.rect(page), local).then(|| (page, l.at(page, local)))
     }
     fn cancel_resize(&mut self) {
@@ -604,6 +679,9 @@ impl Reader {
                 self.mouse = (-1., -1.);
             }
             PointerKind::Down => {
+                if columns.translation_at(e.x) {
+                    return false;
+                }
                 self.identity.resume = None;
                 self.image_copy.dismiss();
                 self.drag = Drag::None;
@@ -769,6 +847,10 @@ impl Reader {
                     if !self.selection.started()
                         && (origin.0 - e.x).abs() + (origin.1 - e.y).abs() < 3.
                     {
+                        if columns.translation_at(e.x) {
+                            self.drag = Drag::None;
+                            return true;
+                        }
                         self.clear_selection();
                         let links = self.cache.links(page);
                         if let Some(url) =
@@ -847,6 +929,61 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "pro")]
+    fn translation_gestures_accept_both_axes_and_legacy_vertical_pixels() {
+        let pan = |arg| parallel_delta("parallelPan", &arg);
+        assert_eq!(pan(json!(-1.25)), Some((0., -1.25)));
+        assert_eq!(pan(json!([3.5, -0.25])), Some((3.5, -0.25)));
+        assert_eq!(pan(json!([-20., 0.])), Some((-20., 0.)));
+        for invalid in [
+            json!(null),
+            json!([2]),
+            json!([0, 0]),
+            json!([1, 2, 3]),
+            json!(["x", 2]),
+        ] {
+            assert_eq!(pan(invalid), None);
+        }
+        assert_eq!(parallel_delta("parallelZoom", &json!([0, 2])), None);
+    }
+
+    #[test]
+    fn forwarded_vertical_pixels_cross_pages_without_horizontal_drift() {
+        let mut l = Layout::new(3, (600., 900.));
+        l.scale = Scale::Custom(0.75);
+        l.resize((420., 700.));
+        l.x = 42.;
+        l.y = l.top(1) - f64::from(l.view.1 * 0.32) - 1.;
+        let start = l.y;
+        assert_eq!(l.current(), 0);
+        scroll_pixels(&mut l, 0., 1.25);
+        assert_eq!(l.current(), 1);
+        assert_eq!(l.y, start + 1.25);
+        scroll_pixels(&mut l, 0., -2.);
+        assert_eq!(l.current(), 0);
+        scroll_pixels(&mut l, 0., 1e7);
+        assert_eq!(l.y, l.max_y());
+        scroll_pixels(&mut l, 0., -1e7);
+        assert_eq!((l.x, l.y), (42., 0.));
+    }
+
+    #[test]
+    fn wheel_zoom_accepts_fractional_steps_and_reverses_the_same_delta() {
+        let mut l = Layout::new(4, (600., 900.));
+        l.scale = Scale::Custom(1.);
+        l.resize((420., 700.));
+        l.y = l.top(2);
+        let pivot = (l.view.0 * 0.5, l.view.1 * 0.5);
+        let point = l.at(2, pivot);
+        let original = l.factor;
+        l.zoom(wheel_scale(l.factor, -0.5), pivot);
+        assert!((l.factor - original * 1.15f32.sqrt()).abs() < 1e-5);
+        l.zoom(wheel_scale(l.factor, 0.5), pivot);
+        assert!((l.factor - original).abs() < 1e-5);
+        assert!((point.1 - l.at(2, pivot).1).abs() < 1e-5);
+    }
 
     #[test]
     fn wheel_setting_only_changes_plain_vertical_mouse_input() {

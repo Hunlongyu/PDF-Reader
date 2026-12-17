@@ -6,6 +6,9 @@ use crate::protocol::Rect;
 #[derive(Default)]
 pub(in crate::worker) struct Scan {
     pub(in crate::worker) raw: Vec<Line>,
+    // Native rows could not be mapped reliably. The caller can return
+    // original PDF text and report the missing image layer separately.
+    pub(in crate::worker) unmerged: bool,
     mixed: Option<Mixed>,
 }
 
@@ -25,13 +28,19 @@ fn overlap((x, y, w, h): Rect, (u, v, a, b): Rect) -> bool {
 
 impl Scan {
     pub(super) fn new(raw: Vec<Line>, doc: &Document<'_>, page: usize) -> Self {
-        let mixed = match doc.native_lines(page) {
+        let rows = doc.native_lines(page);
+        let unmerged = rows.is_err();
+        let mixed = match rows {
             Ok(rows) if rows.is_empty() => None,
             Ok(rows) if doc.has_scan(page) => Some(Mixed::new(&raw, rows)),
             // Keep native selection on text-only or over-budget pages.
             _ => Some(Mixed::default()),
         };
-        Self { raw, mixed }
+        Self {
+            raw,
+            mixed,
+            unmerged,
+        }
     }
 
     pub(in crate::worker) fn extra(&self) -> &[Line] {

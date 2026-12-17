@@ -657,6 +657,9 @@ fn language(p: Workspace, source: bool, job: JobDisplay) -> View {
                             popup::menu_item(focus, i)
                                 .h(px(30.))
                                 .on_press(move || {
+                                    if current.get_untracked() != lang {
+                                        p.book.reset();
+                                    }
                                     current.set(lang);
                                     let _ = Storage::set_item(
                                         if source { "pro.from" } else { "pro.to" },
@@ -687,28 +690,46 @@ fn language(p: Workspace, source: bool, job: JobDisplay) -> View {
 
 pub(in crate::shell) fn translation(ui: Ui, shown: Memo<bool>) -> View {
     provide_context(PanelVisible(shown));
-    // Keep the source, action and output reachable even at minimum height.
-    view().flex_1().min_h(px(0.)).child(
-        ui.pro
-            .translation_scroll(shown)
-            .flex_1()
-            .min_h(px(0.))
-            .child(translation_content(ui, shown)),
-    )
-}
-
-fn translation_content(ui: Ui, shown: Memo<bool>) -> View {
     let p = ui.pro;
     let editing = signal(false);
     let job = JobDisplay::new(shown, p.translate);
-    let source_page = held(shown, p.source_page);
-    let translation = held(shown, p.translation);
-    let editor = element_ref();
-    #[cfg(feature = "bench-stages")]
-    p.observe_editor(editor, shown);
+    let mode = held(shown, p.book.mode);
+    let header = move || translation_header(ui, shown, editing, job, mode);
+    view().flex_1().min_h(px(0.)).child(
+        when(
+            move || mode.get() == book::Mode::Parallel,
+            move || book::parallel_panel(ui, shown, editing, header()),
+        )
+        .otherwise(move || {
+            // Keep the source, action and output reachable even at minimum height.
+            p.translation_scroll(shown)
+                .flex_1()
+                .min_h(px(0.))
+                .child(header())
+                .child(
+                    view().px(px(PANEL_INSET)).pb(px(10.)).child(
+                        when(
+                            move || mode.get() == book::Mode::Document,
+                            move || book::controls(ui, shown, editing),
+                        )
+                        .otherwise(move || single_translation(ui, shown, editing, job)),
+                    ),
+                )
+        }),
+    )
+}
+
+fn translation_header(
+    ui: Ui,
+    shown: Memo<bool>,
+    editing: Signal<bool>,
+    job: JobDisplay,
+    mode: Signal<book::Mode>,
+) -> View {
+    let p = ui.pro;
     view()
         .px(px(PANEL_INSET))
-        .pb(px(10.))
+        .pb(px(8.))
         .gap(px(8.))
         .child(services(ui, Tab::Translate, editing, shown))
         .child(
@@ -718,6 +739,36 @@ fn translation_content(ui: Ui, shown: Memo<bool>) -> View {
                 .child(icon(Icon::Forward, 15., SUBTLE).mx(px(5.)))
                 .child(language(p, false, job)),
         )
+        .child(row().child(settings::panel_choices(
+            ui,
+            "pro.translate",
+            mode,
+            [
+                (book::Mode::Single, "pro.book.single"),
+                (book::Mode::Document, "pro.book.title"),
+                (book::Mode::Parallel, "pro.parallel.title"),
+            ],
+            move |next| {
+                if next != p.book.mode.get_untracked() {
+                    ui.cancel_tool(Tab::Translate);
+                    if next == book::Mode::Document {
+                        p.book.review_shared_answers();
+                    }
+                    p.book.mode.set(next);
+                }
+            },
+        )))
+}
+
+fn single_translation(ui: Ui, shown: Memo<bool>, editing: Signal<bool>, job: JobDisplay) -> View {
+    let p = ui.pro;
+    let source_page = held(shown, p.source_page);
+    let translation = held(shown, p.translation);
+    let editor = element_ref();
+    #[cfg(feature = "bench-stages")]
+    p.observe_editor(editor, shown);
+    view()
+        .gap(px(8.))
         .child(
             view()
                 .min_h(px(66.))

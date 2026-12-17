@@ -162,7 +162,8 @@ define_class!(
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
-            if self.takes_event() {
+            let x = (point.x - self.frame().origin.x) as f32;
+            if self.takes_event() && !self.ivars().reader.borrow().columns().translation_at(x) {
                 // SAFETY: NSView expects a point in its superview's coordinates.
                 unsafe { msg_send![super(self), hitTest: point] }
             } else {

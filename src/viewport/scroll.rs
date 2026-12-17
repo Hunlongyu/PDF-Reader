@@ -82,7 +82,7 @@ impl Reader {
         let l = self.layout.as_ref()?;
         Bar::new(
             (
-                self.columns().end() - SCROLL_TRACK,
+                self.columns().document_end() - SCROLL_TRACK,
                 0.,
                 SCROLL_TRACK,
                 l.view.1,

@@ -9,6 +9,48 @@ fn row(text: &str, y: f32) -> Line {
 }
 
 #[test]
+fn translated_passages_keep_every_paragraph_and_its_original_order() {
+    let mut lines = vec![row("设备的工", 0.1), row("作温度。", 0.14)];
+    lines.extend((0..8).map(|n| row("Repeat.", 0.2 + n as f32 * 0.04)));
+    let sources = passages(Page::from_lines(7, &lines)).unwrap();
+    assert_eq!(sources.len(), 9);
+    assert_eq!(sources[0].text, "设备的工作温度。");
+    assert_eq!(sources[0].rects, [lines[0].rect, lines[1].rect]);
+    for (source, line) in sources[1..].iter().zip(&lines[2..]) {
+        assert_eq!(source.page, 7);
+        assert_eq!(source.text, line.text);
+        assert_eq!(source.rects, [line.rect]);
+    }
+}
+
+#[test]
+fn long_ocr_lines_split_at_scalar_boundaries_using_measured_geometry() {
+    let mut line = row(&format!("{}尾", "🌏".repeat(MAX_CHARS)), 0.1);
+    line.chars = vec![(0.1, 0.1, 0.5, 0.03); MAX_CHARS];
+    line.chars.push((0.6, 0.1, 0.1, 0.03));
+    let sources = passages(Page::from_lines(3, &[line])).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].text.chars().count(), MAX_CHARS);
+    assert_eq!(sources[1].text, "尾");
+    assert_eq!(sources[1].rects, [(0.6, 0.1, 0.1, 0.03)]);
+    assert!((sources[0].rects[0].2 - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn missing_positions_and_excessive_page_geometry_do_not_return_truncated_text() {
+    let mut page = Page::default();
+    page.row(0, "Visible", &[(0.1, 0.2, 0.4, 0.03)]);
+    page.row(0, "Hidden", &[]);
+    assert_eq!(passages(page).unwrap_err().key(), "pdf.read_text");
+    let mut page = Page::default();
+    let boxes = vec![(0.1, 0.2, 0.4, 0.03); MAX_BOXES];
+    for _ in 0..=crate::pdfium::MAX_RECTS / MAX_BOXES {
+        page.row(0, "Repeat.", &boxes);
+    }
+    assert_eq!(passages(page).unwrap_err().key(), "pdf.selection_limit");
+}
+
+#[test]
 fn wrapped_words_refer_to_the_original_rows() {
     let mut index = Index::default();
     let rows = [row("设备的工", 0.1), row("作温度为 25 ℃。", 0.14)];
@@ -120,6 +162,8 @@ fn native_index_locates_the_same_text_as_pdfium_search_and_skips_scans() {
     assert!(!index.push(&doc, 4).unwrap());
     let hits = index.query("休息");
     assert_eq!(hits[0].page, 0);
+    assert!(page_passages(&doc, 0, None).unwrap().contains(&hits[0]));
+    assert!(page_passages(&doc, 4, None).unwrap().is_empty());
     let (x, y, w, h) = doc.search(0, "休息").unwrap()[0];
     let at = (x + w * 0.5, y + h * 0.5);
     assert!(

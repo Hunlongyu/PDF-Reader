@@ -393,6 +393,16 @@ impl Ui {
             #[cfg(feature = "pro")]
             "proText" => self.receive_pro_text(&event.data),
             #[cfg(feature = "pro")]
+            "translationPage" => self.translation_page(&event.data),
+            #[cfg(feature = "pro")]
+            "parallelPosition" => self.parallel_position(&event.data),
+            #[cfg(feature = "pro")]
+            "parallelFrames" => self.parallel_frames(&event.data),
+            #[cfg(feature = "pro")]
+            "parallelSelection" => self.parallel_selection(&event.data),
+            #[cfg(feature = "pro")]
+            "translationChapters" => self.translation_chapters(&event.data),
+            #[cfg(feature = "pro")]
             "ocrRegion" => self.receive_ocr_region(&event.data),
             #[cfg(feature = "pro")]
             "indexProgress" => self.index_progress(&event.data),
@@ -1282,7 +1292,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                     move || ui.state.with(|s| s.outline_open),
                     move || navigation::outline(ui),
                 ))
-                .child(panel::panel(ui))
+                .children(panel::layers(ui))
                 .child(when(ui.find, move || find_box(ui))),
         )
         .child(when(

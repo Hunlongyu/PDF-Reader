@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 // Empty input means the whole PDF. Reject an invalid range in its entirety
 // so a typo can never expand a user's chosen scope.
-fn page_numbers(input: &str, count: usize) -> Option<Vec<usize>> {
+pub(super) fn page_numbers(input: &str, count: usize) -> Option<Vec<usize>> {
     if input.trim().is_empty() {
         return Some(Vec::new());
     }

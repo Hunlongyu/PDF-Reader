@@ -63,7 +63,8 @@ impl Workspace {
 
 impl Ui {
     fn translation_visible(self) -> bool {
-        self.panel.active() == Some(Tab::Translate)
+        self.pro.book.mode.get() == book::Mode::Single
+            && self.panel.active() == Some(Tab::Translate)
             && panel::tool_ready(self)
             && !self.settings.get()
             && self.state.with(|s| s.panel_width > 0 && !s.results_open)
@@ -88,6 +89,8 @@ impl Ui {
 
     pub(super) fn set_translation_source(self, text: &str, page: Option<usize>, auto_send: bool) {
         let p = self.pro;
+        p.book.pause();
+        p.book.mode.set(book::Mode::Single);
         p.translate.reading.set(None);
         p.source_page.set(page);
         let changed = p.source.with_untracked(|old| old.trim() != text.trim());
@@ -110,6 +113,7 @@ impl Ui {
     }
 
     pub(in crate::shell) fn watch_translation(self) {
+        self.watch_parallel();
         let p = self.pro;
         let auto = p.automatic;
         // React to visibility changes, not the intermediate state while a

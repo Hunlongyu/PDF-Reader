@@ -9,11 +9,33 @@ pub const MAX_PAGES: usize = 200_000;
 #[cfg(feature = "pro")]
 pub const MAX_PASSAGE_RECTS: usize = 96;
 #[cfg(feature = "pro")]
+pub const MAX_PASSAGE_CHARS: usize = 1_500;
+#[cfg(feature = "pro")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Passage {
     pub page: usize,
     pub text: String,
     pub rects: Vec<Rect>,
+}
+#[cfg(feature = "pro")]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TranslationSource {
+    Text(String),
+    Passages(Vec<Passage>),
+}
+// Local lookups for the two panes have their own single slot. They cannot
+// supersede clipboard requests or change the Find query and its result list.
+#[cfg(feature = "pro")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum ParallelTarget {
+    Selection { start: usize, end: usize },
+    Phrase(String),
+}
+#[cfg(feature = "pro")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum ParallelResult {
+    Text(String),
+    Hits(PageMatches),
 }
 pub type Outline = Vec<(Option<usize>, String, usize)>;
 
@@ -179,6 +201,17 @@ pub struct State {
     pub has_matches: bool,
 }
 
+/// Page indices are zero-based. Rectangles use logical pixels relative to
+/// the paper viewport, with neither sidebar nor scrollbar included in view.
+#[cfg(feature = "pro")]
+#[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ParallelFrames {
+    pub page: usize,
+    pub rotation: u8,
+    pub view: Point,
+    pub pages: Vec<(usize, Rect)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tile {
     pub page: usize,
@@ -326,6 +359,23 @@ pub enum Request {
     },
     #[cfg(feature = "pro")]
     CancelRetrieve(u64),
+    /// Pull a single zero-based page. Only the shell chooses when to advance
+    /// to the next page, including after a pause or a failed translation.
+    #[cfg(feature = "pro")]
+    TranslationPage {
+        id: u64,
+        page: usize,
+        tier: Option<crate::ocr::Tier>,
+        passages: bool,
+    },
+    #[cfg(feature = "pro")]
+    CancelTranslationPage(u64),
+    #[cfg(feature = "pro")]
+    ParallelLookup {
+        ticket: u64,
+        page: usize,
+        target: Option<ParallelTarget>,
+    },
     Open {
         epoch: u64,
         path: PathBuf,
@@ -526,6 +576,20 @@ pub enum Event {
         id: u64,
         page: usize,
         result: Result<String, PdfError>,
+    },
+    /// The complete local source and whether a possible scan was skipped.
+    /// The per-service input limit applies later, to each translated chunk.
+    #[cfg(feature = "pro")]
+    TranslationPage {
+        id: u64,
+        page: usize,
+        result: Result<(TranslationSource, bool), PdfError>,
+    },
+    #[cfg(feature = "pro")]
+    ParallelLookup {
+        ticket: u64,
+        page: usize,
+        result: ParallelResult,
     },
     Word {
         token: u64,

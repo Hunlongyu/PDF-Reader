@@ -63,6 +63,16 @@ impl PanelModels {
 }
 
 impl Route {
+    pub(super) fn translation_id(&self, config: Config) -> String {
+        let account = self.connection.account(self.source);
+        let version = config
+            .key_versions
+            .with(|v| v.get(&account).cloned())
+            .or_else(|| Storage::get_item(&format!("reader.pro.credential_version.{account}")))
+            .unwrap_or_default();
+        format!("{account}:{version}:{}", self.connection.model)
+    }
+
     pub(super) fn deepl(&self) -> bool {
         self.source == Source::DeepL
     }
@@ -92,6 +102,7 @@ pub(super) struct Config {
     // Only pending keyring writes and session-only overrides. An empty
     // override suppresses an old credential if the OS refuses to delete it.
     temporary: Stored<HashMap<String, String>>,
+    key_versions: Stored<HashMap<String, String>>,
 }
 
 impl Config {
@@ -128,6 +139,7 @@ impl Config {
             deepl_status: signal(""),
             chat_revision: stored(0),
             temporary: stored(HashMap::new()),
+            key_versions: stored(HashMap::new()),
         }
     }
 
@@ -218,6 +230,7 @@ impl Config {
             }));
         } else {
             ui.pro.cancel_automatic();
+            ui.pro.book.reset();
         }
         // A model switch must not reset a pending or failed PDF text extraction.
         let job = ui.pro.job(tab);
@@ -403,10 +416,16 @@ impl Config {
     }
 
     fn write_key(self, ui: Ui, source: Source, connection: &Connection, key: String) {
+        use std::hash::{BuildHasher, RandomState};
         let status = self.status(source);
         let account = connection.account(source);
         let remove = key.is_empty();
         self.invalidate_source(ui, source);
+        // Changing accounts at the same address must not restore another
+        // account's translations. Never persist the key or its digest.
+        let version = format!("{:016x}", RandomState::new().hash_one(&account));
+        self.key_versions
+            .with(|v| v.insert(account.clone(), version.clone()));
         status.set(SAVING);
         self.temporary.with(|keys| {
             keys.insert(account.clone(), key.clone());
@@ -417,6 +436,10 @@ impl Config {
                 let result = blocking(move || pro_keys::write(&target, &key)).await;
                 let saved = matches!(result, Ok(Ok(())));
                 if saved {
+                    let _ = Storage::set_item(
+                        format!("reader.pro.credential_version.{account}"),
+                        version,
+                    );
                     self.temporary.with(|keys| {
                         keys.remove(&account);
                     });
@@ -1000,6 +1023,8 @@ pub(in crate::shell) fn translation_settings(ui: Ui) -> View {
                     AUTO_TRANSLATE,
                 )),
         )
+        .child(rule())
+        .child(book::cache_settings(ui))
 }
 
 #[cfg(test)]

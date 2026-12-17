@@ -472,6 +472,34 @@ pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
     items: [(T, &'static str); N],
     select: impl Fn(T) + Copy + 'static,
 ) -> View {
+    sized_choices(title, current, items, select, || {
+        px(if N == 2 { 90. } else { 69. })
+    })
+}
+
+#[cfg(feature = "pro")]
+pub(super) fn panel_choices<T: Copy + PartialEq + 'static>(
+    ui: Ui,
+    title: &'static str,
+    current: Signal<T>,
+    items: [(T, &'static str); 3],
+    select: impl Fn(T) + Copy + 'static,
+) -> View {
+    // Reserve the resize handle, panel insets and the radio group padding.
+    let width = computed(move || {
+        ui.state
+            .with(|s| ((s.panel_width as f32 - 33.) / 3.).clamp(60., 118.))
+    });
+    sized_choices(title, current, items, select, move || px(width.get()))
+}
+
+fn sized_choices<T: Copy + PartialEq + 'static, const N: usize>(
+    title: &'static str,
+    current: Signal<T>,
+    items: [(T, &'static str); N],
+    select: impl Fn(T) + Copy + 'static,
+    width: impl Fn() -> Points + Copy + 'static,
+) -> View {
     row()
         .flex_none()
         .role(AccessibilityRole::Radiogroup)
@@ -483,7 +511,7 @@ pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
             let chosen = move || current.get() == value;
             row()
                 .justify_center()
-                .w(px(if N == 2 { 90. } else { 69. }))
+                .w(width)
                 .h(px(30.))
                 .rounded(px(CONTROL_RADIUS))
                 .cursor_pointer()
@@ -496,7 +524,7 @@ pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
                 .on_press(move || select(value))
                 .child(
                     text(move || t!(name))
-                        .text_size(px(BODY))
+                        .text_size(move || px(if width().0 < 69. { CONTROL } else { BODY }))
                         .text_color(move || if chosen() { ACCENT } else { INK }),
                 )
         }))

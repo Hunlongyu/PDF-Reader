@@ -9,6 +9,7 @@ use std::sync::{
 
 mod archive;
 mod automatic;
+mod book;
 mod chat_settings;
 mod config;
 mod fulltext;
@@ -90,6 +91,7 @@ pub(super) struct Document {
     source_page: Option<usize>,
     languages: Option<(&'static str, &'static str)>,
     translation: Option<(String, String)>,
+    book: book::Draft,
     recognized: String,
     recognized_source: Option<(usize, crate::ocr::Tier)>,
 }
@@ -326,6 +328,7 @@ pub(super) struct Workspace {
     next: Stored<u64>,
     chat: Job,
     translate: Job,
+    book: book::Book,
     recognition: Job,
     region: Signal<Option<u64>>,
     recognized: Signal<String>,
@@ -374,6 +377,7 @@ impl Workspace {
             next: stored(0),
             chat: Job::new(),
             translate: Job::new(),
+            book: book::Book::new(),
             recognition: Job::new(),
             region: signal(None),
             recognized: signal(String::new()),
@@ -403,6 +407,7 @@ impl Workspace {
     }
 
     pub(super) fn refresh(self, replaced: bool) {
+        self.book.restore(self, book::Draft::default());
         self.pending_selection.replace(None);
         self.region.set(None);
         self.recognition.cancel();
@@ -431,6 +436,7 @@ impl Workspace {
             offsets: self.offsets.get(),
             chat: self.chat.suspend(),
             translate: self.translate.suspend(),
+            book: self.book.snapshot(),
             recognition: self.recognition.suspend(),
             whole: self.whole.get_untracked(),
             page_range: self.page_range.get_untracked(),
@@ -499,6 +505,7 @@ impl Workspace {
         self.translation.set(doc.translation);
         self.chat.resume(doc.chat);
         self.translate.resume(doc.translate);
+        self.book.restore(self, doc.book);
         self.recognition.resume(doc.recognition);
     }
 
@@ -739,6 +746,7 @@ impl Ui {
         }
         if tab == Tab::Translate {
             self.pro.automatic.cancel();
+            self.pro.book.pause();
         }
         if tab == Tab::Ocr {
             self.cancel_ocr_region();
@@ -757,6 +765,9 @@ impl Ui {
 
     fn extract(self, tab: Tab, selection: bool) {
         self.cancel_tool(tab);
+        if tab == Tab::Translate {
+            self.pro.book.mode.set(book::Mode::Single);
+        }
         if tab == Tab::Chat {
             self.pro.whole.set(false);
             self.pro.page_range.set(String::new());

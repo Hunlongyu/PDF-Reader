@@ -3,13 +3,14 @@
 use crate::{
     ocr::Line,
     pdfium::Document,
-    protocol::{MAX_PASSAGE_RECTS as MAX_BOXES, Passage, PdfError, Rect},
+    protocol::{
+        MAX_PASSAGE_CHARS as MAX_CHARS, MAX_PASSAGE_RECTS as MAX_BOXES, Passage, PdfError, Rect,
+    },
     smart_copy,
 };
 use std::collections::HashMap;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CHARS: usize = 1_500;
 const MAX_RESULTS: usize = 6;
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ struct Page {
     paragraphs: Vec<Paragraph>,
     chars: usize,
     previous: Option<Rect>,
+    unlocated: bool,
 }
 
 fn bounds(rects: &[Rect]) -> Rect {
@@ -80,10 +82,47 @@ fn bounds(rects: &[Rect]) -> Rect {
 }
 
 impl Page {
+    fn native(doc: &Document<'_>, page: usize) -> Result<Self, PdfError> {
+        let mut draft = Self::default();
+        doc.index_rows(page, MAX_CHARS, |text, rects| draft.row(page, text, rects))?;
+        Ok(draft)
+    }
+
+    fn from_lines(page: usize, lines: &[Line]) -> Self {
+        let mut draft = Self::default();
+        for line in lines {
+            let mut text = line.text.as_str();
+            let mut offset = 0;
+            let measured = line.chars.len() > MAX_CHARS && line.chars.len() == text.chars().count();
+            while !text.is_empty() {
+                let end = text
+                    .char_indices()
+                    .nth(MAX_CHARS)
+                    .map_or(text.len(), |(i, _)| i);
+                let chunk = &text[..end];
+                // Long OCR rows may span multiple passages. Prefer the
+                // measured portion of the row when glyph boxes are available.
+                let mut rect = line.rect;
+                if measured {
+                    let count = chunk.chars().count();
+                    let boxes = &line.chars[offset..offset + count];
+                    if boxes.iter().all(|r| r.2 > 0. && r.3 > 0.) {
+                        rect = bounds(boxes);
+                    }
+                    offset += count;
+                }
+                draft.row(page, chunk, &[rect]);
+                text = &text[end..];
+            }
+        }
+        draft
+    }
+
     fn row(&mut self, page: usize, text: &str, rects: &[Rect]) {
         let text = text.trim();
         // Do not send invisible text with no locatable source.
         if text.is_empty() || rects.is_empty() {
+            self.unlocated |= !text.is_empty();
             self.previous = None;
             return;
         }
@@ -118,6 +157,52 @@ impl Page {
             rects,
         });
     }
+}
+
+// A bilingual page needs all paragraphs in reading order, including
+// repetitions. Consume the draft directly without building a postings map
+// or retaining a second copy of the rectangles and text in the index.
+pub(super) fn page_passages(
+    doc: &Document<'_>,
+    page: usize,
+    layer: Option<&[Line]>,
+) -> Result<Vec<Passage>, PdfError> {
+    let draft = match layer {
+        None => Page::native(doc, page)?,
+        Some(lines) => {
+            doc.check_copy_permission()?;
+            if lines.len() > crate::pdfium::MAX_RECTS {
+                return Err("pdf.selection_limit".into());
+            }
+            Page::from_lines(page, lines)
+        }
+    };
+    passages(draft)
+}
+
+fn passages(draft: Page) -> Result<Vec<Passage>, PdfError> {
+    if draft.unlocated {
+        return Err("pdf.read_text".into());
+    }
+    let mut remaining = crate::pdfium::MAX_RECTS;
+    draft
+        .paragraphs
+        .into_iter()
+        .map(|paragraph| {
+            remaining = remaining
+                .checked_sub(paragraph.rects.len())
+                .ok_or("pdf.selection_limit")?;
+            let text = smart_copy::clean(&paragraph.raw);
+            if text.trim().is_empty() {
+                return Err("pdf.read_text".into());
+            }
+            Ok(Passage {
+                page: paragraph.page,
+                text,
+                rects: paragraph.rects,
+            })
+        })
+        .collect()
 }
 
 fn cjk(c: char) -> bool {
@@ -216,9 +301,7 @@ fn overview(query: &str) -> bool {
 
 impl Index {
     pub(super) fn push(&mut self, doc: &Document<'_>, page: usize) -> Result<bool, PdfError> {
-        let mut draft = Page::default();
-        doc.index_rows(page, MAX_CHARS, |text, rects| draft.row(page, text, rects))?;
-        let added = self.insert(draft);
+        let added = self.insert(Page::native(doc, page)?);
         if self.full() {
             return Err("pdf.selection_limit".into());
         }
@@ -226,19 +309,7 @@ impl Index {
     }
 
     pub(super) fn push_ocr(&mut self, page: usize, lines: &[Line]) -> bool {
-        let mut draft = Page::default();
-        for line in lines {
-            let mut text = line.text.as_str();
-            while !text.is_empty() {
-                let end = text
-                    .char_indices()
-                    .nth(MAX_CHARS)
-                    .map_or(text.len(), |(i, _)| i);
-                draft.row(page, &text[..end], &[line.rect]);
-                text = &text[end..];
-            }
-        }
-        self.insert(draft)
+        self.insert(Page::from_lines(page, lines))
     }
 
     pub(super) fn full(&self) -> bool {
