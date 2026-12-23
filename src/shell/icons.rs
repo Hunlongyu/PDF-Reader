@@ -53,6 +53,8 @@ macro_rules! symbols {
 
 symbols! {
     #[cfg(feature = "pro")]
+    Stats(1.8) => "M2.5 17.5H17.5 M4.5 14V9.5 M10 14V2.5 M15.5 14V6",
+    #[cfg(feature = "pro")]
     Proxy(1.55) => "M8 2H12Q13 2 13 3V6Q13 7 12 7H8Q7 7 7 6V3Q7 2 8 2Z M10 7V10 M4.5 13V10H15.5V13 M2 13H7V18H2Z M13 13H18V18H13Z",
     Back(1.9) => "M17 10H3 M9.3 3.7L3 10L9.3 16.3",
     Forward(1.9) => "M3 10H17 M10.7 3.7L17 10L10.7 16.3",

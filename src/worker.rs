@@ -792,6 +792,9 @@ impl<'a> Session<'a> {
                 // contains the native rows, so each match is counted once.
                 let options = crate::protocol::FindOptions {
                     match_case: true,
+                    // "hill" inside "uphill" is not a second hit. PDFium's
+                    // whole-word option is unsuitable for unspaced CJK.
+                    whole_word: phrase.bytes().all(|b| b.is_ascii_alphanumeric()),
                     ..Default::default()
                 };
                 let hits = if self.doc.check_copy_permission().is_err() {

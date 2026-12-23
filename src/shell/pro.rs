@@ -9,6 +9,7 @@ use std::sync::{
 
 mod archive;
 mod automatic;
+mod batches;
 mod book;
 mod chat_settings;
 mod config;
@@ -17,6 +18,7 @@ mod markdown;
 mod ocr;
 mod offsets;
 mod proxy_settings;
+mod summary;
 #[cfg(feature = "bench-stages")]
 mod switch_bench;
 mod view;
@@ -29,6 +31,13 @@ pub(super) use proxy_settings::proxy_settings;
 pub(super) use view::{chat, translation};
 
 type Revision = [u8; 32];
+
+#[derive(Default, Copy, Clone, PartialEq)]
+enum AiMode {
+    #[default]
+    Chat,
+    Summary,
+}
 
 #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 struct Excerpt {
@@ -92,6 +101,8 @@ pub(super) struct Document {
     languages: Option<(&'static str, &'static str)>,
     translation: Option<(String, String)>,
     book: book::Draft,
+    summary: summary::Draft,
+    ai_mode: AiMode,
     recognized: String,
     recognized_source: Option<(usize, crate::ocr::Tier)>,
 }
@@ -329,6 +340,8 @@ pub(super) struct Workspace {
     chat: Job,
     translate: Job,
     book: book::Book,
+    summary: summary::Summary,
+    ai_mode: Signal<AiMode>,
     recognition: Job,
     region: Signal<Option<u64>>,
     recognized: Signal<String>,
@@ -378,6 +391,8 @@ impl Workspace {
             chat: Job::new(),
             translate: Job::new(),
             book: book::Book::new(),
+            summary: summary::Summary::new(),
+            ai_mode: signal(AiMode::Chat),
             recognition: Job::new(),
             region: signal(None),
             recognized: signal(String::new()),
@@ -408,6 +423,8 @@ impl Workspace {
 
     pub(super) fn refresh(self, replaced: bool) {
         self.book.restore(self, book::Draft::default());
+        self.summary.restore(summary::Draft::default());
+        self.ai_mode.set(AiMode::Chat);
         self.pending_selection.replace(None);
         self.region.set(None);
         self.recognition.cancel();
@@ -437,6 +454,8 @@ impl Workspace {
             chat: self.chat.suspend(),
             translate: self.translate.suspend(),
             book: self.book.snapshot(),
+            summary: self.summary.snapshot(),
+            ai_mode: self.ai_mode.get_untracked(),
             recognition: self.recognition.suspend(),
             whole: self.whole.get_untracked(),
             page_range: self.page_range.get_untracked(),
@@ -506,6 +525,8 @@ impl Workspace {
         self.chat.resume(doc.chat);
         self.translate.resume(doc.translate);
         self.book.restore(self, doc.book);
+        self.summary.restore(doc.summary);
+        self.ai_mode.set(doc.ai_mode);
         self.recognition.resume(doc.recognition);
     }
 
@@ -741,6 +762,9 @@ impl Ui {
     }
 
     pub(super) fn cancel_tool(self, tab: Tab) {
+        if tab == Tab::Chat {
+            self.pro.summary.pause();
+        }
         if self.pro.pending_selection.get() == Some(tab) {
             self.pro.pending_selection.replace(None);
         }
@@ -769,6 +793,7 @@ impl Ui {
             self.pro.book.mode.set(book::Mode::Single);
         }
         if tab == Tab::Chat {
+            self.pro.ai_mode.set(AiMode::Chat);
             self.pro.whole.set(false);
             self.pro.page_range.set(String::new());
             self.pro.excerpt.set(None);

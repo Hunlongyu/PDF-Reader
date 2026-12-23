@@ -79,7 +79,7 @@ fn setup(ui: Ui, editing: Signal<bool>) -> View {
                         b.error.set(None);
                     }),
             ),
-            Scope::Chapter => chapters(ui),
+            Scope::Chapter => chapters(ui, b.chapter, b.error, "pro.book.no_chapters"),
         }))
         .child(
             text(|| t!("pro.book.terms"))
@@ -136,22 +136,27 @@ fn setup(ui: Ui, editing: Signal<bool>) -> View {
         )
 }
 
-fn chapters(ui: Ui) -> View {
+pub(in crate::shell::pro) fn chapters(
+    ui: Ui,
+    index: Signal<usize>,
+    error: Signal<Option<&'static str>>,
+    empty: &'static str,
+) -> View {
     let b = ui.pro.book;
-    if b.chapters.with_untracked(Option::is_none) && b.outline_id.get().is_none() {
-        let id = ui.pro.next_id();
-        b.outline_id.replace(Some(id));
-        ui.viewport.command("translationChapters", json!(id));
-    }
+    b.request_chapters(ui);
     let expanded = signal(false);
-    let block = signal(b.chapter.get_untracked() / 6);
+    let block = signal(index.get_untracked() / 6);
+    effect(move || {
+        b.chapters.with(|_| ());
+        block.set(index.get() / 6);
+    });
     view().child(dynamic(move || {
         b.chapters.with(|chapters| {
             let Some(items) = chapters else {
                 return note(t!("pro.reading"));
             };
-            let Some(selected) = items.get(b.chapter.get()) else {
-                return note(t!("pro.book.no_chapters"));
+            let Some(selected) = items.get(index.get()) else {
+                return note(t!(empty));
             };
             let mut panel = view().gap(px(4.)).child(
                 row()
@@ -187,9 +192,9 @@ fn chapters(ui: Ui) -> View {
                             .role(AccessibilityRole::Button)
                             .hover(|s| s.bg(HOVER))
                             .on_press(move || {
-                                b.chapter.set(i);
+                                index.set(i);
                                 expanded.set(false);
-                                b.error.set(None);
+                                error.set(None);
                             })
                             .child(
                                 text(c.title.clone())
@@ -214,7 +219,7 @@ fn chapters(ui: Ui) -> View {
     }))
 }
 
-fn pager(index: Signal<usize>, count: usize) -> View {
+pub(in crate::shell::pro) fn pager(index: Signal<usize>, count: usize) -> View {
     row()
         .justify_between()
         .child(
@@ -249,8 +254,14 @@ fn review(ui: Ui, stage: Stage, editing: Signal<bool>) -> View {
                 items
                     .as_ref()
                     .and_then(|v| v.get(b.chapter.get_untracked()))
+                    .filter(|c| p.pages.first() == Some(&c.start) && p.pages.last() == Some(&c.end))
                     .map(|c| format!("{} ({}–{})", c.title, c.start + 1, c.end + 1))
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| {
+                        t!(
+                            "find.page",
+                            page = format!("{}–{}", p.pages[0] + 1, p.pages.last().unwrap() + 1)
+                        )
+                    })
             }),
         };
         let (remaining, chars) = p.remaining();

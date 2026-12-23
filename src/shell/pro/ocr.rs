@@ -107,6 +107,7 @@ impl Models {
         let p = ui.pro;
         p.recognition.cancel();
         p.book.reset();
+        p.summary.reset();
         if p.chat.progress.get_untracked().is_some() {
             p.chat.cancel();
         }

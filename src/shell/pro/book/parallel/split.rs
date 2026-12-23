@@ -292,7 +292,7 @@ fn paragraph(ui: Ui, page: &Page, index: usize, rect: paper::Block) -> View {
     });
     let highlight = computed(move || {
         if s.current.with(|p| p.as_ref().is_some_and(|p| p.id == id)) {
-            s.highlight(b, index, answer.get().as_deref())
+            s.highlight(b, index)
         } else {
             Highlight::None
         }
@@ -300,10 +300,7 @@ fn paragraph(ui: Ui, page: &Page, index: usize, rect: paper::Block) -> View {
     let (w, h, size) = (rect.width, rect.height, rect.font);
     // Center the font's ink rather than its line box. The native text
     // engine leaves a small ascender allowance above the glyphs.
-    view()
-        .absolute()
-        .left(px(rect.x))
-        .top(px((rect.y - size * 0.08).max(0.)))
+    let line = view()
         .w(px(w))
         .h(px(h))
         .overflow_hidden()
@@ -348,7 +345,31 @@ fn paragraph(ui: Ui, page: &Page, index: usize, rect: paper::Block) -> View {
                     .number_of_lines(0u32)
                     .shrink_to_fit(0.25),
             )
-        }))
+        }));
+    let height = size.min(18.);
+    view()
+        .absolute()
+        .left(px(rect.x))
+        .top(px((rect.y - size * 0.08).max(0.)))
+        .w(px(w))
+        .h(px(h))
+        .child(line)
+        .child(
+            view()
+                .absolute()
+                .left(px(-5.5))
+                .top(px((size * 1.2 - height) * 0.5))
+                .w(px(2.5))
+                .h(px(height))
+                .pointer_events(PointerEvents::None)
+                .bg(move || {
+                    if highlight.get() == Highlight::Marker && !s.reverse.get() {
+                        AdaptiveColor::rgb(0xf59e0b, 0xf59e0b)
+                    } else {
+                        CLEAR
+                    }
+                }),
+        )
 }
 
 #[cfg(test)]

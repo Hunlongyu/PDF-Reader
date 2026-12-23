@@ -276,6 +276,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link 0.2.1",
 ]
 
@@ -2005,8 +2006,9 @@ dependencies = [
 
 [[package]]
 name = "pdf-reader"
-version = "0.5.1"
+version = "0.6.1"
 dependencies = [
+ "chrono",
  "dispatch2",
  "icu_segmenter",
  "image",

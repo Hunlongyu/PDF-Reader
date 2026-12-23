@@ -3,8 +3,9 @@
 mod models;
 mod paragraphs;
 mod stream;
+pub(crate) mod summary;
 pub(crate) use models::{chat_endpoint, list_models};
-pub(crate) use paragraphs::{translate_paragraphs, unique_phrase};
+pub(crate) use paragraphs::{ParagraphMode, translate_paragraphs, unique_phrase};
 
 use crate::{proxy::Proxy, web_url::WebUrl};
 use serde_json::{Value, json};
@@ -165,7 +166,14 @@ impl Task {
                 source,
                 target,
                 deepl,
-            } => return paragraphs::payload(&[text], &source, &target, deepl, model),
+            } => {
+                let mode = if deepl {
+                    ParagraphMode::DeepL
+                } else {
+                    ParagraphMode::Plain
+                };
+                return paragraphs::payload(&[text], &source, &target, mode, model);
+            }
         };
         completion(model, messages)
     }

@@ -87,6 +87,8 @@ impl Preferences {
 enum Page {
     General,
     Reading,
+    #[cfg(feature = "pro")]
+    Stats,
     Toolbar,
     #[cfg(feature = "pro")]
     Ai,
@@ -106,6 +108,8 @@ impl Page {
         t!(match self {
             Self::General => "settings.general",
             Self::Reading => "settings.reading",
+            #[cfg(feature = "pro")]
+            Self::Stats => "pro.stats.title",
             Self::Toolbar => "settings.toolbar",
             #[cfg(feature = "pro")]
             Self::Ai => "pro.settings",
@@ -124,6 +128,8 @@ impl Page {
         match self {
             Self::General => general(ui),
             Self::Reading => reading(ui),
+            #[cfg(feature = "pro")]
+            Self::Stats => stats::page(ui),
             Self::Toolbar => toolbar_settings(ui.preferences.toolbar),
             #[cfg(feature = "pro")]
             Self::Ai => pro::ai_settings(ui),
@@ -151,7 +157,7 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
         .flex_none()
         .h(|| {
             px(if cfg!(feature = "pro") {
-                ((popup::available_height() - popup::HEADER_HEIGHT - 56.) / 10.).clamp(24., 41.)
+                ((popup::available_height() - popup::HEADER_HEIGHT - 58.) / 11.).clamp(18., 41.)
             } else if compact() {
                 36.
             } else {
@@ -187,6 +193,10 @@ fn nav_item(current: Signal<Page>, target: Page, glyph: Icon) -> View {
                 if target == Page::Ocr && i18n::display_locale().language() != "zh" {
                     return t!("pro.ocr.short");
                 }
+                #[cfg(feature = "pro")]
+                if target == Page::Stats && i18n::display_locale().language() != "zh" {
+                    return t!("pro.stats.short");
+                }
                 target.title()
             })
             .text_size(px(HEADING))
@@ -211,8 +221,10 @@ fn rail(current: Signal<Page>, update: Updater) -> View {
                 .child(popup::heading(|| t!("settings.title"))),
         )
         .child(nav_item(current, Page::General, Icon::Settings))
-        .child(nav_item(current, Page::Reading, Icon::Document))
-        .child(nav_item(current, Page::Toolbar, Icon::Results));
+        .child(nav_item(current, Page::Reading, Icon::Document));
+    #[cfg(feature = "pro")]
+    let rail = rail.child(nav_item(current, Page::Stats, Icon::Stats));
+    let rail = rail.child(nav_item(current, Page::Toolbar, Icon::Results));
     #[cfg(feature = "pro")]
     let rail = rail
         .child(nav_item(current, Page::Ai, Icon::Sparkles))
@@ -235,6 +247,7 @@ pub(super) fn dialog(ui: Ui) -> Dialog {
         Some(panel::Tab::Chat) => Page::Ai,
         Some(panel::Tab::Translate) => Page::Translation,
         Some(panel::Tab::Ocr) => Page::Ocr,
+        _ if ui.stats.requested.replace(false) => Page::Stats,
         _ => first,
     };
     let page = signal(first);
@@ -478,17 +491,17 @@ pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
 }
 
 #[cfg(feature = "pro")]
-pub(super) fn panel_choices<T: Copy + PartialEq + 'static>(
+pub(super) fn panel_choices<T: Copy + PartialEq + 'static, const N: usize>(
     ui: Ui,
     title: &'static str,
     current: Signal<T>,
-    items: [(T, &'static str); 3],
+    items: [(T, &'static str); N],
     select: impl Fn(T) + Copy + 'static,
 ) -> View {
     // Reserve the resize handle, panel insets and the radio group padding.
     let width = computed(move || {
         ui.state
-            .with(|s| ((s.panel_width as f32 - 33.) / 3.).clamp(60., 118.))
+            .with(|s| ((s.panel_width as f32 - 33.).min(354.) / N as f32).max(60.))
     });
     sized_choices(title, current, items, select, move || px(width.get()))
 }

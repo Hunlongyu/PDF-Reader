@@ -178,8 +178,13 @@ impl Reader {
                 }
             }
             #[cfg(feature = "pro")]
-            for &r in self.parallel_marks(t.page) {
-                c.tint(map(r), 0x4285fa, 0.34);
+            match self.parallel_marks(t.page, l) {
+                parallel::Overlay::Marker(r) => c.fill(map(r), 0xf59e0b),
+                parallel::Overlay::Text(rects) => {
+                    for &r in rects {
+                        c.tint(map(r), 0x4285fa, 0.34);
+                    }
+                }
             }
             for &r in self.selection.highlights(t.page) {
                 c.tint(map(r), 0x4285fa, 0.34)

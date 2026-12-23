@@ -1,11 +1,12 @@
 use super::{Revision, segments};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const LIMIT: &str = "pro.book.limit";
 const SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const ANSWER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PAIRS: usize = 4096;
 const ENTRY_BYTES: usize = 96;
 // One service reply (512 KiB) plus locally restored glossary terms. Reclaim
 // in batches so a full cache doesn't need sorting after each small reply.
@@ -53,6 +54,7 @@ pub(super) struct Memory {
     answers: HashMap<Revision, Arc<str>>,
     // Optional alignments contain source fragments. Never serialize them.
     alignments: HashMap<Revision, Vec<(String, String)>>,
+    pair_order: VecDeque<Revision>,
     pair_count: usize,
     bytes: usize,
 }
@@ -121,19 +123,29 @@ impl Memory {
     fn drop_pairs(&mut self, key: &Revision) {
         if let Some(pairs) = self.alignments.remove(key) {
             self.pair_count -= pairs.len();
+            // The usual eviction is at the front. On replacement, remove
+            // the previous entry so it cannot evict the refreshed hints.
+            if let Some(i) = self.pair_order.iter().position(|k| k == key) {
+                self.pair_order.remove(i);
+            }
         }
     }
 
     pub(super) fn remember_pairs(&mut self, key: Revision, pairs: Vec<(String, String)>) {
         self.drop_pairs(&key);
         // Each side is bounded to 48 characters by the service parser.
-        if !pairs.is_empty()
-            && self.pair_count + pairs.len() <= 4096
-            && self.answers.contains_key(&key)
-        {
-            self.pair_count += pairs.len();
-            self.alignments.insert(key, pairs);
+        if pairs.is_empty() || pairs.len() > MAX_PAIRS || !self.answers.contains_key(&key) {
+            return;
         }
+        // Keep recent paragraphs usable throughout a long book. Dropping
+        // alignment hints never invalidates a paid translation.
+        while self.pair_count + pairs.len() > MAX_PAIRS {
+            let oldest = self.pair_order[0];
+            self.drop_pairs(&oldest);
+        }
+        self.pair_count += pairs.len();
+        self.pair_order.push_back(key);
+        self.alignments.insert(key, pairs);
     }
 
     pub(super) fn pairs(&self, key: &Revision) -> &[(String, String)] {
@@ -370,6 +382,34 @@ mod tests {
         memory.make_room(ANSWER_BYTES, |_| false);
         assert!(memory.pairs(&key).is_empty());
         assert_eq!(memory.pair_count, 0);
+        assert!(memory.pair_order.is_empty());
+    }
+
+    #[test]
+    fn new_pairs_displace_oldest_rows_without_discarding_translations() {
+        let mut memory = Memory::default();
+        let key = |n: usize| Revision::from(Sha256::digest(n.to_le_bytes()));
+        let pairs = |n| vec![("river".into(), "河".into()); n];
+        for i in 0..MAX_PAIRS / 2 {
+            memory.insert(key(i), "河".into()).unwrap();
+            memory.remember_pairs(key(i), pairs(2));
+        }
+        assert_eq!(memory.pair_count, MAX_PAIRS);
+        memory.remember_pairs(key(0), pairs(2)); // Refresh the oldest row.
+        assert_eq!(memory.pair_order.len(), MAX_PAIRS / 2);
+        let new = key(MAX_PAIRS);
+        memory.remember_pairs(new, pairs(3)); // No corresponding answer.
+        assert_eq!(memory.pair_count, MAX_PAIRS);
+        memory.insert(new, "河".into()).unwrap();
+        memory.remember_pairs(new, pairs(3));
+        assert_eq!(memory.pair_count, MAX_PAIRS - 1);
+        assert_eq!(memory.pairs(&key(0)), pairs(2));
+        assert_eq!(memory.pairs(&new), pairs(3));
+        for i in [1, 2] {
+            assert!(memory.pairs(&key(i)).is_empty());
+            assert_eq!(memory.answer(&key(i)).as_deref(), Some("河"));
+        }
+        assert_eq!(memory.pair_order.len(), memory.alignments.len());
     }
 
     #[test]

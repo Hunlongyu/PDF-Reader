@@ -3,25 +3,49 @@
 use super::*;
 use crate::ocr::Tier;
 use crate::protocol::{MAX_PASSAGE_CHARS, MAX_PASSAGE_RECTS, Passage, TranslationSource};
+use std::collections::VecDeque;
 
 // Preserve the three-item command for whole-document translation.
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct PageRequest(u64, usize, Option<Tier>, #[serde(default)] bool);
 
 #[derive(Default)]
 pub(super) struct Pending {
-    page: Option<(u64, usize)>,
-    passages: bool,
+    // The worker has one slot. Only the front is in flight, even when
+    // translation and summary tools request the same page.
+    pages: VecDeque<PageRequest>,
     chapters: Option<u64>,
 }
 
 impl Pending {
-    fn take_page(&mut self, id: u64, page: usize) -> bool {
-        if self.page != Some((id, page)) {
-            return false;
+    fn enqueue(&mut self, request: PageRequest) -> bool {
+        self.pages.push_back(request);
+        self.pages.len() == 1
+    }
+
+    fn take_page(&mut self, id: u64, page: usize) -> Option<PageRequest> {
+        let front = self.pages.front()?;
+        if (front.0, front.1) != (id, page) {
+            return None;
         }
-        self.page = None;
-        true
+        self.pages.pop_front()
+    }
+
+    // Only cancelling the front requires a worker message and another dispatch.
+    fn cancel_page(&mut self, id: u64) -> bool {
+        let Some(index) = self.pages.iter().position(|request| request.0 == id) else {
+            return false;
+        };
+        self.pages.remove(index);
+        index == 0
+    }
+
+    fn fail_pages(&mut self, error: &'static str) -> impl Iterator<Item = Value> {
+        self.pages
+            .drain(..)
+            .map(move |PageRequest(id, page, _, passages)| {
+                payload(id, page, passages, Err(error.into()))
+            })
     }
 }
 
@@ -119,7 +143,7 @@ fn payload(
 
 impl Reader {
     pub(super) fn read_translation_page(&mut self, arg: &Value) {
-        let Ok(PageRequest(id, page, tier, passages)) = PageRequest::deserialize(arg) else {
+        let Ok(request) = PageRequest::deserialize(arg) else {
             if let Some(id) = arg.get(0).and_then(Value::as_u64) {
                 let page = arg.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
                 self.cx.emit(
@@ -134,43 +158,52 @@ impl Reader {
             }
             return;
         };
-        if let Some((previous, _)) = self.translation.page {
-            self.cancel_translation_page(previous);
+        if self.translation.enqueue(request) {
+            self.start_translation_page();
         }
-        self.translation.page = Some((id, page));
-        self.translation.passages = passages;
-        let result = match (&self.worker, &self.layout) {
-            (Some((tx, _)), Some(layout)) if page < layout.pages.len() => tx
+    }
+
+    fn start_translation_page(&mut self) {
+        while let Some(&PageRequest(id, page, tier, passages)) = self.translation.pages.front() {
+            let (Some((tx, _)), Some(layout)) = (&self.worker, &self.layout) else {
+                return self.fail_translation_page("pdf.read_text");
+            };
+            if page >= layout.pages.len() {
+                self.translation.pages.pop_front();
+                self.cx.emit(
+                    "translationPage",
+                    payload(id, page, passages, Err("pdf.page_index".into())),
+                );
+                continue;
+            }
+            if tx
                 .send(Request::TranslationPage {
                     id,
                     page,
                     tier,
                     passages,
                 })
-                .map_err(|_| "pdf.renderer_lost"),
-            (Some(_), Some(_)) => Err("pdf.page_index"),
-            _ => Err("pdf.read_text"),
-        };
-        if let Err(error) = result {
-            self.translation_reply(id, page, Err(error.into()));
+                .is_err()
+            {
+                self.fail_translation_page("pdf.renderer_lost");
+            }
+            break;
         }
     }
 
     pub(super) fn cancel_translation_page(&mut self, id: u64) {
-        if self
-            .translation
-            .page
-            .is_some_and(|(active, _)| active == id)
-        {
-            self.translation.page = None;
+        if self.translation.cancel_page(id) {
             self.send(Request::CancelTranslationPage(id));
+            self.start_translation_page();
         }
     }
 
     pub(super) fn fail_translation_page(&mut self, error: &'static str) {
-        if let Some((id, page)) = self.translation.page {
+        if let Some(&PageRequest(id, ..)) = self.translation.pages.front() {
             self.send(Request::CancelTranslationPage(id));
-            self.translation_reply(id, page, Err(error.into()));
+        }
+        for reply in self.translation.fail_pages(error) {
+            self.cx.emit("translationPage", reply);
         }
     }
 
@@ -180,11 +213,10 @@ impl Reader {
         page: usize,
         result: Result<(TranslationSource, bool), PdfError>,
     ) {
-        if self.translation.take_page(id, page) {
-            self.cx.emit(
-                "translationPage",
-                payload(id, page, self.translation.passages, result),
-            );
+        if let Some(PageRequest(_, _, _, passages)) = self.translation.take_page(id, page) {
+            self.cx
+                .emit("translationPage", payload(id, page, passages, result));
+            self.start_translation_page();
         }
     }
 
@@ -319,15 +351,66 @@ mod tests {
     #[test]
     fn only_one_reply_can_satisfy_the_current_id_and_page() {
         let mut pending = Pending {
-            page: Some((17, 12)),
             chapters: Some(18),
             ..Default::default()
         };
-        assert!(!pending.take_page(16, 12));
-        assert!(!pending.take_page(17, 13));
-        assert!(pending.take_page(17, 12));
-        assert!(!pending.take_page(17, 12));
+        assert!(pending.enqueue(PageRequest(17, 12, None, false)));
+        assert!(!pending.enqueue(PageRequest(19, 12, Some(Tier::Small), true)));
+        assert!(pending.take_page(19, 12).is_none());
+        assert!(pending.take_page(17, 13).is_none());
+        assert!(pending.take_page(17, 12).is_some());
+        assert!(pending.take_page(17, 12).is_none());
+        assert!(matches!(
+            pending.take_page(19, 12),
+            Some(PageRequest(19, 12, Some(Tier::Small), true))
+        ));
         assert_eq!(pending.chapters, Some(18));
+    }
+
+    #[test]
+    fn only_cancelling_the_active_read_advances_the_worker() {
+        let mut pending = Pending::default();
+        assert!(pending.enqueue(PageRequest(1, 0, None, true)));
+        assert!(!pending.enqueue(PageRequest(2, 1, None, false)));
+        assert!(!pending.enqueue(PageRequest(3, 2, None, true)));
+        assert!(!pending.cancel_page(2));
+        assert!(!pending.cancel_page(42));
+        assert!(pending.cancel_page(1));
+        assert!(pending.take_page(1, 0).is_none());
+        assert!(pending.take_page(3, 2).is_some());
+        assert!(pending.pages.is_empty());
+    }
+
+    #[test]
+    fn renderer_loss_or_model_reset_fails_every_read_in_its_own_mode() {
+        for error in ["pdf.renderer_lost", "pdf.cancelled"] {
+            let mut pending = Pending::default();
+            pending.enqueue(PageRequest(1, 0, None, true));
+            pending.enqueue(PageRequest(2, 1, None, false));
+            let replies: Vec<_> = pending.fail_pages(error).collect();
+            assert_eq!(
+                replies,
+                [
+                    json!({"id":1,"page":0,"passages":[],"error":error,"partial":false}),
+                    json!({"id":2,"page":1,"text":"","error":error,"partial":false}),
+                ]
+            );
+            assert!(pending.enqueue(PageRequest(3, 0, None, false)));
+            assert!(pending.take_page(1, 0).is_none());
+            assert!(pending.take_page(3, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn switching_documents_discards_the_active_read_and_waiters() {
+        let mut pending = Pending::default();
+        pending.enqueue(PageRequest(1, 0, None, true));
+        pending.enqueue(PageRequest(2, 1, None, false));
+        pending = Pending::default();
+        assert!(pending.enqueue(PageRequest(3, 0, None, false)));
+        assert!(pending.take_page(1, 0).is_none());
+        assert!(pending.take_page(3, 0).is_some());
+        assert!(pending.pages.is_empty());
     }
 
     #[test]

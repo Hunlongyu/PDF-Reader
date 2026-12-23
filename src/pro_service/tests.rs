@@ -51,7 +51,7 @@ fn probe(deepl: bool, status: u16, reply: &str) -> (Result<(), &'static str>, St
     })
 }
 
-fn capture<R: Send + 'static>(
+pub(super) fn capture<R: Send + 'static>(
     expected: &str,
     status: u16,
     reply: &str,

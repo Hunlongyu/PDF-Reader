@@ -56,8 +56,11 @@ fn percentage(page: usize, count: usize) -> String {
     }
 }
 
-fn progress(page: usize, count: usize) -> View {
-    let hint_text = move || t!("home.progress", page = page, count = count);
+pub(super) fn progress(
+    page: usize,
+    count: usize,
+    hint_text: impl Fn() -> String + Copy + 'static,
+) -> View {
     view()
         .flex_none()
         .w(px(52.))
@@ -153,7 +156,9 @@ fn file_row(ui: Ui, path: &Path, opened: bool, narrow: bool) -> View {
         ))
         .child(details.flex_1().min_w(px(0.)));
     if let Some((page, count)) = ui.reading_progress(path) {
-        file = file.child(progress(page, count));
+        file = file.child(progress(page, count, move || {
+            t!("home.progress", page = page, count = count)
+        }));
     }
     // Keep the remove button in the tab order without shifting the filename.
     row()
@@ -191,6 +196,13 @@ fn history(ui: Ui, narrow: bool) -> View {
 
 pub(super) fn page(ui: Ui) -> View {
     let narrow = computed(|| window().width.0 < 760.);
+    let controls = row().gap(px(6.));
+    #[cfg(feature = "pro")]
+    let controls = controls.child(stats::shortcut(ui));
+    let controls = controls.child(when(
+        move || ui.recent.with(|files| !files.paths().is_empty()),
+        move || tab_menu::clear_recent(ui),
+    ));
     let list = scroll()
         .flex_1()
         .min_h(px(0.))
@@ -227,10 +239,7 @@ pub(super) fn page(ui: Ui) -> View {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(INK),
                         )
-                        .child(when(
-                            move || ui.recent.with(|files| !files.paths().is_empty()),
-                            move || tab_menu::clear_recent(ui),
-                        )),
+                        .child(controls),
                 )
                 .child(list),
         )

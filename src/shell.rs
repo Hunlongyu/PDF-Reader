@@ -12,6 +12,8 @@ mod properties;
 mod recent;
 mod session;
 mod settings;
+#[cfg(feature = "pro")]
+mod stats;
 mod storage_mode;
 #[cfg(feature = "pro")]
 pub(crate) use storage_mode::ocr_dir;
@@ -179,6 +181,8 @@ struct Ui {
     tab_context: Signal<Option<(usize, Point<Points>)>>,
     recent: Signal<RecentFiles>,
     session: Stored<session::Reading>,
+    #[cfg(feature = "pro")]
+    stats: stats::Stats,
     remember_recent: Signal<bool>,
     page: Signal<String>,
     page_edit: Signal<bool>,
@@ -356,7 +360,13 @@ impl Ui {
 
     fn on_event(self, event: &NativeEvent) {
         match event.name.as_ref() {
-            "position" => self.position_changed(&event.data),
+            #[cfg(feature = "pro")]
+            "readingActivity" => self.stats.activity(),
+            "position" => {
+                #[cfg(feature = "pro")]
+                self.stats.activity();
+                self.position_changed(&event.data)
+            }
             "openFailed" => {
                 if let Some(path) = event.data.as_str() {
                     self.session
@@ -697,6 +707,8 @@ impl Ui {
             }
             on_key_with(key, options, move |_| {
                 if !self.dialog_open() && self.password.with(Option::is_none) {
+                    #[cfg(feature = "pro")]
+                    self.stats.activity();
                     if self.tab_context.with(Option::is_some) {
                         if close_tab {
                             tab_context::close_target(self);
@@ -945,6 +957,8 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         tab_context: signal(None),
         recent: signal(recent),
         session: stored(reading),
+        #[cfg(feature = "pro")]
+        stats: stats::Stats::new(),
         remember_recent: signal(Storage::get_item(REMEMBER_KEY).as_deref() != Some("false")),
         page: signal(String::new()),
         page_edit: signal(false),
@@ -987,18 +1001,30 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
     window::remember(ui.window.get());
     let startup = json!(ui.startup());
     desktop::on_app_quit(move || {
+        #[cfg(feature = "pro")]
+        ui.stats.stop();
         ui.flush_reading();
         async {}
     });
-    ui.window.get().on_close_press(move |_| ui.flush_reading());
+    ui.window.get().on_close_press(move |_| {
+        #[cfg(feature = "pro")]
+        ui.stats.stop();
+        ui.flush_reading();
+    });
     ui.keys();
     storage_mode::warn_if_unwritable();
     ui.watch_properties();
     #[cfg(feature = "pro")]
     ui.watch_translation();
+    #[cfg(feature = "pro")]
+    ui.watch_ai_batches();
+    #[cfg(feature = "pro")]
+    ui.watch_stats();
     // NSH's on_back_press targets the host, not a desktop::window.
     // Handle both X buttons once, on release, at the window root.
     let mouse_up = move |event: &MouseEvent| {
+        #[cfg(feature = "pro")]
+        ui.stats.activity();
         if let Some(command) = ui.state.with(|s| mouse_history(event, s))
             && !ui.dialog_open()
             && !ui.picker.get()

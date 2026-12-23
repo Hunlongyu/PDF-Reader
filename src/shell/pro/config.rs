@@ -63,7 +63,7 @@ impl PanelModels {
 }
 
 impl Route {
-    pub(super) fn translation_id(&self, config: Config) -> String {
+    pub(super) fn service_id(&self, config: Config) -> String {
         let account = self.connection.account(self.source);
         let version = config
             .key_versions
@@ -224,6 +224,7 @@ impl Config {
 
     fn invalidate(self, ui: Ui, tab: Tab) {
         if tab == Tab::Chat {
+            ui.pro.summary.reset();
             self.chat_revision.replace(self.defaults.with(|d| {
                 d.chat_revision = d.chat_revision.wrapping_add(1);
                 d.chat_revision

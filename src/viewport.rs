@@ -817,11 +817,21 @@ impl Viewport {
         if !s.wheel(e) {
             return false;
         }
+        // For a rotated page the saved reading position may carry only a
+        // page number, so scrolling within it need not emit "position".
+        #[cfg(feature = "pro")]
+        if s.layout.as_ref().is_some_and(|l| l.rotation != 0) {
+            s.cx.emit("readingActivity", Value::Null);
+        }
         s.cx.redraw();
         true
     }
     fn handle_pointer(&self, e: &Pointer) {
         let mut s = self.reader.borrow_mut();
+        #[cfg(feature = "pro")]
+        if matches!(e.kind, PointerKind::Down) {
+            s.cx.emit("readingActivity", Value::Null);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             // AppKit and GTK deliver current modifiers with each move.

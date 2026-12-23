@@ -12,7 +12,7 @@ mod segments;
 #[cfg(test)]
 mod tests;
 
-pub(super) use controls::{cache_settings, controls};
+pub(super) use controls::{cache_settings, chapters, controls, pager};
 pub(super) use parallel::panel as parallel_panel;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -35,10 +35,10 @@ enum Scope {
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
-struct Chapter {
-    title: String,
-    start: usize,
-    end: usize,
+pub(super) struct Chapter {
+    pub(super) title: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,7 +92,7 @@ pub(super) struct Book {
     range: Signal<String>,
     terms: Signal<String>,
     chapter: Signal<usize>,
-    chapters: Signal<Option<Vec<Chapter>>>,
+    pub(super) chapters: Signal<Option<Vec<Chapter>>>,
     outline_id: Stored<Option<u64>>,
     plan: Stored<Option<Plan>>,
     memory: Stored<Memory>,
@@ -145,6 +145,18 @@ impl Book {
             writer: stored(Arc::new(AtomicBool::new(true))),
             workers: signal(0),
             started: stored(None),
+        }
+    }
+
+    pub(super) fn reading(self) -> bool {
+        self.stage.get() == Stage::Reading
+    }
+
+    pub(super) fn request_chapters(self, ui: Ui) {
+        if self.chapters.with_untracked(Option::is_none) && self.outline_id.get().is_none() {
+            let id = ui.pro.next_id();
+            self.outline_id.replace(Some(id));
+            ui.viewport.command("translationChapters", json!(id));
         }
     }
 
@@ -208,7 +220,7 @@ impl Book {
                 && p.installed_tier() == id.tier
                 && p.config
                     .route(Tab::Translate)
-                    .is_some_and(|r| r.translation_id(p.config) == id.route)
+                    .is_some_and(|r| r.service_id(p.config) == id.route)
         });
     }
 
@@ -293,7 +305,7 @@ impl Book {
             doc,
             from,
             to,
-            route: route.translation_id(p.config),
+            route: route.service_id(p.config),
             tier: p.installed_tier(),
         })
     }
@@ -562,6 +574,9 @@ impl Book {
 
 impl Ui {
     pub(in crate::shell) fn translation_page(self, data: &Value) {
+        if self.pro.summary.receive(self, data) {
+            return;
+        }
         let b = self.pro.book;
         if b.parallel.receive(self, data) {
             return;

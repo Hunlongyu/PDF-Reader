@@ -118,29 +118,39 @@ fn citations(ui: Ui, sources: Vec<Passage>, skipped: Option<usize>) -> View {
                 .text_color(SUBTLE),
         );
     }
-    links.children(sources.into_iter().enumerate().map(move |(idx, source)| {
-        let page = source.page.saturating_add(1);
-        let title = move || format!("[{}] {}", idx + 1, t!("find.page", page = page));
-        let snippet: String = source.text.chars().take(72).collect();
-        row()
-            .gap(px(6.))
-            .h(px(26.))
-            .px(px(6.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .role(AccessibilityRole::Button)
-            .label(title)
-            .hover(|s| s.bg(HOVER))
-            .on_press(move || ui.viewport.command("showPassage", json!(source)))
-            .child(text(title).text_size(px(CONTROL)).text_color(ACCENT))
-            .child(
-                text(snippet.replace(['\r', '\n'], " "))
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(CONTROL))
-                    .text_color(SUBTLE),
-            )
-    }))
+    links.children(
+        sources
+            .into_iter()
+            .enumerate()
+            .map(move |(idx, source)| citation(ui, source, Some(idx + 1))),
+    )
+}
+
+pub(super) fn citation(ui: Ui, source: Passage, number: Option<usize>) -> View {
+    let page = source.page.saturating_add(1);
+    let title = move || match number {
+        Some(n) => format!("[{n}] {}", t!("find.page", page = page)),
+        None => t!("find.page", page = page),
+    };
+    let snippet: String = source.text.chars().take(72).collect();
+    row()
+        .gap(px(6.))
+        .h(px(26.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .role(AccessibilityRole::Button)
+        .label(title)
+        .hover(|s| s.bg(HOVER))
+        .on_press(move || ui.viewport.command("showPassage", json!(source)))
+        .child(text(title).text_size(px(CONTROL)).text_color(ACCENT))
+        .child(
+            text(snippet.replace(['\r', '\n'], " "))
+                .flex_1()
+                .truncate()
+                .text_size(px(CONTROL))
+                .text_color(SUBTLE),
+        )
 }
 
 fn services(ui: Ui, tab: Tab, editing: Signal<bool>, shown: Memo<bool>) -> View {
@@ -161,7 +171,12 @@ fn services(ui: Ui, tab: Tab, editing: Signal<bool>, shown: Memo<bool>) -> View 
         .child(config::selector(ui, tab, editing));
     if tab == Tab::Chat {
         line = line.child(when(
-            move || shown.get() && !editing.get() && p.turns.with(|t| !t.is_empty()),
+            move || {
+                shown.get()
+                    && p.ai_mode.get() == AiMode::Chat
+                    && !editing.get()
+                    && p.turns.with(|t| !t.is_empty())
+            },
             move || small_action("pro.clear", move || ui.clear_chat()),
         ));
     }
@@ -284,10 +299,41 @@ fn send_button(ui: Ui, tab: Tab, editing: Signal<bool>, job: JobDisplay) -> View
 pub(in crate::shell) fn chat(ui: Ui, shown: Memo<bool>) -> View {
     provide_context(PanelVisible(shown));
     let p = ui.pro;
+    p.preferences.restore_when_ready(ui, shown);
+    let active = held(shown, p.ai_mode);
+    let editing = signal(false);
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(
+            view()
+                .flex_none()
+                .px(px(PANEL_INSET))
+                .pb(px(8.))
+                .gap(px(4.))
+                .child(services(ui, Tab::Chat, editing, shown))
+                .child(row().child(settings::panel_choices(
+                    ui,
+                    "pro.tools",
+                    active,
+                    [
+                        (AiMode::Chat, "pro.chat"),
+                        (AiMode::Summary, "pro.summary.title"),
+                    ],
+                    move |active| p.ai_mode.set(active),
+                ))),
+        )
+        .child(dynamic(move || match active.get() {
+            AiMode::Chat => conversation(ui, shown, editing),
+            AiMode::Summary => summary::panel(ui, shown, editing),
+        }))
+}
+
+fn conversation(ui: Ui, shown: Memo<bool>, editing: Signal<bool>) -> View {
+    let p = ui.pro;
     let composer = element_ref();
     #[cfg(feature = "bench-stages")]
     p.observe_editor(composer, shown);
-    p.preferences.restore_when_ready(ui, shown);
     let turns = held(shown, p.turns);
     let job = JobDisplay::new(shown, p.chat);
     let JobDisplay {
@@ -300,7 +346,6 @@ pub(in crate::shell) fn chat(ui: Ui, shown: Memo<bool>) -> View {
     let whole = held(shown, p.whole);
     let excerpt = held(shown, p.excerpt);
     let inset = px(PANEL_INSET);
-    let editing = signal(false);
     let page = signal(None);
     effect(move || {
         if shown.get() {
@@ -311,7 +356,6 @@ pub(in crate::shell) fn chat(ui: Ui, shown: Memo<bool>) -> View {
         .flex_1()
         .min_h(px(0.))
         .pb(px(10.))
-        .child(services(ui, Tab::Chat, editing, shown).mx(inset))
         .child(
             // The scrollbar overlays the scroll view. Keep the gutter inside
             // it so the thumb uses the panel margin, clear of text and actions.

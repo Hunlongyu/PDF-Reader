@@ -1,6 +1,6 @@
 [package]
 name = "pdf-reader"
-version = "0.5.1"
+version = "0.6.1"
 edition = "2024"
 publish = false
 
@@ -8,6 +8,7 @@ publish = false
 # The existing reader is Lite. Opt in to Pro at compile time.
 default = []
 pro = [
+    "dep:chrono",
     "dep:ureq", "dep:native-tls",
     "dep:qppocr", "dep:nsh-base",
     "windows/Win32_Security_Credentials", "dep:security-framework",
@@ -16,6 +17,7 @@ pro = [
 bench-stages = []
 
 [dependencies]
+chrono = { version = "0.4.46", optional = true, default-features = false, features = ["clock", "std", "serde"] }
 nsh-base = { version = "=0.9.0", default-features = false, optional = true }
 qppocr = { version = "=0.5.0", default-features = false, features = ["std", "parallel"], optional = true }
 ureq = { version = "2.12.1", default-features = false, features = ["native-tls"], optional = true }

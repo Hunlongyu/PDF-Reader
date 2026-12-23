@@ -5,6 +5,7 @@ use super::*;
 use page::{Batch, Page};
 
 mod controls;
+mod lexicon;
 mod page;
 mod paper;
 mod selection;
@@ -315,7 +316,13 @@ impl Parallel {
         if id != focus.id {
             return Err("pro.book.changed");
         }
-        let deepl = route.deepl();
+        let mode = if route.deepl() {
+            pro_service::ParagraphMode::DeepL
+        } else if self.single.get() {
+            pro_service::ParagraphMode::Plain
+        } else {
+            pro_service::ParagraphMode::Numbered
+        };
         let service = p.config.service(route);
         let cancel = Arc::new(AtomicBool::new(false));
         self.flight.replace(Some(cancel.clone()));
@@ -337,7 +344,7 @@ impl Parallel {
                         batch.texts,
                         id.from,
                         id.to,
-                        deepl,
+                        mode,
                         &cancel,
                     )?;
                     if texts.len() != batch.keys.len() {
@@ -433,7 +440,7 @@ impl Ui {
         }
         let id = Identity {
             doc: doc.ok_or("pro.identity.failed")?,
-            route: route.translation_id(p.config),
+            route: route.service_id(p.config),
             from,
             to,
             tier: p.observed_tier(),

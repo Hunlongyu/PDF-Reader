@@ -1,5 +1,6 @@
 use super::*;
 use nsh_core::element::{Runtime, create_root};
+use selection::Highlight;
 
 fn focus() -> Focus {
     Focus {
@@ -32,6 +33,177 @@ fn page(number: usize, lines: &[&str]) -> Rc<Page> {
         &focus().id,
     )
     .unwrap()
+}
+
+fn aligned(page: &Page, rows: &[(&str, &[(&str, &str)])]) -> Memory {
+    let mut memory = Memory::default();
+    for (row, &(answer, pairs)) in page.rows.iter().zip(rows) {
+        memory.insert(row.key, answer.into()).unwrap();
+        memory.remember_pairs(
+            row.key,
+            pairs.iter().map(|&(a, b)| (a.into(), b.into())).collect(),
+        );
+    }
+    memory
+}
+
+fn both_ways(page: &Page, memory: &Memory, a: &str, b: &str) {
+    let answer = memory.answer(&page.rows[0].key).unwrap();
+    for (reverse, input, target, expected) in [
+        (false, a, answer.as_ref(), b),
+        (true, b, page.rows[0].source.text.as_str(), a),
+    ] {
+        let result = page.selection(memory, 0, input, reverse, &focus().id);
+        let Highlight::Term(span) = result else {
+            panic!("expected {expected:?} for {input:?}, got {result:?}");
+        };
+        assert_eq!(&target[span], expected);
+    }
+}
+
+#[test]
+fn missing_hints_use_the_actual_gloss_even_when_the_word_order_changes() {
+    let p = page(
+        0,
+        &["3.16  The little stream beneath the hill winds through the woods to the valley."],
+    );
+    let zh = "3.16  山脚下的小溪穿过树林，蜿蜒流向山谷。";
+    let pairs = [("stream", "小溪"), ("woods", "树林"), ("valley", "山谷")];
+    for hints in [&pairs[..], &[]] {
+        let m = aligned(&p, &[(zh, hints)]);
+        for (a, b) in [
+            ("hill", "山脚"),
+            ("stream", "小溪"),
+            ("woods", "树林"),
+            ("valley", "山谷"),
+        ] {
+            both_ways(&p, &m, a, b);
+        }
+        assert_eq!(
+            p.selection(&m, 0, "hill", false, &focus().id),
+            p.selection(&m, 0, " “hill,” ", false, &focus().id)
+        );
+        assert_eq!(
+            p.selection(&m, 0, "hill", false, &focus().id),
+            p.selection(&m, 0, "the hill", false, &focus().id)
+        );
+        assert_eq!(
+            p.selection(&m, 0, "vall", false, &focus().id),
+            Highlight::Marker
+        );
+    }
+}
+
+#[test]
+fn narrow_broad_hints_and_clean_line_breaks_in_pdf_and_ocr_selections() {
+    let p = page(0, &["They study machine learning."]);
+    let m = aligned(
+        &p,
+        &[("他们研究机器学习。", &[("machine learning", "机器学习")])],
+    );
+    both_ways(&p, &m, "machine", "机器");
+    both_ways(&p, &m, "learning", "学习");
+    both_ways(&p, &m, "machine learning", "机器学习");
+    let id = focus().id;
+    assert_eq!(
+        p.selection(&m, 0, "machine\r\nlearning", false, &id),
+        p.selection(&m, 0, "machine learning", false, &id)
+    );
+    let p = page(0, &["这是计算机手册。"]);
+    let m = aligned(&p, &[("A computer manual.", &[])]);
+    let mut id = id;
+    id.from = "";
+    id.to = "EN";
+    for (text, reverse, target, expected) in [
+        ("计 算\r\n机", false, "A computer manual.", "computer"),
+        ("computer", true, "这是计算机手册。", "计算机"),
+    ] {
+        let Highlight::Term(r) = p.selection(&m, 0, text, reverse, &id) else {
+            panic!("unmatched {text:?}")
+        };
+        assert_eq!(&target[r], expected);
+    }
+}
+
+#[test]
+fn verified_phrases_can_be_selected_in_parts_or_joined_without_swallowing_other_words() {
+    let p = page(0, &["The blue river flows behind the clock tower."]);
+    let m = aligned(
+        &p,
+        &[(
+            "钟楼后方流淌着蓝色河流。",
+            &[("blue", "蓝色"), ("river", "河流"), ("clock tower", "钟楼")],
+        )],
+    );
+    both_ways(&p, &m, "blue river", "蓝色河流");
+    both_ways(&p, &m, "clock tower", "钟楼");
+    let select = |s| p.selection(&m, 0, s, false, &focus().id);
+    assert_eq!(select("tower"), select("clock tower"));
+    assert_eq!(select("the clock tower"), select("clock tower"));
+    assert_eq!(
+        select("river flows behind the clock tower"),
+        Highlight::Marker
+    );
+    assert_eq!(select(""), Highlight::Marker);
+    assert_eq!(select(&p.rows[0].source.text), Highlight::Paragraph);
+}
+
+#[test]
+fn same_page_pairs_can_fill_gaps_but_cannot_override_conflicts() {
+    let p = page(0, &["The qubit works.", "Second qubit.", "Third qubit."]);
+    let m = aligned(
+        &p,
+        &[
+            ("量子位有效。", &[]),
+            ("第二个量子位。", &[("qubit", "量子位")]),
+            ("第三个量子比特。", &[("qubit", "量子比特")]),
+        ],
+    );
+    both_ways(&p, &m, "qubit", "量子位");
+    let mut m = m;
+    m.insert(p.rows[0].key, "量子位和量子比特。".into())
+        .unwrap();
+    assert_eq!(
+        p.selection(&m, 0, "qubit", false, &focus().id),
+        Highlight::Marker
+    );
+    let p = page(0, &["The algorithm and the method."]);
+    let m = aligned(&p, &[("这种算法和方法。", &[("method", "算法")])]);
+    assert_eq!(
+        p.selection(&m, 0, "algorithm", false, &focus().id),
+        Highlight::Marker
+    );
+    both_ways(&p, &m, "method", "算法");
+}
+
+#[test]
+fn unsupported_or_ambiguous_terms_only_mark_the_margin() {
+    for (source, answer, word) in [
+        ("ID 42", "编号 142", "42"),
+        ("42 42", "编号 42", "42"),
+        ("ID 42", "42, 42", "42"),
+        ("The hill and the hill.", "山坡上", "hill"),
+        ("The hill stands tall.", "山坡上有山丘。", "hill"),
+        ("The river flows.", "河流旁又有河流。", "river"),
+        ("The river flows.", "水在流动。", "river"),
+    ] {
+        let p = page(0, &[source]);
+        let m = aligned(&p, &[(answer, &[])]);
+        assert_eq!(
+            p.selection(&m, 0, word, false, &focus().id),
+            Highlight::Marker
+        );
+    }
+    let p = page(0, &["ID R42 uses algorithms."]);
+    let m = aligned(&p, &[("型号 R42 使用算法。", &[])]);
+    both_ways(&p, &m, "R42", "R42");
+    both_ways(&p, &m, "algorithms", "算法");
+    let mut id = focus().id;
+    id.from = "DE";
+    assert_eq!(
+        p.selection(&m, 0, "algorithms", false, &id),
+        Highlight::Marker
+    );
 }
 
 #[test]

@@ -22,7 +22,13 @@ struct Source {
 struct Mark {
     indices: Vec<usize>,
     phrase: String,
+    partial: bool,
     rects: Vec<Rect>,
+}
+
+pub(super) enum Overlay<'a> {
+    Text(&'a [Rect]),
+    Marker(Rect),
 }
 
 pub(super) struct Watch {
@@ -197,7 +203,7 @@ impl Watch {
 
     fn mark(&mut self, arg: &Value) -> Option<Request> {
         let values = arg.as_array()?;
-        if !(2..=3).contains(&values.len()) || values[0].as_u64()? != self.id {
+        if !(2..=4).contains(&values.len()) || values[0].as_u64()? != self.id {
             return None;
         }
         if values[1].as_array()?.len() > self.groups.len() {
@@ -206,9 +212,11 @@ impl Watch {
         let mut indices = Vec::<usize>::deserialize(&values[1]).ok()?;
         indices.sort_unstable();
         indices.dedup();
-        if indices
-            .iter()
-            .any(|&i| self.groups.get(i).is_none_or(Vec::is_empty))
+        let partial = values.get(3).map_or(Some(false), Value::as_bool)?;
+        if (partial && indices.len() != 1)
+            || indices
+                .iter()
+                .any(|&i| self.groups.get(i).is_none_or(Vec::is_empty))
         {
             return None;
         }
@@ -218,19 +226,42 @@ impl Watch {
             .map(str::trim)
             .filter(|s| indices.len() == 1 && s.len() <= 1024 && !s.contains('\0'))
             .unwrap_or("");
-        if self.mark.indices == indices && self.mark.phrase == phrase {
+        if self.mark.indices == indices
+            && self.mark.phrase == phrase
+            && self.mark.partial == partial
+        {
             return None;
         }
-        let rects = indices
-            .iter()
-            .flat_map(|&i| self.groups[i].iter().copied())
-            .collect();
+        // A partial selection must never flash the entire paragraph while
+        // dragging or waiting for the PDF/OCR lookup to finish.
+        let rects = if partial {
+            Vec::new()
+        } else {
+            indices
+                .iter()
+                .flat_map(|&i| self.groups[i].iter().copied())
+                .collect()
+        };
         self.mark = Mark {
             indices,
             phrase: phrase.into(),
+            partial,
             rects,
         };
         self.lookup((!phrase.is_empty()).then(|| ParallelTarget::Phrase(phrase.into())))
+    }
+
+    fn overlay(&self, l: &Layout) -> Overlay<'_> {
+        if !self.mark.partial || !self.mark.rects.is_empty() {
+            return Overlay::Text(&self.mark.rects);
+        }
+        // Work in the unrotated page so the marker follows the first line
+        // through turns, but keep its thickness and gap in logical pixels.
+        let (x, y, _, h) = self.groups[self.mark.indices[0]][0];
+        let (width, height) = l.document_size(self.page);
+        let px = 1. / (width * l.factor);
+        let length = h.min(18. / (height * l.factor));
+        Overlay::Marker((x - 5.5 * px, y + (h - length) * 0.5, 2.5 * px, length))
     }
 
     fn answer(&mut self, ticket: u64, result: ParallelResult) -> Option<Value> {
@@ -441,16 +472,16 @@ impl Reader {
         }
     }
 
-    pub(super) fn parallel_marks(&self, page: usize) -> &[Rect] {
+    pub(super) fn parallel_marks(&self, page: usize, l: &Layout) -> Overlay<'_> {
         self.parallel
             .as_ref()
             .filter(|w| {
                 self.parallel_split
                     && w.page == page
                     && w.source.token == self.selection.token
-                    && self.layout.as_ref().is_some_and(|l| l.current() == page)
+                    && l.current() == page
             })
-            .map_or(&[], |w| &w.mark.rects)
+            .map_or(Overlay::Text(&[]), |w| w.overlay(l))
     }
 
     pub(super) fn parallel_reply(&mut self, ticket: u64, page: usize, result: ParallelResult) {
@@ -660,6 +691,71 @@ mod tests {
         assert_eq!(w.mark.rects, [a, b]);
         assert!(w.select(2, &[], None).0.is_some());
         assert!(w.mark.rects.is_empty());
+    }
+
+    #[test]
+    fn partial_selections_only_paint_text_after_a_unique_current_hit() {
+        let mut w = watch(0);
+        let l = layout();
+        let hit = (0.08, 0.01, 0.02, 0.02);
+        let hits = |rects: Vec<Rect>| {
+            ParallelResult::Hits(PageMatches {
+                groups: (0..rects.len()).map(|i| (i as i32, i + 1)).collect(),
+                rects,
+                ..Default::default()
+            })
+        };
+        let drag = json!([18, [0], null, true]);
+        w.mark(&json!([18, [0]]));
+        w.mark(&drag);
+        assert!(matches!(w.overlay(&l), Overlay::Marker(_)));
+        assert!(w.pending.is_none());
+
+        w.mark(&json!([18, [0], "old", true]));
+        let old = w.pending.unwrap();
+        assert!(matches!(w.overlay(&l), Overlay::Marker(_)));
+        w.mark(&json!([18, [0], "repeated", true]));
+        w.answer(old, hits(vec![hit]));
+        assert!(matches!(w.overlay(&l), Overlay::Marker(_)));
+        w.answer(w.pending.unwrap(), hits(vec![hit, w.groups[0][1]]));
+        assert!(matches!(w.overlay(&l), Overlay::Marker(_)));
+
+        w.mark(&json!([18, [0], "unique", true]));
+        w.answer(w.pending.unwrap(), hits(vec![hit]));
+        assert!(matches!(w.overlay(&l), Overlay::Text(r) if r == [hit]));
+        w.mark(&drag);
+        assert!(matches!(w.overlay(&l), Overlay::Marker(_)));
+        w.mark(&json!([18, [0]]));
+        assert!(matches!(w.overlay(&l), Overlay::Text(r) if r == w.groups[0]));
+        w.mark(&json!([18, []]));
+        assert!(matches!(w.overlay(&l), Overlay::Text([])));
+    }
+
+    #[test]
+    fn marker_stays_outside_the_first_line_under_rotation_and_zoom() {
+        let mut w = watch(0);
+        w.mark(&json!([18, [0], null, true]));
+        let (x, y, _, h) = w.groups[0][0];
+        for rotation in 0..4 {
+            let mut l = Layout::oriented(1, (600., 1000.), rotation);
+            for scale in [0.25, 3.] {
+                l.scale = Scale::Custom(scale);
+                l.resize((640., 300.));
+                let Overlay::Marker(r @ (u, v, a, b)) = w.overlay(&l) else {
+                    panic!("missing paragraph marker")
+                };
+                assert!(u + a < x && (v + b * 0.5 - y - h * 0.5).abs() < 1e-5);
+                let (_, _, width, height) = l.rect(0);
+                let (_, _, dw, dh) = l.display_rect(r);
+                let (thickness, length) = if rotation % 2 == 0 {
+                    (dw * width, dh * height)
+                } else {
+                    (dh * height, dw * width)
+                };
+                assert!((thickness - 2.5).abs() < 1e-4);
+                assert!((length - (h * 1000. * l.factor).min(18.)).abs() < 1e-4);
+            }
+        }
     }
 
     #[test]
