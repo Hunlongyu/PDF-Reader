@@ -121,6 +121,7 @@ jobs:
           apt-get -o Acquire::Retries=3 update
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends /tmp/reader.deb python3 dbus-daemon xvfb xauth fonts-dejavu-core desktop-file-utils
           dpkg-query -W "$EXE" libgtk-4-1 libc6
+          test -x /usr/bin/lp
           if [[ "$EXE" == pdf-reader-pro ]]; then test -x /usr/bin/secret-tool; fi
           desktop-file-validate "/usr/share/applications/$APP_ID.desktop"
           grep -Fx "Exec=$EXE %F" "/usr/share/applications/$APP_ID.desktop"
@@ -137,6 +138,7 @@ jobs:
           dnf -y --setopt=install_weak_deps=False install /tmp/reader.rpm python3 dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth dejavu-sans-fonts desktop-file-utils
           rpm -q "$EXE" gtk4 glibc
           rpm -V "$EXE"
+          test -x /usr/bin/lp
           if [[ "$EXE" == pdf-reader-pro ]]; then test -x /usr/bin/secret-tool; fi
           desktop-file-validate "/usr/share/applications/$APP_ID.desktop"
           grep -Fx "Exec=$EXE %F" "/usr/share/applications/$APP_ID.desktop"

@@ -31,6 +31,42 @@ pub type Image = ID2D1Bitmap1;
 pub fn contains((x, y, w, h): Rect, (u, v): Point) -> bool {
     u >= x && u < x + w && v >= y && v < y + h
 }
+
+enum Label {
+    Plain,
+    Excerpt { start: u32, len: u32 },
+    HoveredTitle,
+}
+
+impl Canvas<'_> {
+    pub fn text(&mut self, s: &str, r: Rect, c: u32, size: u32, center: bool) {
+        self.draw_label(s, r, c, size, center, Label::Plain);
+    }
+
+    pub fn excerpt(&mut self, s: &str, r: Rect, c: u32, start: u32, len: u32) {
+        self.draw_label(
+            s,
+            r,
+            c,
+            crate::typography::BODY as u32,
+            false,
+            Label::Excerpt { start, len },
+        );
+    }
+
+    /// Use the actual line's trimming result, including fallback fonts and DPI.
+    pub fn hovered_title(&mut self, s: &str, r: Rect, c: u32) -> bool {
+        self.draw_label(
+            s,
+            r,
+            c,
+            crate::typography::BODY as u32,
+            false,
+            Label::HoveredTitle,
+        )
+    }
+}
+
 #[cfg(windows)]
 fn rect((x, y, w, h): Rect) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -57,6 +93,63 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
 pub struct TextFormats {
     factory: Option<IDWriteFactory>,
     formats: HashMap<u32, IDWriteTextFormat>,
+}
+
+#[cfg(windows)]
+impl TextFormats {
+    fn format(&mut self, size: u32, center: bool) -> (&IDWriteFactory, &IDWriteTextFormat) {
+        let key = size * 2 + center as u32;
+        let factory = self.factory.get_or_insert_with(|| unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite")
+        });
+        let f = self.formats.entry(key).or_insert_with(|| {
+            // DirectWrite and these fonts are available on the Windows NSH backend.
+            unsafe {
+                let f = factory
+                    .CreateTextFormat(
+                        &*crate::typography::MESSAGE_FONT,
+                        None,
+                        if size >= 18 {
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD
+                        } else {
+                            DWRITE_FONT_WEIGHT_NORMAL
+                        },
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size as f32,
+                        w!("zh-CN"),
+                    )
+                    .expect("text format");
+                if center {
+                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                // Outline titles share one cached text format at every rail width.
+                if !center && let Ok(sign) = factory.CreateEllipsisTrimmingSign(&f) {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    };
+                    let _ = f.SetTrimming(&trimming, &sign);
+                }
+                f
+            }
+        });
+        (factory, f)
+    }
+}
+
+#[cfg(windows)]
+fn title_trimmed(layout: &IDWriteTextLayout) -> bool {
+    let mut line = [DWRITE_LINE_METRICS::default()];
+    let mut count = 0;
+    // The title slot is one line. For embedded newlines DirectWrite
+    // reports the required count even when our buffer is too small.
+    unsafe {
+        let _ = layout.GetLineMetrics(Some(&mut line), &mut count);
+    }
+    count > 1 || line[0].isTrimmed.as_bool()
 }
 
 #[cfg(windows)]
@@ -138,25 +231,6 @@ impl<'a> Canvas<'a> {
     pub fn end_clip(&self) {
         unsafe { self.dc.PopAxisAlignedClip() }
     }
-    pub fn text(&mut self, s: &str, r: Rect, c: u32, size: u32, center: bool) {
-        self.draw_label(s, r, c, size, center, None);
-    }
-
-    pub fn excerpt(&mut self, s: &str, r: Rect, c: u32, start: u32, len: u32) {
-        let emphasis = DWRITE_TEXT_RANGE {
-            startPosition: start,
-            length: len,
-        };
-        self.draw_label(
-            s,
-            r,
-            c,
-            crate::typography::BODY as u32,
-            false,
-            Some(emphasis),
-        );
-    }
-
     fn draw_label(
         &mut self,
         s: &str,
@@ -164,74 +238,42 @@ impl<'a> Canvas<'a> {
         c: u32,
         size: u32,
         center: bool,
-        emphasis: Option<DWRITE_TEXT_RANGE>,
-    ) {
-        let key = size * 2 + center as u32;
-        let factory = self.types.factory.get_or_insert_with(|| unsafe {
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite")
-        });
-        let f = self.types.formats.entry(key).or_insert_with(|| {
-            // DirectWrite and these fonts are available on the Windows NSH backend.
-            unsafe {
-                let f = factory
-                    .CreateTextFormat(
-                        &*crate::typography::MESSAGE_FONT,
-                        None,
-                        if size >= 18 {
-                            DWRITE_FONT_WEIGHT_SEMI_BOLD
-                        } else {
-                            DWRITE_FONT_WEIGHT_NORMAL
-                        },
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size as f32,
-                        w!("zh-CN"),
-                    )
-                    .expect("text format");
-                if center {
-                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                }
-                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                // Outline titles share one cached text format at every rail width.
-                if !center && let Ok(sign) = factory.CreateEllipsisTrimmingSign(&f) {
-                    let trimming = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        ..Default::default()
-                    };
-                    let _ = f.SetTrimming(&trimming, &sign);
-                }
-                f
-            }
-        });
+        label: Label,
+    ) -> bool {
+        let (factory, f) = self.types.format(size, center);
         self.label.clear();
         self.label.extend(s.encode_utf16());
         unsafe {
             self.brush.SetColor(&color(c, 1.));
-            if let Some(mut span) = emphasis
-                && span.startPosition < self.label.len() as u32
-                && let Ok(layout) = factory.CreateTextLayout(&self.label, &*f, r.2, r.3)
+            if !matches!(label, Label::Plain)
+                && let Ok(layout) = factory.CreateTextLayout(&self.label, f, r.2, r.3)
             {
-                span.length = span
-                    .length
-                    .min(self.label.len() as u32 - span.startPosition);
-                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, span);
+                if let Label::Excerpt { start, len } = label
+                    && start < self.label.len() as u32
+                {
+                    let span = DWRITE_TEXT_RANGE {
+                        startPosition: start,
+                        length: len.min(self.label.len() as u32 - start),
+                    };
+                    let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, span);
+                }
                 self.dc.DrawTextLayout(
                     windows_numerics::Vector2::new(r.0, r.1),
                     &layout,
                     &self.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
-                return;
+                return matches!(label, Label::HoveredTitle) && title_trimmed(&layout);
             }
             self.dc.DrawText(
                 &self.label,
-                &*f,
+                f,
                 &rect(r),
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
-            )
+            );
+            false
         }
     }
     pub fn upload(&self, t: Tile, bytes: &[u8]) -> Option<Image> {
@@ -563,6 +605,23 @@ fn trim_items<T>(items: &mut HashMap<Tile, (u64, T)>, stamp: u64, budget: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn outline_hint_tracks_actual_trimming_when_the_sidebar_resizes() {
+        let mut fonts = TextFormats::default();
+        let (factory, format) = fonts.format(crate::typography::BODY as u32, false);
+        let trimmed = |title: &str, width| {
+            let text: Vec<_> = title.encode_utf16().collect();
+            let layout = unsafe { factory.CreateTextLayout(&text, format, width, 36.) }.unwrap();
+            title_trimmed(&layout)
+        };
+        let title = "2.1 #Processing: PulseSnap 分窗采集与信号处理";
+        assert!(trimmed(title, 130.));
+        assert!(!trimmed(title, 410.));
+        assert!(!trimmed("序言…", 130.));
+        assert!(trimmed("原理\n与应用", 130.));
+    }
 
     #[test]
     fn consecutive_small_evictions_schedule_one_idle_trim() {

@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "pro")]
+pub(crate) mod ocr;
+
 const MODE: &str = "--pdf-reader-renderer";
 const MAX_HEADER: usize = 16 << 20;
 const MAX_BYTES: usize = 64 << 20;
@@ -145,6 +148,8 @@ pub fn serve() -> ExitCode {
     let (tx, rx) = crate::worker::start(|| {});
     let flags = Arc::new(ChildFlags::default());
     let shared = flags.clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    let stopping = closing.clone();
     thread::spawn(move || {
         let mut out = io::stdout().lock();
         for reply in rx {
@@ -166,7 +171,9 @@ pub fn serve() -> ExitCode {
             }
         }
         // A worker panic or a broken pipe must not leave an idle child behind.
-        std::process::exit(1);
+        if !stopping.load(Ordering::Acquire) {
+            std::process::exit(1);
+        }
     });
     let mut input = io::stdin().lock();
     while let Ok(command) = read_header(&mut input) {
@@ -174,7 +181,9 @@ pub fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    // The parent closed its input pipe, including on unexpected UI exit.
+    // Signal normal EOF before dropping the final request sender. Otherwise
+    // the writer could mistake clean shutdown for a crashed worker.
+    closing.store(true, Ordering::Release);
     ExitCode::SUCCESS
 }
 
@@ -359,6 +368,21 @@ fn pump(
     }
 }
 
+fn child_command(mode: &str) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
 fn session(
     first: Request,
     epoch: &mut u64,
@@ -366,7 +390,7 @@ fn session(
     replies: &SyncSender<Reply>,
     redraw: &(impl Fn() + Sync),
 ) -> io::Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = child_command(MODE)?;
     // A pending profile change must not affect a renderer restarted before
     // the main application exits. Use its active directory for this session.
     #[cfg(feature = "pro")]
@@ -374,17 +398,7 @@ fn session(
         crate::ocr::MODEL_DIR,
         crate::shell::ocr_dir().unwrap_or_default(),
     );
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = command
-        .arg(MODE)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = command.spawn()?;
     let input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
     let status = Mutex::new(Status {

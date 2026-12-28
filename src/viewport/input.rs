@@ -60,8 +60,7 @@ fn wheel_scale(factor: f32, notches: f32) -> Scale {
 
 fn scroll_pixels(l: &mut Layout, dx: f32, dy: f64) {
     l.x += dx;
-    l.y += dy;
-    l.clamp();
+    l.scroll_to(l.y + dy);
 }
 
 #[cfg(feature = "pro")]
@@ -104,9 +103,7 @@ impl Drag {
             *self = Self::None;
             return;
         }
-        layout.x += previous.0 - pos.0;
-        layout.y += (previous.1 - pos.1) as f64;
-        layout.clamp();
+        scroll_pixels(layout, previous.0 - pos.0, f64::from(previous.1 - pos.1));
         *previous = pos;
     }
 }
@@ -155,8 +152,7 @@ impl Reader {
                     if dy != 0.
                         && let Some(l) = &mut self.layout
                     {
-                        l.y += f64::from(dy);
-                        l.clamp();
+                        l.scroll_to(l.y + f64::from(dy));
                         self.select_to(start, self.mouse);
                         self.schedule_selection_scroll();
                     }
@@ -306,6 +302,54 @@ impl Reader {
                 self.send_ocr_settings();
             }
             _ if self.tabs.current().is_none() => {}
+            "print" => {
+                if self.printing {
+                    return;
+                }
+                let Ok((path, mut job)) =
+                    <(std::path::PathBuf, crate::printing::Job)>::deserialize(arg)
+                else {
+                    self.cx
+                        .emit("printStatus", json!(["print.invalid_range", 0, 0]));
+                    return;
+                };
+                if !self
+                    .tabs
+                    .current()
+                    .is_some_and(|tab| crate::protocol::same_path(&path, &tab.path))
+                {
+                    self.cx.emit("printStatus", json!(["print.changed", 0, 0]));
+                    return;
+                }
+                if !self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| job.valid(l.pages.len()))
+                {
+                    self.cx
+                        .emit("printStatus", json!(["print.invalid_range", 0, 0]));
+                    return;
+                }
+                job.title = self
+                    .tabs
+                    .current()
+                    .and_then(|tab| tab.path.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                #[cfg(windows)]
+                {
+                    // Only use our own UI thread's window as native dialog owner.
+                    job.owner =
+                        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.0
+                            as usize;
+                }
+                self.printing = true;
+                self.send(Request::Print {
+                    job,
+                    revision: self.revision,
+                });
+            }
+            "cancelPrint" if self.printing => self.send(Request::CancelPrint),
             "properties" => {
                 if let Ok((token, page)) = <(u64, usize)>::deserialize(arg)
                     && self
@@ -426,8 +470,7 @@ impl Reader {
                     "page" => self.jump(index.saturating_sub(1).min(last)),
                     "scroll" => {
                         crate::perf::start(self.epoch, "scroll");
-                        l.y += l.view.1 as f64 * arg.as_f64().unwrap_or_default();
-                        l.clamp()
+                        l.scroll_to(l.y + l.view.1 as f64 * arg.as_f64().unwrap_or_default());
                     }
                     "toggleFit" => {
                         crate::perf::start(self.epoch, "zoom");
@@ -653,6 +696,7 @@ impl Reader {
         let pos = (e.x, e.y);
         let old = self.mouse;
         self.mouse = pos;
+        self.outline_hover = matches!(e.kind, PointerKind::Move);
         let columns = self.columns();
         let rail = columns.left;
         match e.kind {
@@ -904,7 +948,7 @@ impl Reader {
                 if let Some(bar) = self.scroll_bar()
                     && let Some(l) = &mut self.layout
                 {
-                    l.y = f64::from(bar.fraction(y, grab)) * l.max_y();
+                    l.scroll_to(f64::from(bar.fraction(y, grab)) * l.max_y());
                 }
             }
             Drag::Horizontal(grab) => {

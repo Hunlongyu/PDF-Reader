@@ -158,6 +158,9 @@ try {
         & "$PSScriptRoot\check-nsh.ps1" -Offline:$Offline -Architecture $Architecture -Edition $Edition
         & $Python -B "$PSScriptRoot\make-sample.py"
         if ($LASTEXITCODE -ne 0) { throw 'PDF fixture generation failed.' }
+        # The cache-swap test in both editions uses the restricted PDF.
+        & $Python -B "$PSScriptRoot\make-ocr-sample.py"
+        if ($LASTEXITCODE -ne 0) { throw 'Restricted PDF fixture generation failed.' }
         $testFlags = @('--', '--include-ignored')
         if ($Edition -eq 'Pro') {
             # Only these opt-in tests require a download or external OCR model files.

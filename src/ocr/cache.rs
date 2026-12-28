@@ -45,7 +45,7 @@ fn checksum(name: &str, tier: Tier, data: &[u8]) -> [u8; CHECKSUM] {
     hash.finalize().into()
 }
 
-fn valid(lines: &[Line]) -> bool {
+pub(crate) fn valid(lines: &[Line]) -> bool {
     let bounds = |&(x, y, w, h): &Rect| {
         x >= 0. && y >= 0. && w >= 0. && h >= 0. && x + w <= 1.000001 && y + h <= 1.000001
     };

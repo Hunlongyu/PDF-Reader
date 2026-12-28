@@ -2006,10 +2006,11 @@ dependencies = [
 
 [[package]]
 name = "pdf-reader"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "dispatch2",
+ "flate2",
  "icu_segmenter",
  "image",
  "native-tls",

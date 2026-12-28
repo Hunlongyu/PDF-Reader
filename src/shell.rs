@@ -6,6 +6,7 @@ mod icons;
 mod navigation;
 mod panel;
 mod popup;
+mod print;
 #[cfg(feature = "pro")]
 mod pro;
 mod properties;
@@ -208,6 +209,7 @@ struct Ui {
     outline_ref: ElementRef,
     outline_query: Signal<String>,
     outline_focused: Signal<bool>,
+    outline_hint: Signal<Option<(String, f32)>>,
     match_case: Signal<bool>,
     whole_word: Signal<bool>,
     query: Signal<String>,
@@ -400,6 +402,7 @@ impl Ui {
             }
             "pick" => self.pick(),
             "properties" => self.receive_properties(&event.data),
+            "printStatus" => self.panel.print.receive(&event.data),
             #[cfg(feature = "pro")]
             "proText" => self.receive_pro_text(&event.data),
             #[cfg(feature = "pro")]
@@ -424,6 +427,7 @@ impl Ui {
             "proSelection" => self.fill_translation(&event.data),
             "refreshed" => {
                 self.recheck_find();
+                self.panel.print.refreshed();
                 #[cfg(feature = "pro")]
                 self.pro.refresh(event.data == Value::Bool(true));
                 self.reset_properties();
@@ -476,6 +480,9 @@ impl Ui {
                 }
             }
             "linkHover" => self.link_hover.set(event.data.as_bool().unwrap_or(false)),
+            "outlineHint" => self
+                .outline_hint
+                .set(<(String, f32)>::deserialize(&event.data).ok()),
             "sidebarWidth" | "panelWidth" => {
                 if let Some(width) = event.data.as_u64() {
                     let key = if event.name.as_ref() == "panelWidth" {
@@ -820,18 +827,23 @@ impl Ui {
             },
             move |_| self.show_settings(),
         );
-        on_key_with(
-            "mod+d",
-            KeyOptions {
-                when: When::Always,
-                ..Default::default()
-            },
-            move |_| {
-                if self.prepare_dialog() {
-                    self.show_tool(panel::Tab::Properties);
-                }
-            },
-        );
+        for (key, tab) in [
+            ("mod+d", panel::Tab::Properties),
+            ("mod+p", panel::Tab::Print),
+        ] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if self.state.with(|s| s.count > 0) && self.prepare_dialog() {
+                        self.show_tool(tab);
+                    }
+                },
+            );
+        }
         bind("mod+o", Box::new(move || self.pick()));
         #[cfg(feature = "pro")]
         bind(
@@ -986,6 +998,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         outline_ref: element_ref(),
         outline_query: signal(String::new()),
         outline_focused: signal(false),
+        outline_hint: signal(None),
         match_case: signal(false),
         whole_word: signal(false),
         query: signal(String::new()),
@@ -1047,6 +1060,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
     ui.window.get().on_focus_change(move |focused| {
         if !focused {
             ui.flush_reading();
+            ui.outline_hint.set(None);
             hand.set(false);
             ui.selection_menu.set(None);
             ui.tab_context.set(None);
@@ -1318,6 +1332,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                     move || ui.state.with(|s| s.outline_open),
                     move || navigation::outline(ui),
                 ))
+                .child(dynamic(move || navigation::outline_hint(ui)))
                 .children(panel::layers(ui))
                 .child(when(ui.find, move || find_box(ui))),
         )

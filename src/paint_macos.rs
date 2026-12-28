@@ -1,6 +1,6 @@
 //! AppKit gives the viewport a flipped (top-left origin) CGContext for one
 //! draw pass. Core Text and CGImage require a local, bottom-left origin.
-use super::{Point, Rect, Tile};
+use super::{Label, Point, Rect, Tile};
 use nsh_platform_macos::{
     objc2::rc::Retained,
     objc2_app_kit::{NSFont, NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold},
@@ -195,35 +195,24 @@ impl<'a> Canvas<'a> {
         Dc::restore_g_state(Some(self.dc));
     }
 
-    pub fn text(&mut self, s: &str, r: Rect, c: u32, size: u32, center: bool) {
-        self.draw_label(s, r, c, size, center, None);
-    }
-
-    pub fn excerpt(&mut self, s: &str, r: Rect, c: u32, start: u32, len: u32) {
-        self.draw_label(
-            s,
-            r,
-            c,
-            crate::typography::BODY as u32,
-            false,
-            Some((start, len)),
-        );
-    }
-
-    fn draw_label(
+    pub(super) fn draw_label(
         &mut self,
         s: &str,
         r: Rect,
         c: u32,
         size: u32,
         center: bool,
-        emphasis: Option<(u32, u32)>,
-    ) {
+        label: Label,
+    ) -> bool {
         if s.is_empty() || r.2 <= 0. || r.3 <= 0. {
-            return;
+            return false;
         }
+        let emphasis = match label {
+            Label::Excerpt { start, len } => Some((start, len)),
+            _ => None,
+        };
         let Some(mut line) = self.types.line(s, size, emphasis) else {
-            return;
+            return false;
         };
         let (mut ascent, mut descent) = (0., 0.);
         // SAFETY: both outputs are writable and leading is optional.
@@ -256,6 +245,7 @@ impl<'a> Canvas<'a> {
         }
         Dc::set_text_matrix(dc, previous);
         self.end_clip();
+        width > available
     }
 
     pub fn upload(&self, t: Tile, bytes: &[u8]) -> Option<Image> {

@@ -542,7 +542,7 @@ impl Workspace {
             Tab::Chat => self.chat,
             Tab::Translate => self.translate,
             Tab::Ocr => self.recognition,
-            Tab::Search | Tab::Properties | Tab::Bookmarks => unreachable!(),
+            Tab::Search | Tab::Properties | Tab::Print | Tab::Bookmarks => unreachable!(),
         }
     }
 }

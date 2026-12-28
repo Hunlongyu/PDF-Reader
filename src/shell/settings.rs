@@ -307,7 +307,7 @@ fn entry(title: &'static str, detail: &'static str, control: View) -> View {
         .child(control)
 }
 
-fn checked(value: bool) -> AccessibilityState {
+pub(super) fn checked(value: bool) -> AccessibilityState {
     AccessibilityState {
         checked: Some(if value { Checked::True } else { Checked::False }),
         ..Default::default()
@@ -341,7 +341,7 @@ pub(super) fn switch_with(
         .on_press(move || set(!value.get()))
 }
 
-fn thumb(enabled: impl Fn() -> bool + Copy + 'static) -> View {
+pub(super) fn thumb(enabled: impl Fn() -> bool + Copy + 'static) -> View {
     row()
         .flex_none()
         .w(px(36.))
@@ -490,7 +490,6 @@ pub(super) fn choices<T: Copy + PartialEq + 'static, const N: usize>(
     })
 }
 
-#[cfg(feature = "pro")]
 pub(super) fn panel_choices<T: Copy + PartialEq + 'static, const N: usize>(
     ui: Ui,
     title: &'static str,
@@ -936,6 +935,7 @@ fn shortcuts() -> View {
     };
     view().children([
         command("settings.shortcuts.open", "O"),
+        command("print.title", "P"),
         command("properties.title", "D"),
         command("settings.shortcuts.home", "T"),
         command("settings.shortcuts.close", "W"),

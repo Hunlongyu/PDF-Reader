@@ -34,6 +34,7 @@ pub struct Layout {
     pub factor: f32,
     pub x: f32,
     pub y: f64,
+    scrolling_forward: bool,
     widest: f32,
     reference: Point,
 }
@@ -56,6 +57,7 @@ impl Layout {
             scale: Scale::Default,
             x: 0.,
             y: 0.,
+            scrolling_forward: false,
             widest: size.0,
             reference: size,
         };
@@ -112,6 +114,12 @@ impl Layout {
         self.y = self.y.clamp(0., self.max_y());
         self.x = self.x.clamp(-self.max_x(), self.max_x());
     }
+    pub fn scroll_to(&mut self, y: f64) {
+        let previous = self.y;
+        self.y = y;
+        self.clamp();
+        self.scrolling_forward = self.y > previous;
+    }
     pub fn page_at(&self, y: f64) -> usize {
         let (mut lo, mut hi) = (0, self.pages.len());
         while lo + 1 < hi {
@@ -161,6 +169,7 @@ impl Layout {
         place
     }
     pub fn restore(&mut self, p: Place) {
+        self.scrolling_forward = false;
         let i = p.page.min(self.pages.len() - 1);
         self.y =
             self.top(i) - GAP as f64 + p.fraction * self.pages[i].1 as f64 * self.factor as f64;
@@ -326,11 +335,11 @@ impl Layout {
         self.x = self.view.0 * 0.5 + (u - 0.5) * w * self.factor - pivot.0;
         self.clamp()
     }
-    /// The visible page is always rendered first. Start a speculative page
-    /// only within a quarter viewport of its edge (at most 256 logical px).
+    /// Opening or resuming a book needs only visible pages. Prefetch when
+    /// scrolling towards a page within a quarter viewport of its edge.
     pub fn near_next_page(&self, next: usize) -> bool {
         let height = f64::from(self.view.1);
-        self.top(next) - self.y - height <= (height * 0.25).min(256.)
+        self.scrolling_forward && self.top(next) - self.y - height <= (height * 0.25).min(256.)
     }
 
     pub fn tiles(&self, dpi: f32) -> Vec<Tile> {
@@ -393,17 +402,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_and_resuming_do_not_render_a_hidden_page() {
+        let mut l = Layout::new(10, (490., 650.));
+        l.resize((980., 775.));
+        assert_eq!(l.tiles(1.).len(), 1);
+        assert!(!l.near_next_page(1));
+        l.scroll_to(32.);
+        assert!(l.near_next_page(1));
+        l.restore(Place {
+            page: 4,
+            ..Default::default()
+        });
+        assert!(!l.near_next_page(5));
+        l.scroll_to(l.y + 32.);
+        assert!(l.near_next_page(5));
+        l.scroll_to(l.y - 8.);
+        assert!(!l.near_next_page(5));
+        l.restore(Place::default());
+        l.resize((980., 950.));
+        assert_eq!(l.tiles(1.).len(), 2);
+        assert!(!l.near_next_page(2));
+    }
+
+    #[test]
     fn cover_prefetch_starts_near_the_page_break() {
         let mut l = Layout::new(139, (595., 842.));
         l.resize((1202., 735.));
         assert!(!l.near_next_page(1));
-        l.y = l.top(1) - 735. - 180.;
+        l.scroll_to(l.top(1) - 735. - 180.);
         assert!(l.near_next_page(1));
         assert!(l.tiles(1.).iter().all(|t| t.page == 0));
         l.y += 210.;
         assert!(l.tiles(1.).iter().any(|t| t.page == 1));
         l.resize((2200., 1600.));
-        l.y = l.top(2) - 1600. - 257.;
+        l.scroll_to(l.top(2) - 1600. - 257.);
         assert!(!l.near_next_page(2));
     }
     fn book() -> Layout {

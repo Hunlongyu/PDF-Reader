@@ -14,6 +14,7 @@ ExclusiveArch:  x86_64 aarch64
 Requires:       gtk4 >= 4.14
 Requires:       glibc >= 2.39
 Requires:       xdg-utils
+Requires:       /usr/bin/lp
 %if "%{reader_name}" == "pdf-reader-pro"
 Requires:       openssl-libs >= 3
 Requires:       ca-certificates

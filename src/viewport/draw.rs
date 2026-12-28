@@ -86,9 +86,7 @@ impl Reader {
         c.fill((0., 0., w, h), self.tone(0xe9ecf1, 0x17191e));
         self.resize_document(area);
         let Some(l) = self.layout.as_ref() else {
-            if rail > 0. {
-                self.draw_rail(c, &mut Vec::new(), 0);
-            }
+            self.draw_rail(c, &mut Vec::new(), 0);
             if self.columns().right > 0. {
                 self.draw_panel(c);
             }
@@ -218,9 +216,7 @@ impl Reader {
             c.end_clip();
         }
         let next = needed.last().map(|t| t.page + 1);
-        if rail > 0. {
-            self.draw_rail(c, &mut needed, current)
-        }
+        self.draw_rail(c, &mut needed, current);
         if self.columns().right > 0. {
             self.draw_panel(c);
         }
@@ -564,6 +560,28 @@ impl Reader {
     }
 
     fn draw_rail(&mut self, c: &mut Canvas, list: &mut Vec<Tile>, current: usize) {
+        let hint = if self.rail() > 0. {
+            self.paint_rail(c, list, current)
+        } else {
+            None
+        };
+        // Changes of scroll position, filter or folding also change the row
+        // under a stationary pointer. Send only transitions to the shell.
+        if hint != self.outline_hint {
+            self.outline_hint = hint;
+            self.cx.emit(
+                "outlineHint",
+                json!(hint.map(|(index, y)| (&self.outline.rows[index].1, y))),
+            );
+        }
+    }
+
+    fn paint_rail(
+        &mut self,
+        c: &mut Canvas,
+        list: &mut Vec<Tile>,
+        current: usize,
+    ) -> Option<(usize, f32)> {
         let rail = self.rail();
         let h = self.size.1;
         let slot = self.thumb_slot();
@@ -596,9 +614,7 @@ impl Reader {
                 true,
             );
         }
-        let Some(l) = self.layout.as_ref() else {
-            return;
-        };
+        let l = self.layout.as_ref()?;
         let selected = if self.sidebar.chapters {
             self.outline.selected(current)
         } else {
@@ -620,7 +636,7 @@ impl Reader {
         self.rail_row = row;
         self.rail_current = selected;
         if h <= list_top || (self.sidebar.chapters && !self.outline.loaded) {
-            return;
+            return None;
         }
         c.clip((0., list_top, rail - SCROLL_INSET, h - list_top));
         let len = if self.sidebar.chapters {
@@ -643,6 +659,7 @@ impl Reader {
             )
         }
         let first = (self.rail_scroll / row) as usize;
+        let mut hint = None;
         let end = (((view + self.rail_scroll) / row).ceil() as usize).min(len);
         let right = if max > 0. {
             rail - RAIL_TRACK
@@ -687,17 +704,23 @@ impl Reader {
                     Some(0..=998) => 36.,
                     Some(_) => 52.,
                 };
-                c.text(
-                    title,
-                    (offset, top, (right - offset - number_width).max(1.), row),
-                    if focus || self.outline.matched(index) {
-                        accent
-                    } else {
-                        muted
-                    },
-                    BODY as u32,
-                    false,
-                );
+                let bounds = (offset, top, (right - offset - number_width).max(1.), row);
+                let color = if focus || self.outline.matched(index) {
+                    accent
+                } else {
+                    muted
+                };
+                if hovered
+                    && self.outline_hover
+                    && self.mouse.1 >= list_top
+                    && contains(bounds, self.mouse)
+                {
+                    if c.hovered_title(title, bounds, color) {
+                        hint = Some((index, top + row * 0.5));
+                    }
+                } else {
+                    c.text(title, bounds, color, BODY as u32, false);
+                }
                 if let Some(p) = p {
                     c.text(
                         &(p + 1).to_string(),
@@ -749,5 +772,6 @@ impl Reader {
             self.draw_thumb(c, &bar, matches!(self.drag, Drag::Rail(_)), true);
         }
         c.end_clip();
+        hint
     }
 }

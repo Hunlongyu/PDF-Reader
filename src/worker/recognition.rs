@@ -1,7 +1,7 @@
 //! PDFium stays on the document thread. A single background thread consumes
 //! one page at a time, so neither a long search nor a slow model stalls tiles.
 use super::*;
-use crate::ocr::{Bitmap, Engine as Recognizer, Line, MODEL_DIR, Tier};
+use crate::ocr::{Bitmap, Line, MODEL_DIR, Tier};
 use crate::protocol::Rect;
 use std::collections::HashMap;
 
@@ -13,6 +13,7 @@ use mixed::Scan;
 mod tests;
 
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MODEL_IDLE: Duration = Duration::from_secs(60);
 pub(super) const POLL: Duration = Duration::from_millis(20);
 type Output = Result<Vec<Line>, PdfError>;
 
@@ -55,23 +56,45 @@ struct Inference {
 }
 
 impl Inference {
-    fn start(dir: PathBuf, tier: Tier) -> Result<Self, PdfError> {
-        let (tx, images) = mpsc::sync_channel(1);
+    fn submit<F: FnMut(Bitmap) -> Output>(
+        previous: Option<Self>,
+        mut bitmap: Bitmap,
+        idle: Duration,
+        load: impl FnOnce() -> Result<F, PdfError> + Send + 'static,
+    ) -> Result<Self, PdfError> {
+        // A rendezvous cannot queue a page behind a receiver that just timed
+        // out. Only submit after consuming the previous result. If the worker
+        // isn't waiting, transfer the same raster to its replacement.
+        if let Some(worker) = previous {
+            match worker.tx.try_send(bitmap) {
+                Ok(()) => return Ok(worker),
+                Err(TrySendError::Full(b) | TrySendError::Disconnected(b)) => bitmap = b,
+            }
+        }
+        let (tx, images) = mpsc::sync_channel(0);
+        // A cancelled request may never be polled. Buffer its one result so
+        // the model can still expire and the next poll can recover the page.
         let (results, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("local-ocr".into())
             .spawn(move || {
-                let mut engine = None;
-                while let Ok(bitmap) = images.recv() {
-                    let result = (|| {
-                        if engine.is_none() {
-                            engine = Some(Recognizer::open(&dir, tier)?);
-                        }
-                        engine.as_ref().unwrap().recognize(bitmap)
-                    })();
-                    if results.send(result).is_err() {
+                let mut recognize = match load() {
+                    Ok(recognize) => recognize,
+                    Err(error) => {
+                        let _ = results.send(Err(error));
+                        return;
+                    }
+                };
+                loop {
+                    let result = recognize(bitmap);
+                    let failed = result.is_err();
+                    if results.send(result).is_err() || failed {
                         break;
                     }
+                    let Ok(next) = images.recv_timeout(idle) else {
+                        break;
+                    };
+                    bitmap = next;
                 }
             })
             .map_err(|_| PdfError::new("pro.ocr.failed"))?;
@@ -252,27 +275,24 @@ impl Pages {
     ) -> Result<(), PdfError> {
         doc.check_copy_permission()?;
         let (full, region) = raster(doc.size(page)?, area)?;
-        if self.worker.is_none() {
-            let dir = self
-                .dir
-                .as_ref()
-                .map(|root| root.join(self.tier.key()))
-                .filter(|dir| crate::ocr::models::installed(dir, self.tier))
-                .ok_or("pro.ocr.missing")?;
-            self.worker = Some(Inference::start(dir, self.tier)?);
+        let tier = self.tier;
+        let dir = self.dir.as_ref().ok_or("pro.ocr.missing")?.join(tier.key());
+        if self.worker.is_none() && !crate::ocr::models::installed(&dir, tier) {
+            return Err("pro.ocr.missing".into());
         }
         let (_, _, width, height) = region;
         let bgra = doc.render(page, full, region)?;
-        self.worker
-            .as_ref()
-            .unwrap()
-            .tx
-            .try_send(Bitmap {
-                width,
-                height,
-                bgra,
-            })
-            .map_err(|_| PdfError::new("pro.ocr.failed"))?;
+        let bitmap = Bitmap {
+            width,
+            height,
+            bgra,
+        };
+        self.worker = Some(Inference::submit(
+            self.worker.take(),
+            bitmap,
+            MODEL_IDLE,
+            move || crate::renderer::ocr::recognizer(dir, tier),
+        )?);
         self.pending = Some((page, area));
         self.pending_save = self.persist && area.is_none();
         Ok(())

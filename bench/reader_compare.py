@@ -1,4 +1,8 @@
-"""Process-only sampler for PDF Reader and SumatraPDF on Windows.
+"""Sample PDF Reader and SumatraPDF on Windows, including renderer processes.
+
+tree_uss and tree_commit cover the reader and its children. The original
+process counters describe the main window's process. Never sum working
+sets with shared pages or peaks taken at different times.
 
 Launch one app per run. Without --trial, leave the window open for visual
 verification or interactive testing. No keyboard, mouse or window automation. Requires
@@ -98,12 +102,21 @@ def gpu(pid):
         pdh.CloseQuery(query)
 
 
-def sample(proc):
+def sample(proc, children):
     ts = time.time_ns() // 1_000_000
     m = proc.memory_full_info()
+    uss, commit = m.uss, m.private
+    for child in children:
+        try:
+            mem = child.memory_full_info()
+        except psutil.NoSuchProcess:
+            continue  # The document closed during sampling.
+        uss += mem.uss
+        commit += mem.private
     cpu = proc.cpu_times()
     io = proc.io_counters()
     return dict(t=ts, uss=round(m.uss/MIB, 3), commit=round(m.private/MIB, 3),
+                tree_uss=round(uss/MIB, 3), tree_commit=round(commit/MIB, 3),
                 ws=round(m.wset/MIB, 3), peak_ws=round(m.peak_wset/MIB, 3),
                 peak_commit=round(m.peak_pagefile/MIB, 3),
                 cpu_ms=round((cpu.user + cpu.system)*1000, 3),
@@ -176,12 +189,12 @@ def main():
     with (output / "trace.jsonl").open("w") as out:
         while proc.is_running():
             try:
-                row = sample(proc)
+                children = proc.children(recursive=True)
+                result["children"] = sorted(set(result["children"]) | {c.pid for c in children})
+                row = sample(proc, children)
                 row["sec"] = round(time.perf_counter()-start, 4)
                 if row["sec"] >= tick or row["sec"] >= a.seconds:
                     row["gpu"] = gpu(proc.pid)
-                    children = proc.children(recursive=True)
-                    result["children"] = sorted(set(result["children"]) | {c.pid for c in children})
                     tick = int(row["sec"])+1
                 samples.append(row)
                 print(json.dumps(row), file=out, flush=True)
@@ -195,7 +208,8 @@ def main():
     tail = samples[-10:]
     result.update(samples=len(samples), last=samples[-1],
                   steady={k: round(statistics.median(s[k] for s in tail), 3)
-                          for k in ("uss", "ws", "commit")},
+                          for k in ("uss", "ws", "commit", "tree_uss", "tree_commit")},
+                  peak_tree_uss=max(s["tree_uss"] for s in samples),
                   peak_uss=max(s["uss"] for s in samples))
     if a.modules and proc.is_running():
         # Keep the potentially expensive enumeration outside all timed samples.

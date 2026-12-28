@@ -47,8 +47,8 @@ Categories=Office;Viewer;
 MimeType=application/pdf;
 EOF
 desktop-file-validate "$desktop"
-depends='libgtk-4-1 (>= 4.14), libc6 (>= 2.39), libgcc-s1, xdg-utils'
-rpm_requires=('gtk4 >= 4.14' 'glibc >= 2.39' xdg-utils)
+depends='libgtk-4-1 (>= 4.14), libc6 (>= 2.39), libgcc-s1, xdg-utils, cups-client'
+rpm_requires=('gtk4 >= 4.14' 'glibc >= 2.39' xdg-utils /usr/bin/lp)
 if [[ "$exe" == pdf-reader-pro ]]; then
     # native-tls uses the system OpenSSL. Credentials use /usr/bin/secret-tool.
     depends+=', libssl3t64, ca-certificates, libsecret-tools'

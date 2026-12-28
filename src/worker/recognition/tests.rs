@@ -3,6 +3,60 @@ use crate::protocol::{
     FindOptions, OcrMode, ParallelResult, ParallelTarget, PreviewRequest, ProTextRange,
 };
 
+fn pixel(value: u8) -> Bitmap {
+    Bitmap {
+        width: 1,
+        height: 1,
+        bgra: vec![value, value, value, 255],
+    }
+}
+
+#[test]
+fn unpolled_result_survives_model_expiry_and_next_page_restarts() {
+    let (seen, received) = mpsc::channel();
+    let wait = Duration::from_secs(5);
+    let worker = Inference::submit(None, pixel(1), Duration::ZERO, move || {
+        Ok(move |image: Bitmap| {
+            seen.send(image.bgra[0]).unwrap();
+            Ok(Vec::new())
+        })
+    })
+    .unwrap();
+    assert_eq!(received.recv_timeout(wait), Ok(1));
+    // Dropping the recognizer disconnects its sender even though a cancelled
+    // caller has left the result unread.
+    assert_eq!(
+        received.recv_timeout(wait),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert!(worker.rx.try_recv().unwrap().is_ok());
+
+    let next = Inference::submit(Some(worker), pixel(2), MODEL_IDLE, || {
+        Ok(|image: Bitmap| {
+            assert_eq!(image.bgra[0], 2);
+            Ok(Vec::new())
+        })
+    })
+    .unwrap();
+    assert!(next.rx.recv_timeout(wait).unwrap().is_ok());
+}
+
+#[test]
+fn model_load_error_reaches_the_caller_and_allows_retry() {
+    let wait = Duration::from_secs(5);
+    let failed = Inference::submit::<fn(Bitmap) -> Output>(None, pixel(1), MODEL_IDLE, || {
+        Err("pro.ocr.invalid".into())
+    })
+    .unwrap();
+    let error = failed.rx.recv_timeout(wait).unwrap().unwrap_err();
+    assert_eq!(error.key(), "pro.ocr.invalid");
+    let retry = Inference::submit(Some(failed), pixel(2), MODEL_IDLE, || {
+        Ok(|_| Ok(Vec::new()))
+    })
+    .unwrap();
+    assert!(retry.rx.recv_timeout(wait).unwrap().is_ok());
+}
+
 #[test]
 fn cache_remembers_empty_scans_and_evicts_the_oldest_page_first() {
     let mut cache = Cache::default();

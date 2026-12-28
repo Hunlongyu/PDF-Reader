@@ -13,6 +13,7 @@ const PAPER: AdaptiveColor = AdaptiveColor::rgb(0xf9fafc, 0x21242c);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tab {
     Properties,
+    Print,
     Search,
     #[cfg(feature = "pro")]
     Bookmarks,
@@ -28,6 +29,7 @@ impl Tab {
     fn name(self) -> &'static str {
         match self {
             Self::Properties => "properties.title",
+            Self::Print => "print.title",
             Self::Search => "find.results",
             #[cfg(feature = "pro")]
             Self::Bookmarks => "pro.bookmarks.title",
@@ -43,6 +45,7 @@ impl Tab {
     fn short(self) -> &'static str {
         match self {
             Self::Properties => "panel.properties",
+            Self::Print => self.name(),
             Self::Search => "panel.search",
             #[cfg(feature = "pro")]
             Self::Bookmarks => self.name(),
@@ -58,6 +61,7 @@ impl Tab {
     fn icon(self) -> Icon {
         match self {
             Self::Properties => Icon::Info,
+            Self::Print => Icon::Print,
             Self::Search => Icon::Search,
             #[cfg(feature = "pro")]
             Self::Bookmarks => Icon::Bookmark,
@@ -124,6 +128,7 @@ impl Find {
 struct Document {
     tools: Tools,
     find: Find,
+    print: print::Draft,
     properties_y: f32,
     #[cfg(feature = "pro")]
     bookmarks: bookmarks::Draft,
@@ -139,6 +144,7 @@ pub(super) struct Panel {
     suspended: Stored<HashMap<PathBuf, Document>>,
     pending_find: Stored<Option<Find>>,
     pub(super) properties_y: Stored<f32>,
+    pub(super) print: print::Panel,
     #[cfg(feature = "pro")]
     pub(super) bookmarks: Stored<bookmarks::Draft>,
 }
@@ -176,6 +182,7 @@ impl Panel {
             suspended: stored(HashMap::new()),
             pending_find: stored(None),
             properties_y: stored(0.),
+            print: print::Panel::new(),
             #[cfg(feature = "pro")]
             bookmarks: stored(bookmarks::Draft::default()),
         }
@@ -256,6 +263,7 @@ impl Ui {
             let tools = panel.tools.get_untracked();
             let doc = Document {
                 find: self.find_snapshot(),
+                print: panel.print.snapshot(),
                 properties_y: panel.properties_y.get(),
                 #[cfg(feature = "pro")]
                 bookmarks: panel.bookmarks.replace(bookmarks::Draft::default()),
@@ -269,6 +277,7 @@ impl Ui {
             .and_then(|p| panel.suspended.with(|map| map.remove(p)))
             .unwrap_or_default();
         panel.tools.set(doc.tools);
+        panel.print.restore(doc.print);
         panel.properties_y.replace(doc.properties_y);
         self.defer_find(doc.find);
         #[cfg(feature = "pro")]
@@ -334,6 +343,7 @@ pub(super) fn tool(ui: Ui, tab: Tab) -> View {
         move || {
             t!(match tab {
                 Tab::Properties => "properties.hint",
+                Tab::Print => "print.hint",
                 #[cfg(feature = "pro")]
                 Tab::Bookmarks => "pro.bookmarks.hint",
                 _ => tab.name(),
@@ -352,7 +362,7 @@ pub(super) fn tool(ui: Ui, tab: Tab) -> View {
 }
 
 // Reserve padding, the close button and the gaps around the spacer. Even
-// two-character labels get tight with six tabs in the narrowest panel.
+// two-character labels get tight with many tabs in the narrowest panel.
 fn icon_only(width: f32, count: usize, chinese: bool) -> bool {
     let available = width - 10. - 29. - 2. * (count + 1) as f32;
     available < count as f32 * if chinese { 30. } else { 68. }
@@ -484,6 +494,7 @@ fn strip_and_body(ui: Ui) -> View {
                         }
                         match ui.panel.active() {
                             Some(Tab::Properties) => properties::content(ui),
+                            Some(Tab::Print) => print::content(ui),
                             #[cfg(feature = "pro")]
                             Some(Tab::Bookmarks) => bookmarks::panel(ui),
                             #[cfg(feature = "pro")]
@@ -581,7 +592,9 @@ mod tests {
 
     #[cfg(feature = "pro")]
     #[test]
-    fn six_tools_fit_the_narrowest_panel_as_icons() {
+    fn tools_fit_the_narrowest_panel_as_icons() {
+        assert!(icon_only(215., 7, true));
+        assert!(icon_only(215., 7, false));
         assert!(icon_only(215., 6, true));
         assert!(icon_only(215., 6, false));
         assert!(!icon_only(300., 6, true));

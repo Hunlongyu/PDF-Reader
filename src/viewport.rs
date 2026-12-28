@@ -557,6 +557,7 @@ struct Reader {
     worker: Option<(Sender<Request>, Receiver<Reply>)>,
     zoom_burst: ZoomBurst,
     trim_after: Option<Instant>,
+    printing: bool,
     tabs: Tabs,
     switching: switching::Switching,
     epoch: u64,
@@ -567,6 +568,8 @@ struct Reader {
     layout: Option<Layout>,
     revision: Option<[u8; 32]>,
     outline: navigation::Tree,
+    outline_hover: bool,
+    outline_hint: Option<(usize, f32)>,
     panel: Panel,
     compact_side: Side,
     search: Search,
@@ -620,6 +623,7 @@ impl Viewport {
             worker: None,
             zoom_burst: ZoomBurst::default(),
             trim_after: None,
+            printing: false,
             tabs: Tabs::default(),
             switching: switching::Switching::default(),
             epoch: 0,
@@ -630,6 +634,8 @@ impl Viewport {
             layout: None,
             revision: None,
             outline: navigation::Tree::default(),
+            outline_hover: false,
+            outline_hint: None,
             panel: Panel::Closed,
             compact_side: Side::Right,
             search: Search::default(),
@@ -894,6 +900,13 @@ impl Reader {
             self.trim_after = None;
             if self.pending.is_empty() && matches!(self.drag, Drag::None) {
                 self.cache.release_idle();
+                #[cfg(windows)]
+                {
+                    if self.layout.is_some() {
+                        self.send(Request::ReleaseIdleHeap);
+                    }
+                    crate::release_idle_heap();
+                }
             } else {
                 self.plan_trim();
             }
@@ -1029,7 +1042,13 @@ impl Reader {
             self.rail_current = None;
         }
     }
+    fn finish_print(&mut self, phase: &str) {
+        if std::mem::take(&mut self.printing) {
+            self.cx.emit("printStatus", json!([phase, 0, 0]));
+        }
+    }
     fn reset_document(&mut self) {
+        self.finish_print("print.cancelled");
         #[cfg(feature = "pro")]
         self.cancel_region();
         self.cancel_switch();
@@ -1051,6 +1070,7 @@ impl Reader {
         self.rail_current = None;
         self.rail_row = 0.;
         self.outline = navigation::Tree::default();
+        self.outline_hover = false;
         self.restore_panel();
         self.errors.clear();
         self.selection = Selection::default();
@@ -1320,6 +1340,7 @@ impl Reader {
     }
 
     fn refreshed(&mut self, count: usize, size: Point) {
+        self.finish_print("print.changed");
         self.cancel_switch();
         // Use the live anchor, not the position when the save was first detected.
         let Some(l) = &self.layout else { return };
@@ -1366,6 +1387,7 @@ impl Reader {
     }
 
     fn restart_renderer(&mut self, manual: bool) {
+        self.finish_print("print.failed");
         #[cfg(feature = "pro")]
         self.cancel_region();
         self.cancel_switch();
@@ -1442,7 +1464,16 @@ impl Reader {
             Event::OcrLayerChanged(page) => self.ocr_layer_changed(page),
             Event::TabPrepared { .. } => self.stage_switch(event, c),
             Event::RendererLost => self.restart_renderer(false),
-            Event::SourceChanged => self.request_refresh(None),
+            Event::SourceChanged => {
+                self.finish_print("print.changed");
+                self.request_refresh(None);
+            }
+            Event::PrintStatus { phase, done, total } => {
+                if self.printing {
+                    self.printing = matches!(phase.as_str(), "print.waiting" | "print.progress");
+                    self.cx.emit("printStatus", json!([phase, done, total]));
+                }
+            }
             Event::Refreshed { count, size, .. } => self.refreshed(count, size),
             Event::Ready {
                 count, page, size, ..
@@ -1451,6 +1482,8 @@ impl Reader {
                     return;
                 };
                 self.install_layout(count, size, tab.scale, Place { page, ..tab.place }, None);
+                #[cfg(windows)]
+                self.plan_trim();
                 if !self.search.query.is_empty() {
                     let query = std::mem::take(&mut self.search.query);
                     self.find(&query, self.search.options, None);

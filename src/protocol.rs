@@ -344,6 +344,13 @@ pub enum Part {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Request {
     Ping,
+    Print {
+        job: crate::printing::Job,
+        revision: Option<[u8; 32]>,
+    },
+    CancelPrint,
+    #[cfg(windows)]
+    ReleaseIdleHeap,
     Identify,
     #[cfg(feature = "pro")]
     OcrSettings {
@@ -472,6 +479,11 @@ pub struct Reply {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Pong,
+    PrintStatus {
+        phase: String,
+        done: usize,
+        total: usize,
+    },
     Fingerprint(Option<[u8; 32]>),
     #[cfg(feature = "pro")]
     IndexProgress {

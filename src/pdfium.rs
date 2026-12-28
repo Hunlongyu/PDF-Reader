@@ -30,6 +30,10 @@ type Handle = *mut c_void;
 type Rect = (f32, f32, f32, f32);
 
 type Region = (u32, u32, u32, u32);
+pub(crate) enum RenderTarget<'a> {
+    Screen(Option<&'a mut Vec<PageLink>>),
+    Print { grayscale: bool },
+}
 const MAX_PIXELS: u32 = 16 * 1024 * 1024; // 64 MiB, including any overscan
 const MAX_SIDE: u32 = 1 << 20;
 pub(crate) const MAX_RECTS: usize = 8192;
@@ -161,6 +165,7 @@ pdfium_api! {
     fn FPDF_GetLastError() -> c_ulong;
     fn FPDF_CloseDocument(Handle);
     fn FPDF_GetDocPermissions(Handle) -> c_ulong;
+    fn FPDF_GetSecurityHandlerRevision(Handle) -> i32;
     fn FPDF_GetFileVersion(Handle, *mut i32) -> i32;
     fn FPDF_GetMetaText(Handle, *const c_char, *mut c_void, c_ulong) -> c_ulong;
     fn FPDF_GetPageCount(Handle) -> i32;
@@ -359,6 +364,45 @@ impl Document<'_> {
         self.count
     }
 
+    /// PDFium keeps fonts, images and parsed objects until the document closes.
+    /// Replace only its handle, leaving the UI's pixels and session state intact.
+    #[cfg(windows)]
+    pub(super) fn release_cache(&mut self, unchanged: impl FnOnce() -> bool) -> bool {
+        let api = self.api;
+        if self.tile_page.get_mut().is_some()
+            || unsafe { (api.FPDF_GetSecurityHandlerRevision)(self.raw.0) } != -1
+        {
+            return false;
+        }
+        // Duplicate the open file, never resolve the path to a different book.
+        // Each synchronous read seeks explicitly on the same document thread.
+        let Some(mut source) = self
+            ._source
+            .as_ref()
+            .and_then(|s| s._file.try_clone().ok())
+            .and_then(|file| Source::new(file, self.bytes))
+        else {
+            return false;
+        };
+        let Ok(raw) = Owned::new(
+            unsafe { (api.FPDF_LoadCustomDocument)(&mut source.access, null()) },
+            api.FPDF_CloseDocument,
+            "pdf.open",
+        ) else {
+            return false;
+        };
+        if unsafe { (api.FPDF_GetPageCount)(raw.0) } != self.count as i32
+            || unsafe { (api.FPDF_GetSecurityHandlerRevision)(raw.0) } != -1
+            || !unchanged()
+        {
+            return false;
+        }
+        // Close the old handle while its FileAccess is still valid.
+        self.raw = raw;
+        self._source = Some(source);
+        true
+    }
+
     pub fn properties(&self, page: usize) -> DocumentProperties {
         let mut version = 0;
         let ok = unsafe { (self.api.FPDF_GetFileVersion)(self.raw.0, &mut version) };
@@ -454,6 +498,40 @@ impl Document<'_> {
         cancel: &AtomicBool,
         links: Option<&mut Vec<PageLink>>,
     ) -> Result<Vec<u8>, PdfError> {
+        self.render_to(
+            index,
+            full,
+            region,
+            rotation,
+            cancel,
+            RenderTarget::Screen(links),
+        )
+    }
+
+    pub(crate) fn print_dpi(&self) -> Option<u32> {
+        let flags = unsafe { (self.api.FPDF_GetDocPermissions)(self.raw.0) };
+        // PDF permission bit 3 allows printing. From revision 3 onwards
+        // bit 12 separately grants high-quality printing.
+        if flags & 4 == 0 {
+            return None;
+        }
+        let revision = unsafe { (self.api.FPDF_GetSecurityHandlerRevision)(self.raw.0) };
+        Some(if revision >= 3 && flags & 0x800 == 0 {
+            150
+        } else {
+            300
+        })
+    }
+
+    pub(crate) fn render_to(
+        &self,
+        index: usize,
+        full: (u32, u32),
+        region: Region,
+        rotation: u8,
+        cancel: &AtomicBool,
+        target: RenderTarget<'_>,
+    ) -> Result<Vec<u8>, PdfError> {
         let (x, y, w, h) = region;
         // Take ownership during rendering. Errors and cancellation drop the
         // entire page and its image cache, never a half-rendered continuation.
@@ -518,6 +596,14 @@ impl Document<'_> {
             const BGRA: i32 = 4;
             const ANNOT: i32 = 1;
             const LIMITED_IMAGE_CACHE: i32 = 0x200;
+            const PRINTING: i32 = 0x800;
+            const GRAYSCALE: i32 = 0x08;
+            let flags = match target {
+                RenderTarget::Print { grayscale } => {
+                    PRINTING | if grayscale { GRAYSCALE } else { 0 }
+                }
+                RenderTarget::Screen(_) => 0,
+            };
             let bitmap = Owned::new(
                 (api.FPDFBitmap_CreateEx)(
                     width as i32,
@@ -537,7 +623,7 @@ impl Document<'_> {
                 full.0 as i32,
                 full.1 as i32,
                 i32::from(rotation),
-                ANNOT | LIMITED_IMAGE_CACHE,
+                ANNOT | LIMITED_IMAGE_CACHE | flags,
                 &mut pause,
             );
             while status == 1 && !cancel.load(Ordering::Relaxed) {
@@ -568,7 +654,7 @@ impl Document<'_> {
             data.truncate(row * h as usize);
             data.shrink_to_fit();
         }
-        if let Some(out) = links {
+        if let RenderTarget::Screen(Some(out)) = target {
             self.link_rects(page.0, cancel, out);
         }
         if tiled && !cancel.load(Ordering::Relaxed) {
@@ -1184,6 +1270,37 @@ mod tests {
         assert!(SOURCE_BYTES.load(Ordering::Relaxed) > before_render);
         drop((original, updated));
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires PDFium and the reading and restricted OCR samples"]
+    fn idle_cache_release_preserves_pixels_and_search_and_rejects_unsafe_swaps() {
+        let _exclusive = ENGINE_TEST.lock().unwrap();
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/samples");
+        let engine = Engine::new().unwrap();
+        let mut doc = engine.open(&samples.join("reading.pdf"), None).unwrap();
+        let raw = doc.raw.0;
+        let hits = doc.search(0, "休息").unwrap();
+        assert!(!hits.is_empty());
+        let render =
+            |doc: &Document<'_>| doc.render(4, (4896, 6336), (2200, 2400, 512, 512)).unwrap();
+        let before = render(&doc);
+        assert!(!doc.release_cache(|| true), "a tile still owns its page");
+        doc.release_tile_page();
+        assert!(
+            !doc.release_cache(|| false),
+            "file changed during the reload"
+        );
+        assert_eq!(doc.raw.0, raw);
+        assert!(doc.release_cache(|| true));
+        assert_ne!(doc.raw.0, raw);
+        assert_eq!(doc.search(0, "休息").unwrap(), hits);
+        assert!(render(&doc) == before);
+        let mut restricted = engine
+            .open(&samples.join("ocr-scan-restricted.pdf"), None)
+            .unwrap();
+        assert!(!restricted.release_cache(|| true));
     }
 
     #[test]

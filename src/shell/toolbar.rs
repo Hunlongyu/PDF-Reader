@@ -4,8 +4,8 @@ use super::*;
 use serde::Serialize;
 
 const KEY: &str = "reader.toolbar.v1";
-const BASE_TOOLS: usize = 10;
-const TOOL_COUNT: usize = BASE_TOOLS + if cfg!(feature = "pro") { 4 } else { 0 };
+const ORIGINAL_TOOLS: usize = 10;
+const TOOL_COUNT: usize = ORIGINAL_TOOLS + 1 + if cfg!(feature = "pro") { 4 } else { 0 };
 const FIXED_RIGHT_BUTTONS: f32 = 2.; // Panel toggle and settings
 const SLASH_WIDTH: f32 = 16.;
 const ZOOM_STEP_WIDTH: f32 = 32.;
@@ -31,6 +31,7 @@ pub(super) enum Tool {
     RotateRight,
     RotateLeft,
     Properties,
+    Print,
     Find,
     #[cfg(feature = "pro")]
     Bookmarks,
@@ -53,7 +54,7 @@ impl Tool {
             Self::Zoom | Self::Fit | Self::Fullscreen | Self::RotateRight | Self::RotateLeft => {
                 Zone::Center
             }
-            Self::Properties | Self::Find => Zone::Right,
+            Self::Properties | Self::Find | Self::Print => Zone::Right,
             #[cfg(feature = "pro")]
             Self::Bookmarks | Self::Chat | Self::Translate | Self::Ocr => Zone::Right,
         }
@@ -70,6 +71,7 @@ impl Tool {
             Self::RotateRight => (Icon::RotateRight, "settings.toolbar.rotate_right"),
             Self::RotateLeft => (Icon::RotateLeft, "settings.toolbar.rotate_left"),
             Self::Properties => (Icon::Info, "properties.title"),
+            Self::Print => (Icon::Print, "print.title"),
             Self::Find => (Icon::Search, "settings.shortcuts.find"),
             #[cfg(feature = "pro")]
             Self::Bookmarks => (Icon::Bookmark, "pro.bookmarks.title"),
@@ -115,6 +117,7 @@ impl Default for Profile {
             (Tool::Translate, true),
             #[cfg(feature = "pro")]
             (Tool::Ocr, true),
+            (Tool::Print, true),
         ])
     }
 }
@@ -122,23 +125,25 @@ impl Default for Profile {
 impl Profile {
     fn parse(json: &str) -> Option<Self> {
         let default = Self::default();
-        let value = serde_json::from_str::<Self>(json).ok();
-        // Upgrade each previous Pro layout in order. Keep existing visibility
-        // and positions, including Bookmarks in a customized toolbar.
+        // Upgrade earlier layouts in order without disturbing custom slots.
+        let mut old: Vec<(Tool, bool)> = serde_json::from_str(json).ok()?;
         #[cfg(feature = "pro")]
-        let value = value.or_else(|| {
-            let mut old: Vec<(Tool, bool)> = serde_json::from_str(json).ok()?;
-            if old.len() == BASE_TOOLS {
+        {
+            if old.len() == ORIGINAL_TOOLS {
                 old.extend([(Tool::Chat, true), (Tool::Translate, true)]);
             }
-            if old.len() == BASE_TOOLS + 2 {
+            if old.len() == ORIGINAL_TOOLS + 2 {
                 let find = old.iter().position(|(t, _)| *t == Tool::Find)?;
                 old.insert(find + 1, (Tool::Bookmarks, true));
             }
-            old.push((Tool::Ocr, true));
-            Some(Self(old.try_into().ok()?))
-        });
-        let mut value = value?;
+            if old.len() == ORIGINAL_TOOLS + 3 {
+                old.push((Tool::Ocr, true));
+            }
+        }
+        if old.len() == TOOL_COUNT - 1 {
+            old.push((Tool::Print, true));
+        }
+        let mut value = Self(old.try_into().ok()?);
         for (i, (tool, _)) in value.0.into_iter().enumerate() {
             if tool.zone() != default.0[i].0.zone() || value.0[..i].iter().any(|(t, _)| *t == tool)
             {
@@ -223,6 +228,7 @@ impl Layout {
                 Tool::Fit,
                 #[cfg(feature = "pro")]
                 Tool::History,
+                Tool::Print,
             ] {
                 if layout.needed() <= width {
                     break;
@@ -385,6 +391,7 @@ fn control(ui: Ui, tool: Tool) -> View {
         )
         .disabled(empty),
         Tool::Properties => panel::tool(ui, panel::Tab::Properties),
+        Tool::Print => panel::tool(ui, panel::Tab::Print),
         #[cfg(feature = "pro")]
         Tool::Bookmarks => panel::tool(ui, panel::Tab::Bookmarks),
         #[cfg(feature = "pro")]
@@ -541,12 +548,33 @@ mod tests {
     }
 
     #[test]
+    fn print_is_added_once_without_moving_or_unhiding_other_tools() {
+        let mut old = Profile::default().0[..TOOL_COUNT - 1].to_vec();
+        old.swap(8, 9);
+        old[9].1 = false;
+        let mut loaded = Profile::parse(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(loaded.0[..old.len()], old[..]);
+        assert_eq!(loaded.0[old.len()], (Tool::Print, true));
+        loaded.0[old.len()].1 = false;
+        loaded.0.swap(8, old.len());
+        assert_eq!(
+            Profile::parse(&serde_json::to_string(&loaded).unwrap()),
+            Some(loaded)
+        );
+        assert!(
+            !loaded
+                .items(Zone::Right)
+                .any(|(tool, _)| tool == Tool::Print)
+        );
+    }
+
+    #[test]
     fn hidden_sidebar_is_restored_in_its_saved_position() {
         let mut profile = Profile::default();
         profile.0.swap(0, 2);
         profile.0[1].1 = false;
         profile.0[2].1 = false;
-        for len in [BASE_TOOLS, TOOL_COUNT] {
+        for len in [ORIGINAL_TOOLS, TOOL_COUNT] {
             let json = serde_json::to_string(&profile.0[..len]).unwrap();
             let loaded = Profile::parse(&json).unwrap();
             let mut expected = profile;
@@ -563,7 +591,7 @@ mod tests {
     #[test]
     #[cfg(feature = "pro")]
     fn previous_pro_profile_keeps_order_and_visibility() {
-        let mut shared = Profile::default().0[..BASE_TOOLS].to_vec();
+        let mut shared = Profile::default().0[..ORIGINAL_TOOLS].to_vec();
         shared.swap(0, 2);
         shared.swap(8, 9);
         shared[8].1 = false;
@@ -578,6 +606,7 @@ mod tests {
                 (Tool::Chat, true),
                 (Tool::Translate, true),
                 (Tool::Ocr, true),
+                (Tool::Print, true),
             ]
         );
         shared[9] = shared[8];
@@ -588,7 +617,7 @@ mod tests {
     #[test]
     #[cfg(feature = "pro")]
     fn bookmarks_follow_find_in_an_existing_custom_pro_toolbar() {
-        let mut old = Profile::default().0[..BASE_TOOLS].to_vec();
+        let mut old = Profile::default().0[..ORIGINAL_TOOLS].to_vec();
         old.extend([(Tool::Translate, false), (Tool::Chat, true)]);
         old.swap(8, 10);
         old.swap(9, 11);
@@ -603,7 +632,7 @@ mod tests {
     #[test]
     #[cfg(feature = "pro")]
     fn ocr_is_appended_once_without_resetting_custom_bookmarks() {
-        let mut old = Profile::default().0[..TOOL_COUNT - 1].to_vec();
+        let mut old = Profile::default().0[..TOOL_COUNT - 2].to_vec();
         old[10].1 = false;
         old.swap(8, 10);
         let mut loaded = Profile::parse(&serde_json::to_string(&old).unwrap()).unwrap();
@@ -637,12 +666,14 @@ mod tests {
                 Tool::Bookmarks,
                 Tool::Chat,
                 Tool::Translate,
-                Tool::Ocr
+                Tool::Ocr,
+                Tool::Print,
             ]
         );
         assert_eq!(profile.neighbor(10, -1), Some(9));
         assert_eq!(profile.neighbor(12, 1), Some(13));
-        assert_eq!(profile.neighbor(13, 1), None);
+        assert_eq!(profile.neighbor(13, 1), Some(14));
+        assert_eq!(profile.neighbor(14, 1), None);
         profile.0.swap(9, 10);
         profile.0[12].1 = false;
         assert_eq!(
@@ -652,7 +683,8 @@ mod tests {
                 Tool::Bookmarks,
                 Tool::Find,
                 Tool::Chat,
-                Tool::Ocr
+                Tool::Ocr,
+                Tool::Print,
             ]
         );
         assert_eq!(width(profile), full - TOOL_BUTTON);
@@ -665,7 +697,8 @@ mod tests {
                 Tool::Find,
                 Tool::Chat,
                 Tool::Translate,
-                Tool::Ocr
+                Tool::Ocr,
+                Tool::Print,
             ]
         );
         assert_eq!(

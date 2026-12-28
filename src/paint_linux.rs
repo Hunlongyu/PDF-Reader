@@ -1,6 +1,6 @@
 //! One GTK draw pass in logical pixels. GSK can supply a recording surface
 //! at scale 1 even on HiDPI displays, so the widget supplies the output scale.
-use super::{Point, Rect, Tile};
+use super::{Label, Point, Rect, Tile};
 use nsh_platform_linux::gtk4::{self, cairo, pango};
 use std::f64::consts::FRAC_PI_2;
 
@@ -132,32 +132,17 @@ impl<'a> Canvas<'a> {
         let _ = self.dc.restore();
     }
 
-    pub fn text(&mut self, s: &str, r: Rect, c: u32, size: u32, center: bool) {
-        self.draw_label(s, r, c, size, center, None);
-    }
-
-    pub fn excerpt(&mut self, s: &str, r: Rect, c: u32, start: u32, len: u32) {
-        self.draw_label(
-            s,
-            r,
-            c,
-            crate::typography::BODY as u32,
-            false,
-            match_bytes(s, start, len),
-        );
-    }
-
-    fn draw_label(
+    pub(super) fn draw_label(
         &mut self,
         s: &str,
         r: Rect,
         c: u32,
         size: u32,
         center: bool,
-        emphasis: Option<(u32, u32)>,
-    ) {
+        label: Label,
+    ) -> bool {
         if s.is_empty() || r.2 <= 0. || r.3 <= 0. {
-            return;
+            return false;
         }
         self.clip(r);
         self.ink(c, 1.);
@@ -187,6 +172,10 @@ impl<'a> Canvas<'a> {
         } else {
             layout.set_text(s);
         }
+        let emphasis = match label {
+            Label::Excerpt { start, len } => match_bytes(s, start, len),
+            _ => None,
+        };
         let attrs = emphasis.map(|(start, end)| {
             let attrs = pango::AttrList::new();
             let mut weight = pango::AttrInt::new_weight(pango::Weight::Bold);
@@ -200,7 +189,9 @@ impl<'a> Canvas<'a> {
         let dpi = f64::from(self.dpi);
         self.dc.move_to(r.0.into(), (y * dpi).round() / dpi);
         pangocairo::functions::show_layout(self.dc, layout);
+        let trimmed = matches!(label, Label::HoveredTitle) && layout.is_ellipsized();
         self.end_clip();
+        trimmed
     }
 
     pub fn upload_owned(&self, tile: Tile, bytes: Vec<u8>) -> Option<Image> {

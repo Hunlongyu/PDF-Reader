@@ -16,7 +16,13 @@ def records(base, app, tag):
     folder = base / f"{app}-{tag}"
     record = json.loads((folder / "result.json").read_text())
     rows = list(map(json.loads, (folder / "trace.jsonl").read_text().splitlines()))
-    assert record["children"] == [] and rows[-1]["sec"] >= 5.95
+    assert rows[-1]["sec"] >= 5.95
+    # Older single-process traces contain only the main process counters.
+    if "tree_uss" not in record["steady"]:
+        if record["children"]:
+            raise ValueError(f"{app}-{tag}: resample with child memory counters")
+        for row in [*rows, record["steady"]]:
+            row.update(tree_uss=row["uss"], tree_commit=row["commit"])
     return record, rows
 
 
@@ -35,6 +41,7 @@ def summarize(base, app, tag, titles):
             "theme": "system" if app == "leaf" else (
                 "One Dark" if rec.get("one_dark") else "Light-Warm"),
             **rec["steady"],
+            "peak_tree_uss": rec.get("peak_tree_uss", rec["peak_uss"]),
             "peak_ws": row["peak_ws"], "peak_commit": row["peak_commit"],
             "gpu_dedicated": gpu.get("Dedicated Usage", ""),
             "gpu_shared": gpu.get("Shared Usage", ""),
@@ -85,7 +92,8 @@ def interactive(base, out, stages, apps):
             result.append(dict(app=app, stage=stage, low_ms=low, high_ms=high,
                                n=len(batch),
                                **{k: median([row[k] for row in batch])
-                                  for k in ("uss", "ws", "commit", "peak_ws", "peak_commit",
+                                  for k in ("uss", "ws", "commit", "tree_uss", "tree_commit",
+                                            "peak_ws", "peak_commit",
                                             "cpu_ms", "threads")},
                                **{k: median([s["gpu"][name] for s in batch if s.get("gpu")])
                                   for k, name in (("gpu_dedicated", "Dedicated Usage"),

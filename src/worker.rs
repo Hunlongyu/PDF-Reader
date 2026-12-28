@@ -216,6 +216,36 @@ fn run(
                     }
                 }
             }
+            Request::Print { job, revision } => {
+                let Some(session) = active.as_mut() else {
+                    continue;
+                };
+                let total = job.pages.len();
+                let phase = if session.printing.is_some() {
+                    "print.busy"
+                } else if revision.is_none() || revision != session.watch.revision() {
+                    "print.changed"
+                } else {
+                    match crate::printing::Task::start(job, &session.doc) {
+                        Ok(task) => {
+                            session.printing = Some(task);
+                            "print.waiting"
+                        }
+                        Err(error) => error,
+                    }
+                };
+                publish(
+                    Reply {
+                        epoch: session.epoch,
+                        event: Event::PrintStatus {
+                            phase: phase.into(),
+                            done: 0,
+                            total,
+                        },
+                    },
+                    active.as_ref(),
+                )?;
+            }
             Request::ImageAt {
                 token,
                 page,
@@ -430,9 +460,43 @@ impl SizeScan {
     }
 }
 
+// The ordinary source-watch wakeup checks this deadline. Keep hot PDFium
+// resources while scrolling and avoid paying a cold start on every page.
+#[cfg(windows)]
+struct CacheTrim {
+    revision: [u8; 32],
+    due: Option<Instant>,
+    earliest: Instant,
+}
+
+#[cfg(windows)]
+impl CacheTrim {
+    const QUIET: Duration = Duration::from_secs(8);
+    const INTERVAL: Duration = Duration::from_secs(60);
+    const MAX_OPEN: Duration = Duration::from_millis(40);
+
+    fn activity(&mut self, now: Instant, dirty: bool) {
+        if dirty || self.due.is_some() {
+            self.due = Some(self.earliest.max(now + Self::QUIET));
+        }
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            self.earliest = now + Self::INTERVAL;
+            return true;
+        }
+        false
+    }
+}
+
 struct Session<'a> {
     doc: Document<'a>,
     watch: Watch,
+    printing: Option<crate::printing::Task>,
+    #[cfg(windows)]
+    trim: Option<CacheTrim>,
     fingerprint: Option<source::Fingerprint>,
     identify: bool,
     epoch: u64,
@@ -550,6 +614,8 @@ impl<'a> Session<'a> {
         if engine.get().is_none() {
             let _ = engine.set(Engine::new()?);
         }
+        #[cfg(windows)]
+        let opened = Instant::now();
         let watch = Watch::new(path);
         let doc = engine
             .get()
@@ -561,9 +627,19 @@ impl<'a> Session<'a> {
         }
         let page = target.min(count - 1);
         let size = doc.size(page)?;
+        let revision = watch.revision();
         let session = Self {
             doc,
             watch,
+            printing: None,
+            #[cfg(windows)]
+            trim: revision
+                .filter(|_| password.is_none() && opened.elapsed() <= CacheTrim::MAX_OPEN)
+                .map(|revision| CacheTrim {
+                    revision,
+                    due: None,
+                    earliest: opened,
+                }),
             fingerprint: None,
             identify: false,
             epoch,
@@ -596,7 +672,6 @@ impl<'a> Session<'a> {
             size_scan: SizeScan::new(page, size),
         };
         let recent = recent.then(|| session.watch.path.clone());
-        let revision = session.watch.revision();
         Ok((
             session,
             Event::Ready {
@@ -610,7 +685,18 @@ impl<'a> Session<'a> {
     }
 
     fn enqueue(&mut self, request: Request) {
+        #[cfg(windows)]
+        if let Some(trim) = &mut self.trim
+            && !matches!(request, Request::ReleaseIdleHeap)
+        {
+            trim.activity(
+                Instant::now(),
+                matches!(request, Request::Render { .. } | Request::Find { .. }),
+            );
+        }
         match request {
+            #[cfg(windows)]
+            Request::ReleaseIdleHeap => crate::release_idle_heap(),
             #[cfg(feature = "pro")]
             Request::OcrSettings { tier, cache } => {
                 self.ocr.set_persist(cache);
@@ -751,6 +837,11 @@ impl<'a> Session<'a> {
                 from,
                 to,
             } => self.selection = Some((token, page, from, to)),
+            Request::CancelPrint => {
+                if let Some(task) = &self.printing {
+                    task.cancel();
+                }
+            }
             Request::Link { page, at } => self.link = Some((page, at)),
             Request::TextLinks(page) => {
                 if !self.text_links.contains(&page) {
@@ -763,6 +854,7 @@ impl<'a> Session<'a> {
             | Request::DiscardTab { .. }
             | Request::CommitTab { .. }
             | Request::ImageAt { .. }
+            | Request::Print { .. }
             | Request::Properties { .. }
             | Request::Refresh { .. }
             | Request::Resume { .. }
@@ -817,6 +909,7 @@ impl<'a> Session<'a> {
         let epoch = self.epoch;
         let reply = |event| Step::Reply(Reply { epoch, event });
         if self.watch.changed(now) {
+            self.printing = None;
             return reply(Event::SourceChanged);
         }
         #[cfg(feature = "pro")]
@@ -825,6 +918,19 @@ impl<'a> Session<'a> {
         }
         let deadline = self.watch.delay(now);
         let mut idle = tile_timeout.map_or(deadline, |ttl| ttl.min(deadline));
+        if let Some(task) = &mut self.printing {
+            if let Some((event, finished)) = task.poll(&self.doc) {
+                if finished {
+                    self.printing = None;
+                    #[cfg(windows)]
+                    if let Some(trim) = &mut self.trim {
+                        trim.activity(Instant::now(), true);
+                    }
+                }
+                return reply(event);
+            }
+            idle = idle.min(Duration::from_millis(16));
+        }
         if self.identify {
             if let Some(id) = self
                 .fingerprint
@@ -1233,6 +1339,23 @@ impl<'a> Session<'a> {
             }
             return Step::Continue;
         }
+        #[cfg(windows)]
+        if tile_timeout.is_none()
+            && self.printing.is_none()
+            && !self.identify
+            && let Some(trim) = &mut self.trim
+            && trim.ready(now)
+        {
+            let unchanged = || self.watch.revision() == Some(trim.revision);
+            let released = unchanged() && self.doc.release_cache(unchanged);
+            // Don't retry encrypted, changed, inaccessible or slow documents.
+            if !released || now.elapsed() > CacheTrim::MAX_OPEN {
+                self.trim = None;
+            }
+            if released {
+                crate::release_idle_heap();
+            }
+        }
         Step::Wait(idle)
     }
 }
@@ -1242,6 +1365,30 @@ mod tests {
     use super::*;
     use crate::protocol::SelectionAction;
     use std::path::Path;
+
+    #[cfg(windows)]
+    #[test]
+    fn document_cache_requires_quiet_and_new_work_between_trims() {
+        let start = Instant::now();
+        let mut trim = CacheTrim {
+            revision: [1; 32],
+            due: None,
+            earliest: start,
+        };
+        trim.activity(start, false);
+        assert!(!trim.ready(start + CacheTrim::QUIET));
+        let next = start + CacheTrim::QUIET;
+        trim.activity(next, true);
+        let busy = next + Duration::from_secs(1);
+        trim.activity(busy, false);
+        assert!(!trim.ready(next + CacheTrim::QUIET));
+        let first = busy + CacheTrim::QUIET;
+        assert!(trim.ready(first));
+        trim.activity(first, true);
+        assert!(!trim.ready(first + CacheTrim::QUIET));
+        assert!(trim.ready(first + CacheTrim::INTERVAL));
+        assert!(!trim.ready(first + 2 * CacheTrim::INTERVAL));
+    }
 
     fn page_matches(n: usize) -> PageMatches {
         PageMatches {

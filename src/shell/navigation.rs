@@ -9,6 +9,31 @@ impl Ui {
     }
 }
 
+pub(super) fn outline_hint(ui: Ui) -> View {
+    let anchor = view().absolute().pointer_events(PointerEvents::None);
+    let Some((title, y)) = ui.outline_hint.get() else {
+        return anchor;
+    };
+    // The timer belongs to this row and is disposed when the hover changes.
+    let target = element_ref();
+    let show = signal(false);
+    set_timeout(Duration::from_millis(400), move || show.set(true));
+    anchor
+        .element_ref(&target)
+        .left(move || px(ui.state.with(|s| s.rail_width as f32)))
+        .top(px(y))
+        .size(px(1.))
+        .child(when(show, move || {
+            overlay()
+                .anchor(&target)
+                .placement(Placement::Right)
+                .offset(px(6.))
+                .margin(px(8.))
+                .pointer_events(PointerEvents::None)
+                .child(hint(title.clone()).max_w(px(420.)))
+        }))
+}
+
 pub(super) fn outline(ui: Ui) -> View {
     let clear = move || {
         ui.filter_outline("");
