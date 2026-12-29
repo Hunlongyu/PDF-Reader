@@ -367,7 +367,7 @@ fn control(ui: Ui, tool: Tool) -> View {
                 tool_button(
                     Icon::ExitFullscreen,
                     || t!("toolbar.exit_fullscreen"),
-                    move || ui.window.get().set_mode(WindowMode::Normal),
+                    move || ui.exit_fullscreen(),
                 )
             })
             .otherwise(move || {

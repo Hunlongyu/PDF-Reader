@@ -29,18 +29,19 @@ pub(super) fn logo() -> Image {
 
 const GRID: f32 = 20.;
 
-// Each symbol has one lazily parsed path, shared by tabs, menus and history.
+// Each stroked symbol has one lazily parsed path, shared by tabs, menus and history.
 macro_rules! symbols {
     ($($(#[$attr:meta])* $name:ident ($width:literal) => $data:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug)]
-        pub(super) enum Icon { $($(#[$attr])* $name),+ }
+        pub(super) enum Icon { Minus, Plus, $($(#[$attr])* $name),+ }
 
         impl Icon {
-            fn geometry(self) -> (&'static Path, f32) {
+            fn stroke(self) -> Option<(&'static Path, f32)> {
                 match self {
+                    Self::Minus | Self::Plus => None,
                     $($(#[$attr])* Self::$name => {
                         static PATH: LazyLock<Path> = LazyLock::new(|| svg_path($data));
-                        (&PATH, $width)
+                        Some((&PATH, $width))
                     }),+
                 }
             }
@@ -80,8 +81,6 @@ symbols! {
     Expand(1.7) => "M5 8L10 3L15 8 M5 12L10 17L15 12",
     Up(2.0) => "M5.5 12.2L10 7.7L14.5 12.2",
     Down(2.0) => "M5.5 7.8L10 12.3L14.5 7.8",
-    Minus(1.9) => "M4 10H16",
-    Plus(1.9) => "M4 10H16 M10 4V16",
     Close(1.9) => "M4.5 4.5L15.5 15.5 M15.5 4.5L4.5 15.5",
     Check(2.0) => "M3.5 10.5L8 15L16.5 5.5",
     Copy(1.65) => "M6 13H4Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4V6 M9 6.5H16Q18 6.5 18 8.5V16Q18 18 16 18H9Q7 18 7 16V8.5Q7 6.5 9 6.5Z",
@@ -108,18 +107,50 @@ symbols! {
         M2 15L4.5 9H18.5L16 15.4Q15.6 16.5 14.5 16.5H3.4Q2 16.5 2 15Z",
 }
 
+// Round the stem and each arm separately so all four ends land on device
+// pixels, including at fractional display scales.
+fn sign_bar(side: f32, ratio: f32) -> Bounds<Points> {
+    let pixels = side * ratio;
+    let thickness = (pixels * 1.9 / GRID).round().max(1.);
+    let arm = (pixels * 6. / GRID).round();
+    let start = ((pixels - thickness) / 2.).round();
+    Bounds::new(
+        point(px((start - arm) / ratio), px(start / ratio)),
+        size(px((arm * 2. + thickness) / ratio), px(thickness / ratio)),
+    )
+}
+
+fn sign(glyph: Icon, side: f32) -> Painter {
+    // Use a single nonzero fill so the crossing is painted only once.
+    let bar = sign_bar(side, pixel_ratio());
+    let mut painter = Painter::new()
+        .fill_style_from_view(SvgPaint::CurrentColor)
+        .rect(bar);
+    if matches!(glyph, Icon::Plus) {
+        painter = painter.rect(Bounds::new(
+            point(bar.origin.y, bar.origin.x),
+            size(bar.size.height, bar.size.width),
+        ));
+    }
+    painter.fill()
+}
+
 pub(super) fn icon(glyph: Icon, size: f32, color: impl IntoReactive<AdaptiveColor>) -> CanvasView {
-    let (path, width) = glyph.geometry();
-    let scale = size / GRID;
-    let painter = Painter::new()
-        .scale(scale, scale)
-        .line_width(width)
-        .line_cap(LineCap::Round)
-        .line_join(LineJoin::Round)
-        .stroke_style_from_view(SvgPaint::CurrentColor)
-        .stroke_path(path);
-    canvas(painter)
-        .size(px(size))
+    let view = if let Some((path, width)) = glyph.stroke() {
+        let scale = size / GRID;
+        canvas(
+            Painter::new()
+                .scale(scale, scale)
+                .line_width(width)
+                .line_cap(LineCap::Round)
+                .line_join(LineJoin::Round)
+                .stroke_style_from_view(SvgPaint::CurrentColor)
+                .stroke_path(path),
+        )
+    } else {
+        canvas(move || sign(glyph, size))
+    };
+    view.size(px(size))
         .flex_none()
         .text_color(color)
         .pointer_events(PointerEvents::None)
@@ -131,11 +162,33 @@ mod tests {
     use nsh_core::canvas::{Num, PathOp, parse_svg_path};
 
     #[test]
+    fn sign_bars_have_whole_pixel_edges_and_equal_arms() {
+        let tab = sign_bar(18., 1.);
+        assert_eq!(
+            tab,
+            Bounds::new(point(px(3.), px(8.)), size(px(12.), px(2.)))
+        );
+
+        for side in [16., 18., 22.] {
+            for ratio in [1., 1.25, 1.5, 1.75, 2.] {
+                let bar = sign_bar(side, ratio);
+                let [x, y, w, h] = [bar.origin.x, bar.origin.y, bar.size.width, bar.size.height]
+                    .map(|p| p.0 * ratio);
+                for edge in [x, y, x + w, y + h] {
+                    assert!((edge - edge.round()).abs() < 0.001);
+                }
+                assert!((y - x - (x + w - y - h)).abs() < 0.001);
+                assert!((x + w / 2. - side * ratio / 2.).abs() <= 0.501);
+            }
+        }
+    }
+
+    #[test]
     fn all_icon_paths_parse_to_the_end() {
         // The NSH path parser keeps a valid prefix on errors. A trailing
         // sentinel detects a missing segment even in compound paths.
         for &(glyph, data) in SOURCES {
-            let (path, _) = glyph.geometry();
+            let (path, _) = glyph.stroke().unwrap();
             let mut parsed = parse_svg_path(&format!("{data} M99 99"));
             assert_eq!(
                 parsed.pop(),

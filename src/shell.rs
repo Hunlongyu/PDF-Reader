@@ -217,6 +217,7 @@ struct Ui {
     password: Signal<Option<String>>,
     pending_files: Stored<Vec<PathBuf>>,
     window: Stored<desktop::WindowRef>,
+    windowed_mode: Stored<WindowMode>,
     fullscreen: Signal<bool>,
     link_hover: Signal<bool>,
     reveal: Signal<bool>,
@@ -666,6 +667,10 @@ impl Ui {
         }
     }
 
+    fn exit_fullscreen(self) {
+        self.window.get().set_mode(self.windowed_mode.get());
+    }
+
     fn escape(self) {
         #[cfg(feature = "pro")]
         if self.cancel_ocr_region() {
@@ -697,7 +702,7 @@ impl Ui {
         } else if self.find.get() {
             self.close_find();
         } else if self.fullscreen.get() {
-            self.window.get().set_mode(WindowMode::Normal);
+            self.exit_fullscreen();
         } else {
             self.send("escape");
         }
@@ -1007,11 +1012,12 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         pending_files: stored(Vec::new()),
         picker: signal(false),
         window: stored(desktop::current_window()),
+        windowed_mode: stored(WindowMode::Normal),
         fullscreen: signal(false),
         link_hover: signal(false),
         reveal: signal(false),
     };
-    window::remember(ui.window.get());
+    window::remember(ui.window.get(), ui.windowed_mode);
     let startup = json!(ui.startup());
     desktop::on_app_quit(move || {
         #[cfg(feature = "pro")]

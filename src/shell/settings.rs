@@ -1111,6 +1111,12 @@ fn about(update: Updater) -> View {
         if arm { "Windows ARM64" } else { "Windows x64" },
         "NSH  ·  Direct2D",
     );
+    // Lite keeps the original application name outside the About page.
+    let name = if cfg!(feature = "pro") {
+        TITLE
+    } else {
+        "PDF Reader Lite"
+    };
     let version = env!("CARGO_PKG_VERSION");
     let body = view()
         .child(
@@ -1123,7 +1129,7 @@ fn about(update: Updater) -> View {
                         .gap(px(4.))
                         .flex_1()
                         .child(
-                            text(TITLE)
+                            text(name)
                                 .text_size(px(23.))
                                 .text_color(INK)
                                 .font_weight(FontWeight::SEMIBOLD),
@@ -1144,9 +1150,7 @@ fn about(update: Updater) -> View {
                     Icon::Copy,
                     || t!("settings.about.copy"),
                     move || {
-                        drop(set_clipboard_text(format!(
-                            "{TITLE} {version} ({platform})"
-                        )));
+                        drop(set_clipboard_text(format!("{name} {version} ({platform})")));
                     },
                 )),
         )

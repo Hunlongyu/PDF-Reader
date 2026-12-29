@@ -154,11 +154,16 @@ fn snapshot(state: WindowState, screen: &Display, previous: Option<Saved>) -> Op
     Some(saved)
 }
 
-pub(super) fn remember(window: desktop::WindowRef) {
+pub(super) fn remember(window: desktop::WindowRef, windowed_mode: Stored<WindowMode>) {
     let last = std::cell::Cell::new(Saved::read());
     let limited = std::cell::Cell::new(true);
     effect(move || {
         let Some(state) = window.state() else { return };
+        // F11 enters full screen natively, bypassing the toolbar. Follow the
+        // actual window from its first report, including a maximized launch.
+        if !state.minimized && state.mode != WindowMode::FullScreen {
+            windowed_mode.replace(state.mode);
+        }
         // Windows uses the thicker maximized frame to enforce minimum
         // tracking height during Restore. Apply the minimum only to the
         // normal frame so restoring a small window doesn't add a border.
