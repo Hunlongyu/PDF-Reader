@@ -1,6 +1,6 @@
 [package]
 name = "pdf-reader"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 publish = false
 
@@ -10,7 +10,7 @@ default = []
 pro = [
     "dep:chrono",
     "dep:ureq", "dep:native-tls",
-    "dep:qppocr", "dep:nsh-base",
+    "dep:qppocr",
     "windows/Win32_Security_Credentials", "dep:security-framework",
 ]
 # Isolated profiling executable only. Not enabled by the release build.
@@ -18,7 +18,7 @@ bench-stages = []
 
 [dependencies]
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["clock", "std", "serde"] }
-nsh-base = { version = "=0.9.0", default-features = false, optional = true }
+nsh-base = { version = "=0.11.1", default-features = false }
 qppocr = { version = "=0.5.0", default-features = false, features = ["std", "parallel"], optional = true }
 ureq = { version = "2.12.1", default-features = false, features = ["native-tls"], optional = true }
 native-tls = { version = "0.2", optional = true }
@@ -27,7 +27,7 @@ sha2 = "0.11"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Only OS fonts and native file paths are used. PDFium owns PDF fonts/images.
 # NSH need not install its WOFF decoder, image sniffers or JS FS/audio registry.
-nsh-core = { version = "=0.9.0", default-features = false, features = [
+nsh-core = { version = "=0.11.1", default-features = false, features = [
     "woff-gate", "imagesize-gate", "fs-gate", "audio-gate",
 ] }
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +37,7 @@ unicode-segmentation = "1.14"
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.9.0", default-features = false }
+nsh-platform-linux = { version = "=0.11.1", default-features = false }
 pangocairo = "0.22"
 # The PDF renderer has no GTK session. Only enable dictionary segmentation.
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
@@ -50,15 +50,17 @@ flate2 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.5.1", optional = true }
-nsh-platform-macos = { version = "=0.9.0", default-features = false }
+nsh-platform-apple = { version = "=0.11.1", default-features = false }
+nsh-platform-macos = { version = "=0.11.1", default-features = false }
 dispatch2 = "0.3"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGAffineTransform", "CGDataProvider"] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
-nsh-platform-windows = { version = "=0.9.0", default-features = false }
-nsh-updater = "=0.9.0"
+nsh-platform-windows = { version = "=0.11.1", default-features = false }
+nsh-updater = "=0.11.1"
+tar = "0.4"
 # Reuse NSH's ZIP reader to validate the incoming PDF Reader package layout.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 windows-numerics = "0.3"

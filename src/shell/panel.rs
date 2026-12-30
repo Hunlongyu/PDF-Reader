@@ -340,14 +340,12 @@ pub(super) fn tool(ui: Ui, tab: Tab) -> View {
     let active = move || ui.state.with(|s| s.panel_width > 0) && ui.panel.active() == Some(tab);
     toggle(
         tab.icon(),
-        move || {
-            t!(match tab {
-                Tab::Properties => "properties.hint",
-                Tab::Print => "print.hint",
-                #[cfg(feature = "pro")]
-                Tab::Bookmarks => "pro.bookmarks.hint",
-                _ => tab.name(),
-            })
+        move || match tab {
+            Tab::Properties => ui.key_hint("mod+d", t!("properties.hint")),
+            Tab::Print => ui.key_hint("mod+p", t!("print.hint")),
+            #[cfg(feature = "pro")]
+            Tab::Bookmarks => ui.key_hint("mod+shift+b", t!("pro.bookmarks.hint")),
+            _ => t!(tab.name()),
         },
         active,
         move || {

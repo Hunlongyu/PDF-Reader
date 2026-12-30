@@ -166,9 +166,9 @@ pub(super) fn menu(ui: Ui) -> Overlay {
                         let title = t!(title);
                         let hint = match action {
                             "searchSelection" => t!(ui.engine.get().name),
-                            "copy" => t!("selection.copy_key"),
-                            "smartCopy" => t!("selection.smart_copy_key"),
-                            "findSelection" => t!("selection.find_key"),
+                            "copy" => ui.key_label("mod+c"),
+                            "smartCopy" => ui.key_label("mod+shift+c"),
+                            "findSelection" => ui.key_label("mod+f"),
                             _ => String::new(),
                         };
                         let mut item = popup::menu_item(focused, i)

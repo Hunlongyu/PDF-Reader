@@ -13,6 +13,7 @@ mod properties;
 mod recent;
 mod session;
 mod settings;
+mod shortcuts;
 #[cfg(feature = "pro")]
 mod stats;
 mod storage_mode;
@@ -34,7 +35,6 @@ use icons::{Icon, icon, logo};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowMode},
     element::{desktop, input},
-    file_dialog::{FileFilter, OpenDialog},
     keymap::When,
     prelude::*,
     storage::Storage,
@@ -173,6 +173,7 @@ pub fn run() -> std::process::ExitCode {
 
 #[derive(Clone, Copy)]
 struct Ui {
+    shortcuts: Signal<shortcuts::Bindings>,
     viewport: ElementRef,
     state: Signal<State>,
     tabs: Tabs,
@@ -347,13 +348,13 @@ impl Ui {
         self.settings.set(false);
         self.tab_menu.set(false);
         spawn(async move {
-            let dialog = OpenDialog::files()
+            let result = FileDialog::new()
                 .title(t!("common.open_pdf"))
-                .multiple(true)
-                .filter(FileFilter::new(t!("common.pdf_files"), ["pdf"]));
-            let result = pick_paths(dialog).await;
+                .filter(FileFilter::new(t!("common.pdf_files"), ["pdf"]))
+                .open_files()
+                .await;
             self.picker.set(false);
-            if let Ok(Some(paths)) = result {
+            if let Ok(paths) = result {
                 for path in paths {
                     self.open(&path);
                 }
@@ -708,7 +709,18 @@ impl Ui {
         }
     }
 
-    fn keys(self) {
+    fn keys(self, bindings: shortcuts::Bindings) {
+        fn register(
+            bindings: &shortcuts::Bindings,
+            key: &str,
+            options: KeyOptions,
+            handler: impl Fn(&str) + 'static,
+        ) {
+            let key = bindings.get(key).map(String::as_str).unwrap_or(key);
+            if !key.is_empty() {
+                on_key_with(key, options, handler);
+            }
+        }
         let bind = |key: &str, f: Box<dyn Fn()>| {
             let close_tab = key == "mod+w";
             // Clicking a scrollbar match keeps the query focused. Reserve
@@ -717,7 +729,7 @@ impl Ui {
             if matches!(key, "alt+left" | "alt+right" | "mod+f") {
                 options.when = When::Always;
             }
-            on_key_with(key, options, move |_| {
+            register(&bindings, key, options, move |_| {
                 if !self.dialog_open() && self.password.with(Option::is_none) {
                     #[cfg(feature = "pro")]
                     self.stats.activity();
@@ -766,7 +778,8 @@ impl Ui {
             ("space", 0.9),
             ("shift+space", -0.9),
         ] {
-            on_key_with(
+            register(
+                &bindings,
                 key,
                 KeyOptions {
                     repeat: true,
@@ -812,7 +825,8 @@ impl Ui {
                 }),
             );
         }
-        on_key_with(
+        register(
+            &bindings,
             "mod+shift+a",
             KeyOptions {
                 when: When::Always,
@@ -824,7 +838,8 @@ impl Ui {
                 }
             },
         );
-        on_key_with(
+        register(
+            &bindings,
             "mod+,",
             KeyOptions {
                 when: When::Always,
@@ -836,7 +851,8 @@ impl Ui {
             ("mod+d", panel::Tab::Properties),
             ("mod+p", panel::Tab::Print),
         ] {
-            on_key_with(
+            register(
+                &bindings,
                 key,
                 KeyOptions {
                     when: When::Always,
@@ -857,7 +873,8 @@ impl Ui {
         );
         bind("mod+t", Box::new(move || self.show_home()));
         bind("mod+f", Box::new(move || self.start_find()));
-        on_key_with(
+        register(
+            &bindings,
             "mod+shift+f",
             KeyOptions {
                 when: When::Always,
@@ -879,7 +896,8 @@ impl Ui {
             ("mod+g", false),
             ("mod+shift+g", true),
         ] {
-            on_key_with(
+            register(
+                &bindings,
                 key,
                 KeyOptions {
                     when: When::Always,
@@ -897,7 +915,8 @@ impl Ui {
                 },
             );
         }
-        on_key_with(
+        register(
+            &bindings,
             "escape",
             KeyOptions {
                 when: When::Always,
@@ -964,6 +983,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
     let recent = RecentFiles::load();
     let reading = session::Reading::load(&recent);
     let ui = Ui {
+        shortcuts: signal(shortcuts::load()),
         viewport: element_ref(),
         state: signal(State::default()),
         tabs,
@@ -1030,7 +1050,8 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         ui.stats.stop();
         ui.flush_reading();
     });
-    ui.keys();
+    // NSH removes owner-scoped bindings before this effect reruns.
+    effect(move || ui.keys(ui.shortcuts.get()));
     storage_mode::warn_if_unwritable();
     ui.watch_properties();
     #[cfg(feature = "pro")]
@@ -1481,7 +1502,7 @@ fn toolbar_row() -> View {
 fn settings_button(ui: Ui) -> View {
     toggle(
         Icon::Settings,
-        || t!("toolbar.settings"),
+        move || ui.key_hint("mod+,", t!("toolbar.settings")),
         move || ui.settings.get(),
         move || ui.show_settings(),
     )
@@ -1506,18 +1527,21 @@ fn empty_toolbar(ui: Ui) -> View {
     toolbar_row()
         .justify_between()
         .child(
-            action(|| t!("common.open_pdf_hint"), move || ui.pick())
-                .w(px(108.0))
-                .h(px(FIELD_HEIGHT))
-                .rounded(px(FIELD_RADIUS))
-                .flex_row()
-                .gap(px(8.0))
-                .child(icon(Icon::Open, TOOL_ICON, SUBTLE))
-                .child(
-                    text(|| t!("common.open_pdf"))
-                        .text_size(px(CONTROL))
-                        .text_color(INK),
-                ),
+            action(
+                move || ui.key_hint("mod+o", t!("common.open_pdf_hint")),
+                move || ui.pick(),
+            )
+            .w(px(108.0))
+            .h(px(FIELD_HEIGHT))
+            .rounded(px(FIELD_RADIUS))
+            .flex_row()
+            .gap(px(8.0))
+            .child(icon(Icon::Open, TOOL_ICON, SUBTLE))
+            .child(
+                text(|| t!("common.open_pdf"))
+                    .text_size(px(CONTROL))
+                    .text_color(INK),
+            ),
         )
         .child(settings_button(ui))
 }
@@ -1637,12 +1661,15 @@ fn find_box(ui: Ui) -> View {
             })),
     );
     bar.child(
-        action(|| t!("find.list"), move || ui.toggle_results())
-            .size(size)
-            .bg(move || if results() { TINT } else { CLEAR })
-            .child(icon(Icon::Results, 18., move || {
-                if results() { ACCENT } else { SUBTLE }
-            })),
+        action(
+            move || ui.key_hint("mod+shift+f", t!("find.list")),
+            move || ui.toggle_results(),
+        )
+        .size(size)
+        .bg(move || if results() { TINT } else { CLEAR })
+        .child(icon(Icon::Results, 18., move || {
+            if results() { ACCENT } else { SUBTLE }
+        })),
     )
     .child(tool_rule().mx(px(4.)))
     .child(

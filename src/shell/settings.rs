@@ -140,7 +140,7 @@ impl Page {
             #[cfg(feature = "pro")]
             Self::Proxy => pro::proxy_settings(ui),
             Self::Privacy => privacy(ui),
-            Self::Shortcuts => shortcuts(),
+            Self::Shortcuts => shortcuts(ui),
             Self::About => about(ui.update),
         }
     }
@@ -253,11 +253,8 @@ pub(super) fn dialog(ui: Ui) -> Dialog {
     let page = signal(first);
     let close = move || ui.settings.set(false);
     let margin = || px(if narrow() { 16. } else { 24. });
-    let panel = popup::surface()
-        .flex_row()
-        .max_w(px(PANEL_WIDTH))
-        .child(rail(page, ui.update))
-        .child(
+    let detail =
+        move || {
             view()
                 .flex_1()
                 .min_w(px(0.))
@@ -272,8 +269,33 @@ pub(super) fn dialog(ui: Ui) -> Dialog {
                             .pb(|| px(if compact() { 8. } else { 16. }))
                             .child(content),
                     )
-                })),
-        );
+                }))
+        };
+    // SplitView collapses to one column below 600pt. Keep navigation
+    // reachable in compact windows without pushing a second navigation stack.
+    let compact_width =
+        computed(|| horizontal_size_class() == nsh_core::platform::SizeClass::Compact);
+    let panel = popup::surface()
+        .max_w(px(PANEL_WIDTH))
+        .child(dynamic(move || {
+            let body = view().flex_row().flex_1().min_h(px(0.));
+            if compact_width.get() {
+                body.child(rail(page, ui.update)).child(detail())
+            } else {
+                body.child(
+                    nsh_base::split_view()
+                        .flex_1()
+                        .sidebar_width(
+                            nsh_base::SplitColumnWidth::new()
+                                .min(px(138.))
+                                .ideal(px(164.))
+                                .max(px(196.)),
+                        )
+                        .sidebar(rail(page, ui.update).w_full().h_full())
+                        .detail(detail().h_full()),
+                )
+            }
+        }));
     popup::dialog("settings.title", PANEL_HEIGHT, close, panel)
 }
 
@@ -919,50 +941,72 @@ fn shortcut(title: &'static str, key: impl IntoReactive<SharedString>) -> View {
         .child(text(key).text_size(px(BODY)).text_color(MUTED))
 }
 
-fn shortcuts() -> View {
-    let command = |title, key: &str| {
-        shortcut(
-            title,
-            format!(
-                "{} + {key}",
-                if cfg!(target_os = "macos") {
-                    "Cmd"
-                } else {
-                    "Ctrl"
-                }
-            ),
+fn shortcuts(ui: Ui) -> View {
+    let error = signal("");
+    view()
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    text(move || {
+                        if error.get().is_empty() {
+                            t!("settings.keys.help")
+                        } else {
+                            t!(error.get())
+                        }
+                    })
+                    .flex_1()
+                    .text_size(px(CONTROL))
+                    .text_color(MUTED),
+                )
+                .child(popup::command("settings.keys.reset", ACCENT, move || {
+                    shortcuts::save(ui, error, Default::default())
+                })),
         )
-    };
-    view().children([
-        command("settings.shortcuts.open", "O"),
-        command("print.title", "P"),
-        command("properties.title", "D"),
-        command("settings.shortcuts.home", "T"),
-        command("settings.shortcuts.close", "W"),
-        command("settings.shortcuts.reopen", "Shift + T"),
-        command("settings.shortcuts.tabs", "Shift + A"),
-        command("selection.copy", "C"),
-        command("selection.smart_copy", "Shift + C"),
-        command("settings.shortcuts.find", "F"),
-        command("find.results", "Shift + F"),
-        command("settings.shortcuts.page", "L"),
-        command("settings.shortcuts.sidebar", "B"),
-        #[cfg(feature = "pro")]
-        command("pro.bookmarks.title", "Shift + B"),
-        shortcut("settings.shortcuts.back", || {
-            t!("settings.shortcuts.mouse_back")
-        }),
-        shortcut("settings.shortcuts.forward", || {
-            t!("settings.shortcuts.mouse_forward")
-        }),
-        shortcut("settings.shortcuts.zoom", || t!("settings.shortcuts.wheel")),
-        command("settings.shortcuts.reset", "0"),
-        command("settings.shortcuts.rotate_right", "R"),
-        command("settings.shortcuts.rotate_left", "Shift + R"),
-        shortcut("settings.shortcuts.pan", || t!("settings.shortcuts.drag")),
-        shortcut("settings.shortcuts.fullscreen", "F11"),
-        command("settings.shortcuts.settings", ","),
-    ])
+        .children(shortcuts::COMMANDS.iter().map(move |&(title, key)| {
+            row()
+                .h(px(43.))
+                .justify_between()
+                .border_b_1()
+                .border_color(RULE)
+                .child(text(move || t!(title)).text_size(px(BODY)).text_color(INK))
+                .child(
+                    nsh_base::shortcut_input()
+                        .value(move || {
+                            ui.shortcuts.with(|map| {
+                                SharedString::from(
+                                    map.get(key).cloned().unwrap_or_else(|| key.into()),
+                                )
+                            })
+                        })
+                        .placeholder(|| SharedString::from(t!("settings.keys.empty")))
+                        .accessibility_label(move || SharedString::from(t!(title)))
+                        .h(px(32.))
+                        .min_w(px(120.))
+                        .px(px(8.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(TINT)
+                        .text_color(INK)
+                        .text_size(px(CONTROL))
+                        .on_change(move |value: &SharedString| {
+                            let mut map = ui.shortcuts.get_untracked();
+                            map.insert(key.into(), value.to_string());
+                            shortcuts::save(ui, error, map)
+                        }),
+                )
+        }))
+        .children([
+            shortcut("settings.shortcuts.back", || {
+                t!("settings.shortcuts.mouse_back")
+            }),
+            shortcut("settings.shortcuts.forward", || {
+                t!("settings.shortcuts.mouse_forward")
+            }),
+            shortcut("settings.shortcuts.zoom", || t!("settings.shortcuts.wheel")),
+            shortcut("settings.shortcuts.pan", || t!("settings.shortcuts.drag")),
+            shortcut("settings.shortcuts.fullscreen", "F11"),
+        ])
 }
 
 fn update_button(title: &'static str, press: impl Fn() + 'static) -> View {

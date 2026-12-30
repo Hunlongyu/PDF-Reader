@@ -24,27 +24,37 @@ fn header(ui: Ui) -> View {
                     ),
                 )
                 .child(
-                    text(|| t!("home.drop_hint"))
-                        .text_size(px(CONTROL))
-                        .text_color(SUBTLE),
+                    text(move || {
+                        let key = ui.key_label("mod+o");
+                        if key.is_empty() {
+                            t!("home.drop_only")
+                        } else {
+                            t!("home.drop_hint", key = key)
+                        }
+                    })
+                    .text_size(px(CONTROL))
+                    .text_color(SUBTLE),
                 ),
         )
         .child(
-            action(|| t!("common.open_pdf_hint"), move || ui.pick())
-                .flex_row()
-                .w(px(132.))
-                .h(px(40.))
-                .gap(px(9.))
-                .bg(rgb(0x4056c5))
-                .hover(|s| s.bg(rgb(0x344ab5)))
-                .active(|s| s.bg(rgb(0x2d3e99)))
-                .child(icon(Icon::Open, 18., rgb(0xffffff)))
-                .child(
-                    text(|| t!("common.open_pdf"))
-                        .text_size(px(BODY))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xffffff)),
-                ),
+            action(
+                move || ui.key_hint("mod+o", t!("common.open_pdf_hint")),
+                move || ui.pick(),
+            )
+            .flex_row()
+            .w(px(132.))
+            .h(px(40.))
+            .gap(px(9.))
+            .bg(rgb(0x4056c5))
+            .hover(|s| s.bg(rgb(0x344ab5)))
+            .active(|s| s.bg(rgb(0x2d3e99)))
+            .child(icon(Icon::Open, 18., rgb(0xffffff)))
+            .child(
+                text(|| t!("common.open_pdf"))
+                    .text_size(px(BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xffffff)),
+            ),
         )
 }
 

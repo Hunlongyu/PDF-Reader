@@ -194,7 +194,7 @@ fn model_control(ui: Ui) -> View {
                                 min: Some(0.),
                                 max: Some(100.),
                                 now: Some(f32::from(percent())),
-                                text: None,
+                                ..Default::default()
                             })
                         })
                         .child(

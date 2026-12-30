@@ -21,6 +21,7 @@ $product = Get-ReaderProduct $Edition
 $appId = $product.Id
 $folder = $product.Folder
 $manifestName = $product.Manifest
+if ($Architecture -eq "arm64") { $manifestName = $manifestName.Replace(".json","-arm64.json") }
 $pro = $Edition -eq 'Pro'
 $arm = $Architecture -eq 'arm64'
 $platform = if ($arm) { 'windows-arm64' } else { 'windows-x86_64' }
@@ -28,7 +29,7 @@ $zipName = "$folder-$Version-$platform.zip"
 $setupBase = if ($arm) { "$folder-$Version-$platform-setup" } else { "$folder-$Version-setup" }
 $setupName = "$setupBase.exe"
 
-$assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version -Edition $Edition
+$assetUrl = Get-ReaderAssetUrl $GitHub $BaseUrl $Version -Edition $Edition -Architecture $Architecture
 
 if ($Installer) {
     $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
@@ -44,9 +45,6 @@ if ($Installer) {
 
 # A reused staging folder must not silently publish personal files or stale assets.
 $withUpdater = Test-Path -LiteralPath "$package\nsh\assets\nsh-updater.json" -PathType Leaf
-if ($arm -and ($withUpdater -or $GitHub -or $BaseUrl)) {
-    throw 'Windows ARM64 does not use the x64 update channel.'
-}
 if ($pro -and !$withUpdater -and ($GitHub -or $BaseUrl)) {
     throw 'Pro updates require a signed feed configuration.'
 }
@@ -73,7 +71,7 @@ foreach ($file in $metadata) {
     }
     if ($file -eq 'nsh/assets/nsh-updater.json') {
         if ($info.url) {
-            $url = Get-ReaderFeedUrl $info.url -Edition $Edition
+            $url = Get-ReaderFeedUrl $info.url -Edition $Edition -Architecture $Architecture
             if (!$info.publicKey -or $info.github -or
                 ($GitHub -and $url -cne "https://github.com/$GitHub/releases/latest/download/$manifestName")) {
                 throw "Mismatched signed feed for $Edition."
@@ -116,16 +114,17 @@ try {
         }
         Write-Output "Installer: $out\$setupName"
     }
-    if ($arm) {
+    if ($arm -and !$withUpdater) {
         # Both manual ARM64 builds may share this directory with signed x64 builds.
         Move-Item -LiteralPath $temp -Destination $zipPath -Force
         Write-Output "Portable: $zipPath"
         return
     }
+    $target = if ($arm) { "windows-aarch64" } else { $platform }
     $manifest = [ordered]@{
         id = $appId
         version = $Version
-        platforms = @{ $platform = [ordered]@{
+        platforms = @{ $target = [ordered]@{
             url = $assetUrl
             sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $temp).Hash.ToLowerInvariant()
             size = (Get-Item -LiteralPath $temp).Length

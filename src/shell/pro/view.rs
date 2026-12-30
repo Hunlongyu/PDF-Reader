@@ -413,6 +413,7 @@ fn conversation(ui: Ui, shown: Memo<bool>, editing: Signal<bool>) -> View {
                                             .text_color(SUBTLE),
                                     );
                                 }
+                                let finding = signal(false);
                                 let answer = view()
                                     .gap(px(7.))
                                     .child(question.child(
@@ -429,9 +430,17 @@ fn conversation(ui: Ui, shown: Memo<bool>, editing: Signal<bool>) -> View {
                                                     .text_size(px(CONTROL))
                                                     .text_color(SUBTLE),
                                             )
+                                            .child(
+                                                tool_button(
+                                                    Icon::Search,
+                                                    || t!("pro.chat.find"),
+                                                    move || finding.update(|v| *v = !*v),
+                                                )
+                                                .size(px(25.)),
+                                            )
                                             .child(copy(turn.answer.clone())),
                                     )
-                                    .child(markdown::answer(turn.answer, false));
+                                    .child(markdown::answer(turn.answer, Some(finding)));
                                 if turn.sources.is_empty() {
                                     answer
                                 } else {
@@ -470,7 +479,7 @@ fn conversation(ui: Ui, shown: Memo<bool>, editing: Signal<bool>) -> View {
                                     .child(copy(partial.clone())),
                             );
                         }
-                        response.child(markdown::answer(partial, true))
+                        response.child(markdown::answer(partial, None))
                     }))
                     .child(feedback(ui, Tab::Chat, job)),
             ),

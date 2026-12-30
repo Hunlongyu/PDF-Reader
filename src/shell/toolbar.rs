@@ -295,10 +295,14 @@ impl Layout {
 fn control(ui: Ui, tool: Tool) -> View {
     let empty = move || ui.state.with(|s| s.count == 0);
     match tool {
-        Tool::Open => tool_button(Icon::Open, || t!("common.open_pdf_hint"), move || ui.pick()),
+        Tool::Open => tool_button(
+            Icon::Open,
+            move || ui.key_hint("mod+o", t!("common.open_pdf_hint")),
+            move || ui.pick(),
+        ),
         Tool::Sidebar => toggle(
             Icon::Sidebar,
-            || t!("toolbar.sidebar"),
+            move || ui.key_hint("mod+b", t!("toolbar.sidebar")),
             move || ui.state.with(|s| s.sidebar),
             move || ui.send("sidebar"),
         )
@@ -342,24 +346,27 @@ fn control(ui: Ui, tool: Tool) -> View {
             .flex_none()
             .child(zoom_step(ui, Icon::Minus, "toolbar.zoom_out", "zoomOut"))
             .child(
-                action(|| t!("toolbar.zoom_reset"), move || ui.send("zoomReset"))
-                    .w(px(ZOOM_LABEL_WIDTH))
-                    .h(px(FIELD_HEIGHT))
-                    .rounded(px(FIELD_RADIUS))
-                    .disabled(empty)
-                    .child(
-                        text(move || {
-                            ui.state.with(|s| {
-                                if s.count == 0 {
-                                    "—".into()
-                                } else {
-                                    format!("{}%", s.zoom)
-                                }
-                            })
+                action(
+                    move || ui.key_hint("mod+0", t!("toolbar.zoom_reset")),
+                    move || ui.send("zoomReset"),
+                )
+                .w(px(ZOOM_LABEL_WIDTH))
+                .h(px(FIELD_HEIGHT))
+                .rounded(px(FIELD_RADIUS))
+                .disabled(empty)
+                .child(
+                    text(move || {
+                        ui.state.with(|s| {
+                            if s.count == 0 {
+                                "—".into()
+                            } else {
+                                format!("{}%", s.zoom)
+                            }
                         })
-                        .text_size(px(CONTROL))
-                        .text_color(INK),
-                    ),
+                    })
+                    .text_size(px(CONTROL))
+                    .text_color(INK),
+                ),
             )
             .child(zoom_step(ui, Icon::Plus, "toolbar.zoom_in", "zoomIn")),
         Tool::Fullscreen => row().flex_none().child(
@@ -380,13 +387,13 @@ fn control(ui: Ui, tool: Tool) -> View {
         ),
         Tool::RotateRight => tool_button(
             Icon::RotateRight,
-            || t!("toolbar.rotate_right"),
+            move || ui.key_hint("mod+r", t!("toolbar.rotate_right")),
             move || ui.send("rotateRight"),
         )
         .disabled(empty),
         Tool::RotateLeft => tool_button(
             Icon::RotateLeft,
-            || t!("toolbar.rotate_left"),
+            move || ui.key_hint("mod+shift+r", t!("toolbar.rotate_left")),
             move || ui.send("rotateLeft"),
         )
         .disabled(empty),
@@ -402,7 +409,7 @@ fn control(ui: Ui, tool: Tool) -> View {
         Tool::Ocr => panel::tool(ui, panel::Tab::Ocr),
         Tool::Find => toggle(
             Icon::Search,
-            || t!("toolbar.find"),
+            move || ui.key_hint("mod+f", t!("toolbar.find")),
             move || ui.find.get(),
             move || {
                 if ui.find.get() {
@@ -476,7 +483,7 @@ pub(super) fn bar(ui: Ui) -> View {
                 .text_right()
                 .value(ui.page)
                 .label(|| t!("toolbar.page"))
-                .tooltip(hint(|| t!("toolbar.go_to")))
+                .tooltip(hint(move || ui.key_hint("mod+l", t!("toolbar.go_to"))))
                 .disabled(empty)
                 .on_change(move |s: &str| ui.page.set(s.to_owned()))
                 .on_blur(move || {
@@ -503,20 +510,23 @@ pub(super) fn bar(ui: Ui) -> View {
                 .child(total())
         })
         .otherwise(move || {
-            action(|| t!("toolbar.go_to"), move || ui.edit_page())
-                .flex_row()
-                .w(page_width)
-                .h(px(FIELD_HEIGHT))
-                .rounded(px(FIELD_RADIUS))
-                .disabled(empty)
-                .child(
-                    text(move || ui.page.get())
-                        .w(column)
-                        .text_right()
-                        .text_size(px(CONTROL))
-                        .text_color(INK),
-                )
-                .child(total())
+            action(
+                move || ui.key_hint("mod+l", t!("toolbar.go_to")),
+                move || ui.edit_page(),
+            )
+            .flex_row()
+            .w(page_width)
+            .h(px(FIELD_HEIGHT))
+            .rounded(px(FIELD_RADIUS))
+            .disabled(empty)
+            .child(
+                text(move || ui.page.get())
+                    .w(column)
+                    .text_right()
+                    .text_size(px(CONTROL))
+                    .text_color(INK),
+            )
+            .child(total())
         }),
     );
     toolbar_row()

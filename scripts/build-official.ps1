@@ -13,17 +13,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $release = @{ Architecture = $Architecture; Python = $Python; Edition = $Edition }
-if ($Architecture -eq 'arm64') {
-    if ($Phase -ne 'All' -or $PSBoundParameters.ContainsKey('SigningKeyFile')) {
-        throw 'Windows ARM64 is distributed as a manual download.'
-    }
-    $release.DownloadPage = 'https://github.com/Hunlongyu/PDF-Reader/releases/latest'
-} else {
-    $release.GitHub = 'Hunlongyu/PDF-Reader'
-    $release.PublicKey = (Get-Content -LiteralPath "$PSScriptRoot\..\assets\windows-update.pub" -Raw).Trim()
-    $release.SigningKeyFile = if ($Phase -eq 'All') { $SigningKeyFile } else { $null }
-    $release.SigningPhase = $Phase
-}
+$release.GitHub = 'Hunlongyu/PDF-Reader'
+$release.PublicKey = (Get-Content -LiteralPath "$PSScriptRoot\..\assets\windows-update.pub" -Raw).Trim()
+$release.SigningKeyFile = if ($Phase -eq 'All') { $SigningKeyFile } else { $null }
+$release.SigningPhase = $Phase
 # Strip private workspace / Cargo registry paths from Rust panic locations.
 $original = $env:CARGO_ENCODED_RUSTFLAGS
 $root = Split-Path $PSScriptRoot

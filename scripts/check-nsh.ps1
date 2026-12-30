@@ -31,12 +31,13 @@ foreach ($dependency in 'ureq', 'native-tls') {
 }
 
 # An empty list means no optional features. animation-gif is required by
-# nsh-platform-windows 0.9.0. These four gates bypass the built-in providers.
+# nsh-platform-windows. These four gates bypass the built-in providers.
 $expected = @{
     'nsh-platform-windows' = ''
     'nsh-engine' = ''
     'nsh-base' = ''
     'nsh-macros' = ''
+    'nsh-package' = ''
     'nsh-updater' = ''
     'nsh-core' = 'animation-gif,audio-gate,fs-gate,imagesize-gate,woff-gate'
 }

@@ -45,10 +45,41 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
     // adjacent URL, number or punctuation mark cannot enter the selection.
     let left = text[..byte].trim_end_matches(is_han).len();
     let right = text.len() - text[byte..].trim_start_matches(is_han).len();
-    let offset = text[left..byte].encode_utf16().count();
+    let run = &text[left..right];
+    let at = byte - left;
+    let offset = run[..at].encode_utf16().count();
     let base = hit.start - offset;
-    let (start, end) = segment(&text[left..right], offset)?;
+    // PDF workers do not initialize the UI backend. Install its dictionary
+    // explicitly there; NSH keeps the first provider installed per process.
+    #[cfg(target_os = "macos")]
+    nsh_platform_apple::words::install();
+    #[cfg(not(target_os = "macos"))]
+    nsh_core::words::install(dictionary);
+    if let Some(span) = nsh_core::words::spaceless_word_at(run, at) {
+        let start = base + run[..span.start].encode_utf16().count();
+        let end = start + run[span].encode_utf16().count();
+        if start <= hit.start && end >= hit.end {
+            return Some(start..end);
+        }
+    }
+    let (start, end) = segment(run, offset)?;
     (start <= offset && base + end >= hit.end).then_some(base + start..base + end)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dictionary(run: &str, at: usize) -> Option<Range<usize>> {
+    let (start, end) = segment(run, run[..at].encode_utf16().count())?;
+    let byte = |unit| {
+        let mut n = 0;
+        for (i, c) in run.char_indices() {
+            if n == unit {
+                return Some(i);
+            }
+            n += c.len_utf16();
+        }
+        (n == unit).then_some(run.len())
+    };
+    Some(byte(start)?..byte(end)?)
 }
 
 #[cfg(target_os = "linux")]

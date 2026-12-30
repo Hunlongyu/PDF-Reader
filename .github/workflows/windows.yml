@@ -62,7 +62,9 @@ jobs:
             "installer=$base-setup.exe" >> $env:GITHUB_OUTPUT
           }
           "profile=$($product.Profile)" >> $env:GITHUB_OUTPUT
-          "manifest=$($product.Manifest)" >> $env:GITHUB_OUTPUT
+          $manifest = $product.Manifest
+          if ($env:ARCH -eq "arm64") { $manifest = $manifest.Replace(".json","-arm64.json") }
+          "manifest=$manifest" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           "RELEASE_DIR=dist/$version" >> $env:GITHUB_ENV
       - name: Prepare Windows toolchain and PDF test fixtures
@@ -92,12 +94,31 @@ jobs:
           & $env:TEST_PYTHON -m pip install --no-deps --platform win_arm64 --target $dir $wheel
           if ($LASTEXITCODE) { throw 'Failed to install the ARM64 PDFium wheel' }
           ./scripts/prepare-pdfium.ps1 -Architecture arm64 -Python $env:TEST_PYTHON -WheelDir $dir
-          ./scripts/build-official.ps1 -Edition $env:EDITION -Architecture arm64 -Python $env:TEST_PYTHON
-      - name: Build and test Windows x64 packages without the signing key
-        if: matrix.arch == 'x64'
-        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Phase Prepare -Python $env:TEST_PYTHON
+      - name: Prepare Windows packages without the signing key
+        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Architecture $env:ARCH -Phase Prepare -Python $env:TEST_PYTHON
+      - name: Prepare optional patch from the previous signed release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ steps.meta.outputs.manifest }}
+        run: |
+          . ./scripts/release-common.ps1
+          $folder = (Get-ReaderProduct $env:EDITION).Folder
+          $cpu = if ($env:ARCH -eq 'arm64') { 'arm64' } else { 'x86_64' }
+          $previous = "$env:RELEASE_DIR/previous"
+          $tag = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -or $tag -notmatch '^v[0-9]+[.][0-9]+[.][0-9]+$') {
+            Write-Warning 'No previous release. Publishing complete ZIP only.'
+            exit 0
+          }
+          $old = $tag.Substring(1)
+          gh release download $tag -D $previous -p $env:MANIFEST -p "$env:MANIFEST.sig" -p "$folder-$old-windows-$cpu.zip"
+          if (!$LASTEXITCODE) {
+            & "./target/${{ steps.meta.outputs.profile }}/examples/sign-update.exe" $env:RELEASE_DIR --prepare-delta
+          }
+          if ($LASTEXITCODE) { Write-Warning 'Previous package unavailable or incompatible. Publishing complete ZIP only.' }
+          exit 0
       - name: Sign and verify the NSH manifest
-        if: matrix.arch == 'x64'
         shell: pwsh
         env:
           NSH_SIGNING_KEY: ${{ secrets.NSH_SIGNING_KEY }}
@@ -106,8 +127,7 @@ jobs:
           & "./target/${{ steps.meta.outputs.profile }}/examples/sign-update.exe" $env:RELEASE_DIR --from-env
           if ($LASTEXITCODE) { throw "Failed to sign the $env:EDITION update" }
       - name: Test the signed package with the Windows updater
-        if: matrix.arch == 'x64'
-        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Phase Verify -Python $env:TEST_PYTHON -Offline
+        run: ./scripts/build-official.ps1 -Edition $env:EDITION -Architecture $env:ARCH -Phase Verify -Python $env:TEST_PYTHON -Offline
       - name: Verify portable and installed copies on the native runner
         shell: pwsh
         run: |
@@ -125,30 +145,19 @@ jobs:
             Assert-ReaderProduct $exe $product '${{ steps.meta.outputs.version }}'
             Assert-ReaderMachine "$app\pdfium.dll" $env:ARCH
             $feed = "$app\nsh\assets\nsh-updater.json"
-            if ($env:ARCH -eq 'x64') {
-              $source = "$env:RELEASE_DIR/$($product.Folder)/nsh/assets/nsh-updater.json"
-              if ((Get-FileHash $feed).Hash -ne (Get-FileHash $source).Hash) { throw 'Mismatched updater configuration' }
-            } elseif (Test-Path $feed) { throw 'Unexpected ARM64 updater configuration' }
+            $staged = if ($env:ARCH -eq 'arm64') { "$($product.Folder)-arm64" } else { $product.Folder }
+            $source = "$env:RELEASE_DIR/$staged/nsh/assets/nsh-updater.json"
+            if ((Get-FileHash $feed).Hash -ne (Get-FileHash $source).Hash) { throw 'Mismatched updater configuration' }
             & $env:TEST_PYTHON scripts/smoke-reader.py $exe
             if ($LASTEXITCODE) { throw "Failed to render a PDF with $app" }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.arch == 'arm64'
         with:
-          name: windows-${{ matrix.edition }}-arm64
+          name: windows-${{ matrix.edition }}-${{ matrix.arch }}
           path: |
             ${{ steps.meta.outputs.zip }}
             ${{ steps.meta.outputs.installer }}
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.arch == 'x64'
-        with:
-          name: windows-${{ matrix.edition }}-x86_64
-          path: |
-            ${{ steps.meta.outputs.zip }}
-            ${{ steps.meta.outputs.installer }}
+            dist/${{ steps.meta.outputs.version }}/*.zst
             dist/${{ steps.meta.outputs.version }}/${{ steps.meta.outputs.manifest }}
             dist/${{ steps.meta.outputs.version }}/${{ steps.meta.outputs.manifest }}.sig
           if-no-files-found: error
@@ -183,7 +192,9 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          files=(dist/latest.json dist/latest.json.sig dist/latest-pro.json dist/latest-pro.json.sig)
+          files=(dist/latest.json dist/latest.json.sig dist/latest-pro.json dist/latest-pro.json.sig dist/latest-arm64.json dist/latest-arm64.json.sig dist/latest-pro-arm64.json dist/latest-pro-arm64.json.sig)
+          shopt -s nullglob
+          files+=(dist/*.zst)
           for product in PDF-Reader PDF-Reader-Pro; do
             base="dist/$product-${tag#v}"
             files+=("$base-setup.exe" "$base-windows-x86_64.zip" "$base-windows-arm64-setup.exe" "$base-windows-arm64.zip")

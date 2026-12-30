@@ -4,23 +4,116 @@ use nsh_base::text_view::{
     Block, Document, Inline, MarkdownOptions, Parser, PartStyle, TextViewLinks, TextViewStyles,
     text_view,
 };
+use nsh_base::{TextView, TextViewApi, TextViewRange};
 use nsh_core::element::StyleRefinement;
 
 const MAX_BYTES: usize = 24 * 1024;
 const MAX_NODES: usize = 384;
 
-pub(super) fn answer(source: String, streaming: bool) -> View {
+// NSH indexes the rendered text in UTF-16, including list separators.
+fn matches(plain: &str, query: &str) -> Vec<TextViewRange> {
+    if query.is_empty() {
+        return vec![];
+    }
+    let mut last = 0;
+    let mut offset = 0;
+    plain
+        .match_indices(query)
+        .map(|(i, word)| {
+            let start = offset + plain[last..i].encode_utf16().count() as u32;
+            offset = start + word.encode_utf16().count() as u32;
+            last = i + word.len();
+            TextViewRange::new(start, offset)
+        })
+        .collect()
+}
+
+pub(super) fn answer(source: String, finding: Option<Signal<bool>>) -> View {
     let body = view().min_w(px(0.)).selectable(true);
-    let Some(document) = parse(&source, streaming) else {
-        return body.child(
-            text(source)
-                .text_size(px(HEADING))
-                .line_height(px(21.))
-                .text_color(INK),
-        );
+    let document = parse(&source, finding.is_none())
+        .unwrap_or_else(|| Document::new(vec![Block::paragraph(vec![Inline::text(source)])]));
+    let plain = if finding.is_some() {
+        document.plain_text()
+    } else {
+        String::new()
+    };
+    let query = signal(String::new());
+    let cursor = signal(0usize);
+    let active = move || finding.is_some_and(|s| s.get());
+    let ranges = computed(move || {
+        if active() {
+            query.with(|q| matches(&plain, q))
+        } else {
+            vec![]
+        }
+    });
+    let count = move || ranges.with(Vec::len);
+    let current = move || (cursor.get() < count()).then(|| cursor.get() as u32);
+    let step = move |prev: bool| {
+        let n = count();
+        if n > 0 {
+            cursor.update(|i| *i = (*i + if prev { n - 1 } else { 1 }) % n);
+        }
+    };
+    let reference = component_ref::<TextView>();
+    let body = if let Some(open) = finding {
+        let target = reference.clone();
+        effect(move || {
+            if let Some(r) = ranges.with(|rs| rs.get(cursor.get()).copied())
+                && let Some(api) = target.api::<TextViewApi>()
+            {
+                api.reveal_range(r)
+            }
+        });
+        body.child(when(active, move || {
+            row()
+                .gap(px(3.))
+                .child(
+                    input()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(30.))
+                        .px(px(6.))
+                        .bg(TINT)
+                        .text_color(INK)
+                        .text_size(px(CONTROL))
+                        .placeholder(|| t!("pro.chat.find"))
+                        .label(|| t!("pro.chat.find"))
+                        .auto_focus(true)
+                        .value(query)
+                        .on_change(move |s: &str| {
+                            cursor.set(0);
+                            query.set(s.to_owned());
+                        })
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit(move |_: &str| step(false)),
+                )
+                .child(
+                    text(move || format!("{}/{}", current().map_or(0, |i| i + 1), count()))
+                        .text_size(px(CONTROL))
+                        .text_color(SUBTLE),
+                )
+                .child(
+                    tool_button(Icon::Up, || t!("pro.chat.previous"), move || step(true))
+                        .size(px(24.)),
+                )
+                .child(
+                    tool_button(Icon::Down, || t!("pro.chat.next"), move || step(false))
+                        .size(px(24.)),
+                )
+                .child(
+                    tool_button(Icon::Close, || t!("find.close"), move || open.set(false))
+                        .size(px(24.)),
+                )
+        }))
+    } else {
+        body
     };
     body.child(
         text_view()
+            .component_ref(&reference)
+            .search_matches(ranges)
+            .current_search_match(current)
             .document(document)
             .styles(styles())
             .selectable(true)
@@ -148,6 +241,16 @@ fn spans(nodes: &[Inline], budget: &mut usize) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_uses_rendered_utf16_offsets() {
+        let doc = parse("📖**中文** / 中文", false).unwrap();
+        assert_eq!(
+            matches(&doc.plain_text(), "中文"),
+            [TextViewRange::new(2, 4), TextViewRange::new(7, 9)]
+        );
+        assert!(matches("abc", "").is_empty());
+    }
 
     #[test]
     fn native_blocks_keep_structure_and_wrap_fenced_code() {

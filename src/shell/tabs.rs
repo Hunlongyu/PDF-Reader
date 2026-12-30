@@ -279,19 +279,22 @@ fn tab(
 }
 
 pub(super) fn strip(ui: Ui) -> View {
-    let trigger = action(|| t!("tabs.menu_hint"), move || ui.toggle_tabs())
-        .element_ref(&ui.tab_menu_trigger)
-        .window_drag(false)
-        .size(px(HOVER_HEIGHT))
-        .mr(px(INSET_X))
-        .bg(move || if ui.tab_menu.get() { BAR } else { CLEAR })
-        .hover(|s| s.bg(STRIP_HOVER))
-        .accessibility_state(move || AccessibilityState {
-            has_popup: true,
-            expanded: Some(ui.tab_menu.get()),
-            ..Default::default()
-        })
-        .child(icon(Icon::Down, 16., INK));
+    let trigger = action(
+        move || ui.key_hint("mod+shift+a", t!("tabs.menu_hint")),
+        move || ui.toggle_tabs(),
+    )
+    .element_ref(&ui.tab_menu_trigger)
+    .window_drag(false)
+    .size(px(HOVER_HEIGHT))
+    .mr(px(INSET_X))
+    .bg(move || if ui.tab_menu.get() { BAR } else { CLEAR })
+    .hover(|s| s.bg(STRIP_HOVER))
+    .accessibility_state(move || AccessibilityState {
+        has_popup: true,
+        expanded: Some(ui.tab_menu.get()),
+        ..Default::default()
+    })
+    .child(icon(Icon::Down, 16., INK));
     row()
         .h(px(STRIP_HEIGHT))
         .flex_none()
@@ -388,12 +391,15 @@ pub(super) fn strip(ui: Ui) -> View {
             group
         }))
         .child(
-            action(|| t!("tabs.home_hint"), move || ui.show_home())
-                .window_drag(false)
-                .ml(px(INSET_X))
-                .size(px(HOVER_HEIGHT))
-                .hover(|s| s.bg(STRIP_HOVER))
-                .child(icon(Icon::Plus, 18., INK)),
+            action(
+                move || ui.key_hint("mod+t", t!("tabs.home_hint")),
+                move || ui.show_home(),
+            )
+            .window_drag(false)
+            .ml(px(INSET_X))
+            .size(px(HOVER_HEIGHT))
+            .hover(|s| s.bg(STRIP_HOVER))
+            .child(icon(Icon::Plus, 18., INK)),
         )
 }
 

@@ -4,19 +4,33 @@ use serde_json::json;
 use std::io::Cursor;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[cfg(not(feature = "pro"))]
+#[cfg(all(not(feature = "pro"), not(target_arch = "aarch64")))]
 const OLD: &str = concat!(
     r#"{"id":"org.hunlongyu.leafreader","version":""#,
     env!("CARGO_PKG_VERSION"),
     r#"","name":"PDF Reader","github":"test/reader"}"#
 );
-#[cfg(feature = "pro")]
+#[cfg(all(feature = "pro", not(target_arch = "aarch64")))]
 const OLD: &str = concat!(
     r#"{"id":"org.hunlongyu.leafreader.pro","version":""#,
     env!("CARGO_PKG_VERSION"),
     r#"","name":"PDF Reader Pro","url":"https://updates.invalid/latest-pro.json","#,
     r#""publicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}"#
 );
+#[cfg(target_arch = "aarch64")]
+const OLD: &str = if cfg!(feature = "pro") {
+    concat!(
+        r#"{"id":"org.hunlongyu.leafreader.pro","version":""#,
+        env!("CARGO_PKG_VERSION"),
+        r#"","name":"PDF Reader Pro","url":"https://updates.invalid/latest-pro-arm64.json","publicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}"#
+    )
+} else {
+    concat!(
+        r#"{"id":"org.hunlongyu.leafreader","version":""#,
+        env!("CARGO_PKG_VERSION"),
+        r#"","name":"PDF Reader","url":"https://updates.invalid/latest-arm64.json","publicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}"#
+    )
+};
 const NEW: &str = "9.0.1";
 const LICENSE: &str = "licenses/BUILD_LICENSES/pdfium.txt";
 
@@ -438,7 +452,11 @@ fn signed_distribution_is_installable() {
     let raw = crate::update::CONFIG.expect("a signed release requires a feed");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("便携版 PDF Reader");
-    let source = dir.join(ARCHIVE_ROOT);
+    let source = dir.join(if cfg!(target_arch = "aarch64") {
+        format!("{ARCHIVE_ROOT}-arm64")
+    } else {
+        ARCHIVE_ROOT.to_string()
+    });
     let metadata = Package::parse(&fs::read(source.join(APP)).unwrap(), VERSION).unwrap();
     for name in &metadata.files {
         let path = root.join(name);
@@ -465,7 +483,12 @@ fn signed_distribution_is_installable() {
         .unwrap()
         .unwrap();
     assert_eq!(offer.version, VERSION);
-    let filename = format!("{ARCHIVE_ROOT}-{VERSION}-windows-x86_64.zip");
+    let cpu = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let filename = format!("{ARCHIVE_ROOT}-{VERSION}-windows-{cpu}.zip");
     assert_eq!(offer.url.rsplit('/').next(), Some(filename.as_str()));
     let archive = fs::read(dir.join(filename)).unwrap();
     let pending = install
@@ -490,4 +513,97 @@ fn signed_distribution_is_installable() {
         );
     }
     println!("Verified and installed the signed portable distribution for {VERSION}");
+}
+
+#[test]
+fn patch_or_full_zip_preserves_user_files_and_honors_cancel() {
+    use nsh_updater::{Delta, delta, sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Reader");
+    fs::create_dir_all(root.join("nsh/assets")).unwrap();
+    fs::create_dir_all(root.join("licenses/BUILD_LICENSES")).unwrap();
+    for (name, content) in [
+        (APP, metadata(VERSION)),
+        (FEED, OLD.into()),
+        (EXE, "old exe".into()),
+        (DLL, "old dll".into()),
+        (LICENSE, "license".into()),
+    ] {
+        fs::write(root.join(name), content).unwrap();
+    }
+    let mut base = vec![];
+    let mut d = Delta::default();
+    d.base = delta::base(&root, &mut base).unwrap();
+    d.from = VERSION.into();
+    d.url = "https://updates.invalid/patch".into();
+    let (mut asset, archive) = mock_update();
+    asset.url = "https://updates.invalid/full".into();
+    zip::ZipArchive::new(Cursor::new(&archive))
+        .unwrap()
+        .extract(tmp.path())
+        .unwrap();
+    let mut tree = vec![];
+    d.result = delta::tree(&tmp.path().join(ARCHIVE_ROOT), &mut tree).unwrap();
+    let mut bytes = vec![];
+    delta::make(&base, &tree, &mut bytes).unwrap();
+    d.size = bytes.len() as u64;
+    d.sha256 = sha256(&bytes);
+    assert!(d.size < asset.size.unwrap());
+    fs::write(root.join("manual.pdf"), "keep").unwrap();
+    fs::create_dir_all(root.join(LOCAL_DATA)).unwrap();
+    fs::write(root.join(LOCAL_DATA).join("storage.json"), "prefs").unwrap();
+    for case in [
+        "cancel",
+        "mismatch",
+        "corrupt",
+        "bad-result",
+        "network",
+        "ok",
+    ] {
+        let job = Transfer::default();
+        let mut patch = d.clone();
+        if case == "mismatch" {
+            patch.base.clear()
+        }
+        if case == "bad-result" {
+            patch.result.clear()
+        }
+        asset.delta = Some(patch);
+        let mut urls = vec![];
+        let pending = Installation::at(&root.join(EXE), OLD)
+            .unwrap()
+            .download_with(&asset, &job, |url, _, sink| {
+                urls.push(url.to_owned());
+                if url == asset.url {
+                    return sink(&archive);
+                }
+                match case {
+                    "cancel" => job.cancel(),
+                    "network" => return Err(()),
+                    "corrupt" => return sink(b"wrong"),
+                    _ => {}
+                }
+                sink(&bytes)
+            });
+        if case == "cancel" {
+            assert!(matches!(pending, Err(Status::Idle)));
+            assert_eq!(urls, [d.url.clone()]);
+            continue;
+        }
+        let pending = pending.unwrap();
+        if case == "ok" {
+            assert_eq!(urls, [d.url.clone()]);
+            pending.finish().unwrap();
+        } else if case == "mismatch" {
+            assert_eq!(urls, [asset.url.clone()]);
+        } else {
+            assert_eq!(urls, [d.url.clone(), asset.url.clone()]);
+        }
+    }
+    assert_eq!(fs::read(root.join(EXE)).unwrap(), b"new exe");
+    assert_eq!(fs::read(root.join("manual.pdf")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(root.join(LOCAL_DATA).join("storage.json")).unwrap(),
+        b"prefs"
+    );
 }

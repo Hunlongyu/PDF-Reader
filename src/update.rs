@@ -21,7 +21,13 @@ use std::{
 // a command-line URL or a replacement JSON file next to a portable copy.
 const CONFIG: Option<&str> = option_env!("LEAF_UPDATE_CONFIG");
 const PAGE: Option<&str> = option_env!("LEAF_DOWNLOAD_PAGE");
-const MANIFEST_NAME: &str = if cfg!(feature = "pro") {
+const MANIFEST_NAME: &str = if cfg!(target_arch = "aarch64") {
+    if cfg!(feature = "pro") {
+        "latest-pro-arm64.json"
+    } else {
+        "latest-arm64.json"
+    }
+} else if cfg!(feature = "pro") {
     "latest-pro.json"
 } else {
     "latest.json"
@@ -30,7 +36,8 @@ const MANIFEST_NAME: &str = if cfg!(feature = "pro") {
 // must never schedule an update or replace the executable being debugged.
 const DEBUG_CHECK: bool =
     cfg!(all(debug_assertions, target_arch = "x86_64")) && CONFIG.is_none() && PAGE.is_none();
-const CAN_CHECK: bool = cfg!(target_arch = "x86_64") && (CONFIG.is_some() || DEBUG_CHECK);
+const CAN_CHECK: bool =
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && (CONFIG.is_some() || DEBUG_CHECK);
 const CAN_INSTALL: bool = CAN_CHECK && !cfg!(debug_assertions) && CONFIG.is_some();
 const RELEASES: &str = "https://github.com/Hunlongyu/PDF-Reader/releases/latest";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -83,6 +90,7 @@ impl Status {
 struct Transfer {
     cancelled: AtomicBool,
     bytes: AtomicU64,
+    patch_size: AtomicU64,
     #[cfg(feature = "pro")]
     proxy: crate::proxy::Proxy,
 }
@@ -114,6 +122,8 @@ impl Transfer {
     }
 
     fn progress(&self, size: Option<u64>) -> String {
+        let patch = self.patch_size.load(Ordering::Relaxed);
+        let size = if patch > 0 { Some(patch) } else { size };
         let received = self.bytes.load(Ordering::Relaxed);
         match size {
             Some(size) if size > 0 => format!("{}%", received.saturating_mul(100) / size),
@@ -164,11 +174,11 @@ fn matches_channel(config: &Config) -> bool {
         && url
             .rsplit_once('/')
             .is_some_and(|(_, name)| name == MANIFEST_NAME)
-        && (!cfg!(feature = "pro") || config.public_key.is_some())
+        && (!cfg!(any(feature = "pro", target_arch = "aarch64")) || config.public_key.is_some())
 }
 
 fn signature_url(config: &Config) -> Option<String> {
-    // NSH 0.9 resolves signatures to latest.json.sig even for a custom URL.
+    // The detached signature follows the edition and architecture of the feed.
     config.public_key.as_ref()?;
     Some(format!("{}.sig", config.manifest_url()))
 }
@@ -200,7 +210,7 @@ fn offer(
     if !matches_channel(config) {
         return Err(Status::Invalid);
     }
-    let update = config
+    let mut update = config
         .check(manifest, signature, &nsh_updater::platform())
         .map_err(|_| Status::Invalid)?;
     // The reader keeps its original app ID even when the display name changes.
@@ -208,7 +218,10 @@ fn offer(
     if info.id != APP_ID || !info.platforms.contains_key(&nsh_updater::platform()) {
         return Err(Status::Invalid);
     }
-    if let Some(asset) = &update {
+    if let Some(asset) = &mut update {
+        if config.public_key.is_none() {
+            asset.delta = None;
+        }
         let Some(hash) = &asset.sha256 else {
             return Err(Status::Manual);
         };

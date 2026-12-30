@@ -71,11 +71,12 @@ function Get-ReaderHttpsUrl {
 
 function Get-ReaderAssetUrl {
     param([string] $GitHub, [string] $BaseUrl, [string] $Version,
-          [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
+          [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite', [ValidateSet('x64','arm64')] $Architecture = 'x64')
     if ($GitHub -and $GitHub -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*/(?!\.{1,2}$)[a-zA-Z0-9_.-]+$') {
         throw 'GitHub must be owner/repo.'
     }
-    $zipName = "$((Get-ReaderProduct $Edition).Folder)-$Version-windows-x86_64.zip"
+    $cpu = if ($Architecture -eq "arm64") { "arm64" } else { "x86_64" }
+    $zipName = "$((Get-ReaderProduct $Edition).Folder)-$Version-windows-$cpu.zip"
     if ($BaseUrl) {
         return (Get-ReaderHttpsUrl $BaseUrl 'BaseUrl').TrimEnd('/') + '/' + $zipName
     }
@@ -85,8 +86,9 @@ function Get-ReaderAssetUrl {
 }
 
 function Get-ReaderFeedUrl {
-    param([string] $UpdateUrl, [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite')
+    param([string] $UpdateUrl, [ValidateSet('Lite', 'Pro')][string] $Edition = 'Lite', [ValidateSet('x64','arm64')] $Architecture = 'x64')
     $manifest = (Get-ReaderProduct $Edition).Manifest
+    if ($Architecture -eq "arm64") { $manifest = $manifest.Replace(".json","-arm64.json") }
     $url = Get-ReaderHttpsUrl $UpdateUrl 'UpdateUrl'
     if (!$url.EndsWith("/$manifest", [StringComparison]::Ordinal)) {
         throw "UpdateUrl must point to /$manifest for $Edition."

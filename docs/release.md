@@ -4,7 +4,7 @@ Windows、macOS 和 Linux 共用 `Cargo.toml` 的版本号。三套 GitHub Actio
 
 ## 本地构建 Lite 和 Pro
 
-默认构建为 Lite，保留已有的 PDF Reader 名称、应用 ID、配置和更新通道。Pro 的 Cargo 功能为 `pro`，独立使用 `PDF Reader Pro` 和 `org.hunlongyu.leafreader.pro`。两个版本可以同时运行。两版共享阅读和搜索功能。Pro 独立编译 [AI 对话、翻译与 OCR](pro.md)。Windows x64 正式版各自使用独立的签名更新清单。
+默认构建为 Lite，保留已有的 PDF Reader 名称、应用 ID、配置和更新通道。Pro 的 Cargo 功能为 `pro`，独立使用 `PDF Reader Pro` 和 `org.hunlongyu.leafreader.pro`。两个版本可以同时运行。两版共享阅读和搜索功能。Pro 独立编译 [AI 对话、翻译与 OCR](pro.md)。Windows x64 与 ARM64 正式版按版别、架构分别使用独立的签名更新清单。
 
 | 版本 | Cargo 编译和测试 | 原生构建目录 |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ macOS 与 Linux 分别按下文准备 PDFium 和平台工具。执行 `bash scri
 ## 发布前验证
 
 1. 更新 `Cargo.toml`、`Cargo.lock`、README 下载链接和版本徽章。运行 `cargo fmt --all --check`，将改动合入 `main`。
-2. 在 [Windows 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/windows.yml) 选择 `main`，点击 Run workflow。Lite 和 Pro 各有 x64 与 ARM64 两个任务。每个任务都在原生环境检查安装版和便携版的程序身份、架构、PDFium 和更新配置，并打开测试 PDF。两个 x64 任务各自签名后，使用客户端更新程序验证并试装对应的 ZIP。ARM64 保留发布页手动更新。Pro 测试跳过需要在线下载或额外模型文件的三项 OCR 用例。
+2. 在 [Windows 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/windows.yml) 选择 `main`，点击 Run workflow。Lite 和 Pro 各有 x64 与 ARM64 两个任务。每个任务都在原生环境检查安装版和便携版的程序身份、架构、PDFium 和更新配置，并打开测试 PDF。四个任务各自签名后，使用客户端更新程序验证并试装对应的 ZIP。Pro 测试跳过需要在线下载或额外模型文件的三项 OCR 用例。
 3. 在 [macOS 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/macos.yml) 验证同一提交。在 Apple 芯片和 Intel Mac 上分别运行 Lite 和 Pro 原生测试，从解压的 ZIP 和挂载的 DMG 分别打开 PDF。
 4. 在 [Linux 工作流](https://github.com/Hunlongyu/PDF-Reader/actions/workflows/linux.yml) 验证同一提交。两个架构都在 Ubuntu 24.04 上运行两版测试，检查三种包的首屏渲染、滚轮缩放和窗口复用。AppImage 在无 FUSE 模式下启动，DEB 和 RPM 还会分别在 Debian 13 和 Fedora 44 容器中安装并打开两份 PDF。手动运行后，可从 `linux-ui-架构` 和 `linux-ui-pro-架构` 下载中文样稿的阅读和查找截图。
 
@@ -36,7 +36,7 @@ macOS 与 Linux 分别按下文准备 PDFium 和平台工具。执行 `bash scri
 ## 正式发布
 
 1. 在 `main` 上已验证的提交创建与版本号相符的新标签，使用 `git push origin vX.Y.Z` 推送标签。Windows 仅对已合入 `main` 的提交签名。
-2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的版本说明。工作流不会覆盖同名文件。公开前检查下表的 28 个包，以及两个 Windows x64 更新清单和各自的签名，共 32 个附件。
+2. 三个平台串行补充同名草稿，每次根据实际上传成功的附件刷新下载表，保留标记之外的版本说明。工作流不会覆盖同名文件。公开前检查下表的 28 个包，以及四个 Windows 更新清单和各自的签名，共 36 个必需附件。另有最多 4 个可选的差分补丁。
 
    | 系统 | 架构 | 每个架构的格式 | 包数 |
    | --- | --- | --- | --- |
@@ -45,14 +45,24 @@ macOS 与 Linux 分别按下文准备 PDFium 和平台工具。执行 `bash scri
    | macOS Lite 和 Pro | Apple Silicon、Intel x64 | 每版 DMG、ZIP | 8 |
    | Linux Lite 和 Pro | x64、ARM64 | 每版 AppImage、DEB、RPM | 12 |
 
-3. 补充版本说明，核对 README 与草稿中的下载表。逐个校验附件的 SHA-256，发布说明中省略校验值列表。将草稿公开为 Latest，检查下载链接，确认 `releases/latest/download/` 下两组清单和签名均可访问。每份清单应指向本次标签下同一版别的 x64 ZIP。Windows ARM64、Mac 和 Linux 用户从发布页手动更新。
+3. 补充版本说明，核对 README 与草稿中的下载表。逐个校验附件的 SHA-256，发布说明中省略校验值列表。将草稿公开为 Latest，检查下载链接，确认 `releases/latest/download/` 下四组清单和签名均可访问。每份清单应指向本次标签下同一版别、同一架构的 ZIP。Mac 和 Linux 用户从发布页手动更新。
 
 ## Windows 更新签名
 
-| Windows x64 | 清单 | 签名 | 更新包 |
+| Windows | 清单 | 签名 | 更新包 |
 | --- | --- | --- | --- |
-| Lite | `latest.json` | `latest.json.sig` | `PDF-Reader-X.Y.Z-windows-x86_64.zip` |
-| Pro | `latest-pro.json` | `latest-pro.json.sig` | `PDF-Reader-Pro-X.Y.Z-windows-x86_64.zip` |
+| Lite x64 | `latest.json` | `latest.json.sig` | `PDF-Reader-X.Y.Z-windows-x86_64.zip` |
+| Pro x64 | `latest-pro.json` | `latest-pro.json.sig` | `PDF-Reader-Pro-X.Y.Z-windows-x86_64.zip` |
+| Lite ARM64 | `latest-arm64.json` | `latest-arm64.json.sig` | `PDF-Reader-X.Y.Z-windows-arm64.zip` |
+| Pro ARM64 | `latest-pro-arm64.json` | `latest-pro-arm64.json.sig` | `PDF-Reader-Pro-X.Y.Z-windows-arm64.zip` |
+
+### 差分更新
+
+Windows 工作流从上一份公开发布下载对应清单、签名与 ZIP，在签名前执行 `sign-update.exe <发布目录> --prepare-delta`。本地复现时将旧版三个文件放在发布目录的 `previous/` 中。工具验证旧清单和 ZIP，以 NSH 的规范化文件树生成 Zstd 补丁并试还原。只有补丁小于 ZIP 时才写入清单的 `deltas`。签名后不要修改清单。发布时核对每个补丁的文件名、长度、SHA-256 和清单中的 URL，并始终附上完整 ZIP。
+
+客户端只尝试签名清单中与当前版本匹配的补丁。旧版参考数据只包含 `nsh/app.json` 列出的程序文件。下载或还原失败、基准不同、缺少补丁时改用完整 ZIP。用户取消时停止下载。还原内容经过结果哈希与包结构检查，再走原来的安装流程。旧版 ARM64 需要先手动安装一次带更新源的版本。
+
+### 签名密钥
 
 两版沿用[仓库 Actions Secrets](https://github.com/Hunlongyu/PDF-Reader/settings/secrets/actions) 中的 `NSH_SIGNING_KEY`，仅在各自的签名步骤中将 Base64 编码的 Ed25519 种子传给预先编译的签名工具。公钥固定在 `assets/windows-update.pub`，由正式构建脚本和 Debug 查询共用。客户端还会核对应用 ID、平台、版本、包哈希、目录及程序名。该签名用于更新清单，与 Windows 安装程序的 Authenticode 签名及 Apple 签名无关。
 

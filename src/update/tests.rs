@@ -58,7 +58,9 @@ fn edition_selects_its_own_manifest_and_signature() {
         )
         .unwrap()
     };
-    let (expected, other) = if cfg!(feature = "pro") {
+    let (expected, other) = if cfg!(target_arch = "aarch64") {
+        (MANIFEST_NAME, "latest.json")
+    } else if cfg!(feature = "pro") {
         ("latest-pro.json", "latest.json")
     } else {
         ("latest.json", "latest-pro.json")
@@ -78,7 +80,10 @@ fn edition_selects_its_own_manifest_and_signature() {
         .as_bytes(),
     )
     .unwrap();
-    assert_eq!(matches_channel(&github), !cfg!(feature = "pro"));
+    assert_eq!(
+        matches_channel(&github),
+        !cfg!(any(feature = "pro", target_arch = "aarch64"))
+    );
 }
 
 #[test]

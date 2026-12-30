@@ -1,6 +1,7 @@
 //! NSH replaces every entry except Inno Setup's uninstaller. When the
 //! directory holds reader data or personal files, exchange only package files.
 use super::{APP_ID, Available, Config, Status, Transfer, VERSION, http, matches_channel};
+mod patch;
 mod portable;
 #[cfg(test)]
 mod tests;
@@ -237,8 +238,8 @@ impl Installation {
     }
 
     pub(super) fn download(self, asset: &Available, job: &Transfer) -> Result<Pending, Status> {
-        self.download_from(asset, job, |sink| {
-            http::get(job, &asset.url, ARCHIVE_LIMIT, sink).map_err(|_| ())
+        self.download_with(asset, job, |url, limit, sink| {
+            http::get(job, url, limit, sink).map_err(|_| ())
         })
     }
 
@@ -254,21 +255,7 @@ impl Installation {
         if asset.size.is_some_and(|s| s > ARCHIVE_LIMIT) {
             return Err(Status::Invalid);
         }
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "pdf-reader-{}-{}-{}.zip",
-            std::process::id(),
-            super::now(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-            .open(&path)
-            .map_err(|_| Status::Failed)?;
+        let (path, mut file) = Self::temporary()?;
         let mut verify = Download::new(asset.sha256.as_deref().ok_or(Status::Invalid)?, asset.size);
         let mut failure = Status::Network;
         fetch(&mut |bytes| {
@@ -288,18 +275,42 @@ impl Installation {
             return Err(Status::Idle);
         }
         verify.finish().map_err(|_| Status::Invalid)?;
-        let next = valid_archive(&path, &asset.version).ok_or(Status::Invalid)?;
-        let staged = match self.swap {
-            // Hold the verified ZIP locked until the per-file exchange.
-            Swap::Files => Payload::Files { file, next },
-            Swap::Directory => {
-                Payload::Installed(self.nsh.stage(&path).map_err(|_| Status::Manual)?)
-            }
-        };
+        let staged = self.stage(file, &path, &asset.version)?;
         Ok(Pending {
             current: self,
             staged,
         })
+    }
+
+    fn temporary() -> Result<(PathBuf, File), Status> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "pdf-reader-{}-{}-{}.zip",
+            std::process::id(),
+            super::now(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&path)
+            .map_err(|_| Status::Failed)?;
+        Ok((path, file))
+    }
+
+    fn stage(&self, file: File, path: &Path, version: &str) -> Result<Payload, Status> {
+        let next = valid_archive(path, version).ok_or(Status::Invalid)?;
+        let staged = match self.swap {
+            // Hold the verified ZIP locked until the per-file exchange.
+            Swap::Files => Payload::Files { file, next },
+            Swap::Directory => {
+                Payload::Installed(self.nsh.stage(path).map_err(|_| Status::Manual)?)
+            }
+        };
+        Ok(staged)
     }
 }
 

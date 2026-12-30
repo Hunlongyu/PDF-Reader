@@ -34,14 +34,12 @@ if ($Versioned) {
 $product = Get-ReaderProduct $Edition
 $folder = $product.Folder
 $manifest = $product.Manifest
+if ($Architecture -eq "arm64") { $manifest = $manifest.Replace(".json","-arm64.json") }
 $out = if ($arm) { Join-Path $releaseDir "$folder-arm64" } else { Join-Path $releaseDir $folder }
 $app = [ordered]@{ id = $product.Id; version = $version; name = $product.Name }
 $builtExe = Join-Path $root "target\$($product.Profile)\pdf-reader.exe"
 $stagedExe = Join-Path $out $product.Exe
 
-if ($arm -and ($GitHub -or $UpdateUrl -or $PublicKey -or $SigningKeyFile -or $BaseUrl -or $SigningPhase -ne 'All')) {
-    throw 'Windows ARM64 is manual-download only. Use -DownloadPage without an update feed.'
-}
 if ($GitHub -and $UpdateUrl) { throw 'Choose GitHub or UpdateUrl, not both.' }
 if ($Edition -eq 'Pro' -and $GitHub -and !$PublicKey) { throw 'Pro GitHub updates require PublicKey.' }
 if (!$GitHub -and !$UpdateUrl -and ($PublicKey -or $BaseUrl)) { throw 'PublicKey and BaseUrl need an update source.' }
@@ -68,17 +66,17 @@ if ($PublicKey) {
     }
 }
 # Validate the archive location before compiling, even on an unpackaged build.
-$null = Get-ReaderAssetUrl $GitHub $BaseUrl $version -Edition $Edition
+$null = Get-ReaderAssetUrl $GitHub $BaseUrl $version -Edition $Edition -Architecture $Architecture
 if ($GitHub -and !$DownloadPage) { $DownloadPage = "https://github.com/$GitHub/releases/latest" }
 if ($DownloadPage) { $DownloadPage = Get-ReaderHttpsUrl $DownloadPage 'DownloadPage' }
 $config = $null
 if ($GitHub -or $UpdateUrl) {
     $source = [ordered]@{} + $app
-    if ($GitHub -and $Edition -eq 'Lite') { $source.github = $GitHub }
+    if (!$arm -and $GitHub -and $Edition -eq 'Lite') { $source.github = $GitHub }
     else {
         # NSH's github shorthand always selects Lite's latest.json.
         if ($GitHub) { $UpdateUrl = "https://github.com/$GitHub/releases/latest/download/$manifest" }
-        $source.url = Get-ReaderFeedUrl $UpdateUrl -Edition $Edition
+        $source.url = Get-ReaderFeedUrl $UpdateUrl -Edition $Edition -Architecture $Architecture
     }
     if ($PublicKey) { $source.publicKey = $PublicKey }
     $config = $source | ConvertTo-Json -Compress
@@ -171,6 +169,7 @@ try {
             )
         }
         Invoke-ReaderCargo -Arguments (@('test') + $flags + $testFlags)
+        Invoke-ReaderCargo -Arguments (@('test') + $flags + @('--example','sign-update'))
     }
     Invoke-ReaderCargo -Arguments (@('build', '--bin', 'pdf-reader') + $flags)
     Assert-ReaderMachine $builtExe $Architecture
