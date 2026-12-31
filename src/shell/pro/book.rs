@@ -521,8 +521,13 @@ impl Book {
                 self.workers.update(|v| *v -= 1);
                 if let Some(state) = handle.upgrade() {
                     state.reply.replace(Some(reply));
+                    let active = self
+                        .request
+                        .with(|r| r.as_ref().is_some_and(|v| Rc::ptr_eq(v, &state)));
                     if self.deliver(&state) {
                         self.schedule(ui);
+                    } else if active && self.stage.get_untracked() == Stage::Complete {
+                        ui.task_finished(Tab::Translate);
                     }
                 }
             })

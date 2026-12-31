@@ -4,6 +4,7 @@ mod document_panel;
 mod draw;
 #[cfg(feature = "pro")]
 mod frames;
+mod glide;
 mod image_copy;
 mod input;
 #[cfg(target_os = "linux")]
@@ -603,6 +604,9 @@ struct Reader {
     web_links: bool,
     show_link_preview: bool,
     wheel_zoom: bool,
+    smooth_wheel: bool,
+    glide: Option<glide::Motion>,
+    wheel_frame: bool,
     drag: Drag,
     dark: bool,
     alt_held: bool,
@@ -669,6 +673,9 @@ impl Viewport {
             web_links: true,
             show_link_preview: true,
             wheel_zoom: false,
+            smooth_wheel: false,
+            glide: None,
+            wheel_frame: false,
             drag: Drag::None,
             dark: false,
             alt_held: false,
@@ -772,6 +779,13 @@ impl Viewport {
             "showLinkPreview" => {
                 s.show_link_preview = v;
                 s.sync_link_hover();
+            }
+            "smoothWheel" => {
+                s.smooth_wheel = v;
+                if !v {
+                    s.glide = None;
+                }
+                return;
             }
             "wheelZoom" => {
                 s.wheel_zoom = v;
@@ -1056,6 +1070,7 @@ impl Reader {
         self.identity = Identity::default();
         self.epoch += 1;
         self.cancel_all();
+        self.glide = None;
         self.zoom_burst = ZoomBurst::default();
         self.layout = None;
         self.revision = None;
@@ -1367,6 +1382,7 @@ impl Reader {
         self.selection = Selection::default();
         self.search = Search::default();
         self.drag = Drag::None;
+        self.glide = None;
         self.zoom_burst = ZoomBurst::default();
         self.install_layout(count, size, scale, place, None);
         // A live refresh keeps the reader's anchor.

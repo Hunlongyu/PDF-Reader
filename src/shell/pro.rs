@@ -15,6 +15,7 @@ mod chat_settings;
 mod config;
 mod fulltext;
 mod markdown;
+mod notifications;
 mod ocr;
 mod offsets;
 mod proxy_settings;
@@ -347,6 +348,7 @@ pub(super) struct Workspace {
     recognized: Signal<String>,
     recognized_source: Signal<Option<(usize, crate::ocr::Tier)>>,
     models: ocr::Models,
+    notices: notifications::Notices,
     pub(super) search_scans: Signal<bool>,
     automatic: Automatic,
     turns: Signal<Vec<Turn>>,
@@ -398,6 +400,7 @@ impl Workspace {
             recognized: signal(String::new()),
             recognized_source: signal(None),
             models: ocr::Models::new(),
+            notices: notifications::Notices::new(),
             search_scans: signal(false),
             automatic: Automatic::new(),
             turns: signal(Vec::new()),
@@ -491,6 +494,7 @@ impl Workspace {
             self.restore(Document::default());
         }
         self.revision.replace(revision);
+        ui.resume_notice();
         if self.restoring.get_untracked() {
             self.restoring.set(false);
             if let Some(tab) = self.pending_selection.replace(None) {
@@ -590,6 +594,7 @@ impl Ui {
             } else if tab == Tab::Ocr {
                 p.recognized.set(text.to_owned());
                 p.recognized_source.set(Some((page, p.ocr_tier())));
+                self.task_finished(Tab::Ocr);
             } else if tab == Tab::Chat {
                 p.excerpt.set(Some(Excerpt {
                     page,

@@ -39,7 +39,7 @@ $expected = @{
     'nsh-macros' = ''
     'nsh-package' = ''
     'nsh-updater' = ''
-    'nsh-core' = 'animation-gif,audio-gate,fs-gate,imagesize-gate,woff-gate'
+    'nsh-core' = 'animation-gif,audio-gate,fs-gate,imagesize-gate,updater,woff-gate'
 }
 $resolved = $tree | Where-Object { $_ -match '^nsh-' } |
     ForEach-Object { $_ -replace ' \(\*\)$', '' } | Sort-Object -Unique

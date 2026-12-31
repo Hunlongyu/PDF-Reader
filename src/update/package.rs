@@ -363,6 +363,10 @@ impl Pending {
     }
 
     pub fn finish(self) -> Result<(), Status> {
+        self.finish_or_defer(true)
+    }
+
+    fn finish_or_defer(self, allow_defer: bool) -> Result<(), Status> {
         // The user may have moved or updated the app since the download.
         let old = self.current;
         if NshInstallation::of(&old.root.join(EXE), APP_ID, old.config.as_bytes()).is_none()
@@ -381,7 +385,26 @@ impl Pending {
             Payload::Files { file, next } => {
                 portable::install(&old.root, file, &old.package, &next, !old.portable)
             }
-            Payload::Installed(staged) => staged.finish().map(|_| ()).map_err(|_| Status::Manual),
+            Payload::Installed(staged) => match staged.finish() {
+                Ok(_) => Ok(()),
+                // NSH reserves ResourceBusy for our own locks after a clean rollback.
+                // Run once more after window teardown, before the requested restart.
+                Err(nsh_updater::Error::Io(e))
+                    if allow_defer && e.kind() == io::ErrorKind::ResourceBusy =>
+                {
+                    let pending = Pending {
+                        current: old,
+                        staged: Payload::Installed(staged),
+                    };
+                    nsh_core::restart::set_at_exit(Some(Box::new(move || {
+                        if pending.finish_or_defer(false).is_err() {
+                            eprintln!("Could not install staged update at exit");
+                        }
+                    })));
+                    Ok(())
+                }
+                Err(_) => Err(Status::Manual),
+            },
         }
     }
 }

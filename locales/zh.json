@@ -1,4 +1,13 @@
 {
+  "drop.hint": "松开打开 PDF，按住 Shift 只打开第一个",
+  "drop.first": "松开只打开第一个 PDF",
+  "drop.failed": "部分拖入的文件无法读取，或临时文件总量超过 256 MiB。请先解压，再打开 PDF。",
+  "notify.title": "任务完成通知",
+  "notify.detail": "OCR 或全文翻译完成时显示系统通知，不包含文档内容。",
+  "notify.ocr": "文字识别已完成",
+  "notify.book": "全文翻译已完成",
+  "notify.view": "查看结果",
+  "notify.denied": "系统未允许通知，请在系统设置中检查通知权限。",
   "common.open_pdf": "打开 PDF",
   "common.open_pdf_hint": "打开 PDF",
   "common.pdf_files": "PDF 文档",

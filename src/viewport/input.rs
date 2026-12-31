@@ -118,6 +118,14 @@ impl Reader {
     }
 
     pub(super) fn command(&mut self, name: &str, arg: &Value) {
+        if name == "wheelTick" {
+            self.wheel_frame = false;
+            self.advance_wheel();
+            return;
+        }
+        if !matches!(name, "zoomWake" | "tabWake" | "selectionTick") {
+            self.glide = None;
+        }
         let active = self.tabs.active;
         let index = arg.as_u64().map(|n| n as usize).unwrap_or(active);
         let count = self.tabs.slots.len();
@@ -520,6 +528,32 @@ impl Reader {
             return true;
         }
         let rail = columns.left;
+        if self.smooth_wheel
+            && !e.precise
+            && e.dx == 0.
+            && e.dy.is_finite()
+            && e.dy != 0.
+            && !e.shift
+            && !e.ctrl
+            && matches!(self.drag, Drag::None)
+        {
+            let area = if e.x < rail {
+                Some(glide::Area::Rail)
+            } else if columns.right > 0. && e.x >= columns.end() {
+                (self.panel == Panel::Search).then_some(glide::Area::Results)
+            } else if self.layout.is_some()
+                && !wheel_zooms(self.wheel_zoom, e.ctrl, e.alt, e.precise, e.notches_y)
+            {
+                Some(glide::Area::Page)
+            } else {
+                None
+            };
+            if let Some(area) = area {
+                self.start_wheel(area, e.dy, e.notches_y.abs());
+                return true;
+            }
+        }
+        self.glide = None;
         if e.x < rail {
             self.rail_scroll = (self.rail_scroll + e.dy).clamp(0., self.rail_max());
         } else if columns.right > 0. && e.x >= columns.end() {
@@ -693,6 +727,9 @@ impl Reader {
         }
     }
     pub(super) fn pointer(&mut self, e: &Pointer) -> bool {
+        if matches!(e.kind, PointerKind::Down) {
+            self.glide = None;
+        }
         let pos = (e.x, e.y);
         let old = self.mouse;
         self.mouse = pos;

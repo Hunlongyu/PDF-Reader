@@ -57,6 +57,22 @@ impl Installation {
     // Build only from files owned by this edition. Extra PDFs, OCR models,
     // preferences and Inno Setup files must never enter the reference.
     fn reference(&self, job: &Transfer) -> io::Result<(Vec<u8>, String)> {
+        // A clean installed directory has already passed the inventory check.
+        // NSH 0.12 skips Inno Setup's uninstaller when computing its reference.
+        // Keep filtering portable copies and local profiles by the manifest.
+        if self.swap == Swap::Directory
+            && matches!(
+                self.package.installed_swap(&self.root, false),
+                Ok(Swap::Directory)
+            )
+        {
+            let mut base = Vec::new();
+            let hash = self
+                .nsh
+                .delta_base(Bounded(job, &mut base, LIMIT))
+                .map_err(|_| io::Error::other("invalid installed base"))?;
+            return Ok((base, hash));
+        }
         let dir = tempfile::tempdir()?;
         let mut budget = LIMIT;
         for name in &self.package.files {

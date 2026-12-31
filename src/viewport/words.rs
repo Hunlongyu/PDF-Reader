@@ -21,9 +21,9 @@ pub(crate) fn word_range(text: &str, utf16_index: usize) -> Option<Range<usize>>
                 return None;
             }
             // Unicode word boundaries keep a single Han character intact but
-            // do not group Chinese words. Expand them with the local dictionary.
-            if is_han(first)
-                && let Some(span) = chinese_word(text, byte, start..end)
+            // do not group Chinese words. Use the platform dictionary for Han and kana.
+            if nsh_core::words::is_spaceless(first)
+                && let Some(span) = dictionary_word(text, byte, start..end)
             {
                 return Some(span);
             }
@@ -34,26 +34,25 @@ pub(crate) fn word_range(text: &str, utf16_index: usize) -> Option<Range<usize>>
     None
 }
 
-fn is_han(c: char) -> bool {
-    matches!(c as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF |
-        0x20000..=0x2A6DF | 0x2A700..=0x2EE5F | 0x2F800..=0x2FA1F | 0x30000..=0x3347F)
-}
-
-fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usize>> {
-    // Send only this run of Han characters to the local dictionary. An
+fn dictionary_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usize>> {
+    // Send only this run of ideographs and kana to the local dictionary. An
     // adjacent URL, number or punctuation mark cannot enter the selection.
-    let left = text[..byte].trim_end_matches(is_han).len();
-    let right = text.len() - text[byte..].trim_start_matches(is_han).len();
+    let left = text[..byte]
+        .trim_end_matches(nsh_core::words::is_spaceless)
+        .len();
+    let right = text.len()
+        - text[byte..]
+            .trim_start_matches(nsh_core::words::is_spaceless)
+            .len();
     let run = &text[left..right];
     let at = byte - left;
     let offset = run[..at].encode_utf16().count();
     let base = hit.start - offset;
-    // PDF workers do not initialize the UI backend. Install its dictionary
-    // explicitly there; NSH keeps the first provider installed per process.
+    // NSH installs Windows ICU at UI startup. Never take the global slot
+    // from it. Headless PDF workers and a cold dictionary use segment below.
     #[cfg(target_os = "macos")]
     nsh_platform_apple::words::install();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     nsh_core::words::install(dictionary);
     if let Some(span) = nsh_core::words::spaceless_word_at(run, at) {
         let start = base + run[..span.start].encode_utf16().count();
@@ -66,7 +65,7 @@ fn chinese_word(text: &str, byte: usize, hit: Range<usize>) -> Option<Range<usiz
     (start <= offset && base + end >= hit.end).then_some(base + start..base + end)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn dictionary(run: &str, at: usize) -> Option<Range<usize>> {
     let (start, end) = segment(run, run[..at].encode_utf16().count())?;
     let byte = |unit| {
@@ -116,7 +115,12 @@ fn segment(run: &str, offset: usize) -> Option<(usize, usize)> {
     if run.len() <= 1 {
         return None;
     }
-    let segment = WordsSegmenter::CreateWithLanguage(h!("zh-Hans"))
+    let language = if run.iter().any(|c| matches!(*c, 0x3040..=0x30ff)) {
+        h!("ja")
+    } else {
+        h!("zh-Hans")
+    };
+    let segment = WordsSegmenter::CreateWithLanguage(language)
         .ok()?
         .GetTokenAt(&run, offset.try_into().ok()?)
         .ok()?
@@ -166,6 +170,14 @@ mod tests {
     fn renderer_segments_chinese_without_a_display() {
         assert_eq!(word_range("自然地理读本", 3), Some(2..4));
         assert_eq!(word_range("📖PDF我们学习中文分词。", 10), Some(9..11));
+    }
+
+    #[test]
+    fn kana_selection_stays_inside_the_utf16_run() {
+        for i in 3..9 {
+            let span = word_range("📄/東京かなカナ!", i).unwrap();
+            assert!(span.contains(&i) && span.start >= 3 && span.end <= 9);
+        }
     }
 
     #[test]

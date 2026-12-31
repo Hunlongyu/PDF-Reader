@@ -77,12 +77,14 @@ impl Workspace {
             }
         });
         scroll()
+            .wheel_momentum(true)
             .element_ref(&node)
             .content_offset(top(self.offsets.get().chat.unwrap_or_default()))
     }
 
     pub(super) fn translation_scroll(self, shown: Memo<bool>) -> Scroll {
         scroll()
+            .wheel_momentum(true)
             .content_offset(top(self.offsets.get().translation))
             .on_scroll(move |e: &ScrollEvent| {
                 if shown.get_untracked() {

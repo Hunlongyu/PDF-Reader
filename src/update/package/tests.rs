@@ -322,7 +322,22 @@ fn portable_and_installed_swaps_preserve_documents_and_the_uninstaller() {
             assert_eq!(staged.finish(), Err(Status::Manual));
             assert_eq!(fs::read_to_string(&document).unwrap(), "my notes");
             fs::remove_file(&document).unwrap();
-            prepare().unwrap().finish().unwrap();
+            let pending = prepare().unwrap();
+            if local_data {
+                pending.finish().unwrap();
+            } else {
+                // A handle owned by this process keeps the old installation
+                // intact until NSH releases the reader and runs the exit hook.
+                let lock = File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(root.join(DLL))
+                    .unwrap();
+                pending.finish().unwrap();
+                assert_eq!(fs::read_to_string(root.join(EXE)).unwrap(), "old exe");
+                drop(lock);
+                nsh_core::restart::run_at_exit();
+            }
         } else {
             // A locked executable fails at the *last* exchange. All previous
             // files, including metadata, must roll back before another try.
@@ -549,6 +564,23 @@ fn patch_or_full_zip_preserves_user_files_and_honors_cancel() {
     d.size = bytes.len() as u64;
     d.sha256 = sha256(&bytes);
     assert!(d.size < asset.size.unwrap());
+    // Inno Setup files must not change the base hash of an installed release.
+    for name in ["unins000.exe", "unins000.dat"] {
+        fs::write(root.join(name), "installer").unwrap();
+    }
+    let installed = Installation::at(&root.join(EXE), OLD).unwrap();
+    assert!(matches!(installed.swap, Swap::Directory));
+    asset.delta = Some(d.clone());
+    let staged = installed
+        .download_with(&asset, &Transfer::default(), |url, _, sink| {
+            assert_eq!(url, d.url);
+            sink(&bytes)
+        })
+        .unwrap();
+    drop(staged);
+    for name in ["unins000.exe", "unins000.dat"] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
     fs::write(root.join("manual.pdf"), "keep").unwrap();
     fs::create_dir_all(root.join(LOCAL_DATA)).unwrap();
     fs::write(root.join(LOCAL_DATA).join("storage.json"), "prefs").unwrap();

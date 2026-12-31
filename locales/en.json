@@ -1,4 +1,13 @@
 {
+  "drop.hint": "Drop to open PDFs. Hold Shift to open only the first.",
+  "drop.first": "Drop to open only the first PDF",
+  "drop.failed": "Some dropped files could not be read or temporary files exceed 256 MiB. Extract the PDFs first.",
+  "notify.title": "Task notifications",
+  "notify.detail": "Notify me when OCR or document translation finishes. Document contents stay private.",
+  "notify.ocr": "OCR completed",
+  "notify.book": "Document translation completed",
+  "notify.view": "View result",
+  "notify.denied": "Notifications are unavailable. Check your system notification settings.",
   "common.open_pdf": "Open PDF",
   "common.open_pdf_hint": "Open PDF",
   "common.pdf_files": "PDF documents",

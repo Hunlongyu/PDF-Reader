@@ -729,6 +729,7 @@ impl Form {
                 .masked(secret)
                 .auto_correct(false)
                 .disabled(move || self.busy())
+                .spell_check(false)
                 .value(value)
                 .on_change(move |s: &str| self.edit(value, s))
                 .on_submit(move |_: &str| self.save(ui)),

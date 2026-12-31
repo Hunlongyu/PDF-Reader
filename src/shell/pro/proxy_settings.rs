@@ -145,6 +145,7 @@ pub(in crate::shell) fn proxy_settings(ui: Ui) -> View {
                             .h(px(34.))
                             .label(|| t!("pro.proxy.address"))
                             .placeholder("http://127.0.0.1:7890")
+                            .spell_check(false)
                             .value(address)
                             .readonly(checking)
                             .on_change(move |v: &str| {

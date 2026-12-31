@@ -865,70 +865,72 @@ fn privacy(ui: Ui) -> View {
                 .disabled_style(|s| s.opacity(0.58))
             })
         };
-    view()
-        .child(switch_with(
-            "settings.history",
-            "settings.history.detail",
-            ui.remember_recent,
-            move |next| {
-                save_choice(ui.remember_recent, next, REMEMBER_KEY, next.to_string());
-                if !next {
-                    ui.send("forgetPending");
-                }
-                ui.flush_reading();
-            },
-        ))
-        .child(rule())
-        .child(option(
-            "settings.position",
-            "settings.position.detail",
-            ui.preferences.positions,
-            POSITIONS_KEY,
-        ))
-        .child(rule())
-        .child(option(
-            "settings.restore",
-            "settings.restore.detail",
-            ui.preferences.restore,
-            RESTORE_KEY,
-        ))
-        .child(rule())
-        .child(
-            row()
-                .min_h(row_height)
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    view()
-                        .gap(px(5.))
-                        .flex_1()
-                        .child(
-                            text(move || {
-                                ui.recent.with(|files| {
-                                    t!("settings.history.count", count = files.paths().len())
-                                })
+    let body = view();
+    #[cfg(feature = "pro")]
+    let body = body.child(ui.notification_setting()).child(rule());
+    body.child(switch_with(
+        "settings.history",
+        "settings.history.detail",
+        ui.remember_recent,
+        move |next| {
+            save_choice(ui.remember_recent, next, REMEMBER_KEY, next.to_string());
+            if !next {
+                ui.send("forgetPending");
+            }
+            ui.flush_reading();
+        },
+    ))
+    .child(rule())
+    .child(option(
+        "settings.position",
+        "settings.position.detail",
+        ui.preferences.positions,
+        POSITIONS_KEY,
+    ))
+    .child(rule())
+    .child(option(
+        "settings.restore",
+        "settings.restore.detail",
+        ui.preferences.restore,
+        RESTORE_KEY,
+    ))
+    .child(rule())
+    .child(
+        row()
+            .min_h(row_height)
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                view()
+                    .gap(px(5.))
+                    .flex_1()
+                    .child(
+                        text(move || {
+                            ui.recent.with(|files| {
+                                t!("settings.history.count", count = files.paths().len())
                             })
-                            .text_size(px(HEADING))
-                            .text_color(INK),
-                        )
-                        .child(
-                            text(|| t!("settings.history.clear_detail"))
-                                .text_size(px(CONTROL))
-                                .text_color(MUTED),
-                        ),
-                )
-                .child(when(
-                    move || ui.recent.with(|files| !files.paths().is_empty()),
-                    move || tab_menu::clear_recent(ui),
-                )),
-        )
-        .child(rule())
-        .child(switch(
-            "settings.links",
-            "settings.links.detail",
-            ui.preferences.web_links,
-            LINKS_KEY,
-        ))
+                        })
+                        .text_size(px(HEADING))
+                        .text_color(INK),
+                    )
+                    .child(
+                        text(|| t!("settings.history.clear_detail"))
+                            .text_size(px(CONTROL))
+                            .text_color(MUTED),
+                    ),
+            )
+            .child(when(
+                move || ui.recent.with(|files| !files.paths().is_empty()),
+                move || tab_menu::clear_recent(ui),
+            )),
+    )
+    .child(rule())
+    .child(switch(
+        "settings.links",
+        "settings.links.detail",
+        ui.preferences.web_links,
+        LINKS_KEY,
+    ))
 }
 
 fn shortcut(title: &'static str, key: impl IntoReactive<SharedString>) -> View {

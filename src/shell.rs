@@ -1,6 +1,7 @@
 //! The shell owns interaction and preferences. All page data stays in the viewport.
 #[cfg(feature = "pro")]
 mod bookmarks;
+mod drops;
 mod home;
 mod icons;
 mod navigation;
@@ -217,6 +218,7 @@ struct Ui {
     sent: Signal<String>,
     password: Signal<Option<String>>,
     pending_files: Stored<Vec<PathBuf>>,
+    dropped: Stored<drops::Files>,
     window: Stored<desktop::WindowRef>,
     windowed_mode: Stored<WindowMode>,
     fullscreen: Signal<bool>,
@@ -382,6 +384,9 @@ impl Ui {
                 let message = t!(event.data.as_str().unwrap_or("pdf.extract_text"));
                 show_error(t!("selection.error"), message);
             }
+            "wheelFrame" => {
+                request_animation_frame(move |_| self.send("wheelTick"));
+            }
             "selectionTimer" => {
                 set_timeout(Duration::from_millis(24), move || {
                     self.send("selectionTick")
@@ -498,6 +503,7 @@ impl Ui {
             "recentOpen" => {
                 if self.remember_recent.get()
                     && let Some(path) = event.data.as_str()
+                    && !self.dropped.with(|files| files.contains(Path::new(path)))
                 {
                     self.session.with(|s| s.opened(Path::new(path)));
                     self.update_recent(|files| files.record(PathBuf::from(path)));
@@ -941,6 +947,7 @@ fn Reader() -> impl IntoElement {
     bar.style = TitleBarStyle::Hidden;
     bar.height = Some(px(tab_layout::STRIP_HEIGHT));
     let mut attrs = WindowAttributes::default();
+    attrs.smooth_wheel = Some(true);
     attrs.title_bar = Some(bar);
     attrs.min_size = Some(Some(window::MIN_SIZE));
     let launch = window::launch();
@@ -1030,6 +1037,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
         sent: signal(String::new()),
         password: signal(None),
         pending_files: stored(Vec::new()),
+        dropped: stored(drops::Files::default()),
         picker: signal(false),
         window: stored(desktop::current_window()),
         windowed_mode: stored(WindowMode::Normal),
@@ -1052,6 +1060,8 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
     });
     // NSH removes owner-scoped bindings before this effect reruns.
     effect(move || ui.keys(ui.shortcuts.get()));
+    #[cfg(feature = "pro")]
+    ui.listen_notices();
     storage_mode::warn_if_unwritable();
     ui.watch_properties();
     #[cfg(feature = "pro")]
@@ -1265,11 +1275,20 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
             }
         }
     });
+    let dragging = signal(false);
+    let first_only = signal(false);
     view()
         .flex_1()
         .bg(BAR)
         .on_mouse_up(mouse_up)
+        .on_file_drag_enter(move |e: &FileDragEvent| {
+            first_only.set(false);
+            dragging.set(!ui.dialog_open() && (e.links.is_empty() || !e.uris.is_empty()))
+        })
+        .on_file_drag_over(move |e: &MouseEvent| first_only.set(e.modifiers.shift))
+        .on_file_drag_leave(move || dragging.set(false))
         .on_file_drop(move |e: &FileDropEvent| {
+            dragging.set(false);
             if ui.dialog_open() {
                 return;
             }
@@ -1277,9 +1296,18 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                 if let Ok(url) = url::Url::parse(uri)
                     && url.scheme() == "file"
                     && let Ok(file) = url.to_file_path()
+                    && file
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                 {
                     ui.open(&file);
+                    if e.modifiers.shift {
+                        return;
+                    }
                 }
+            }
+            if !e.files.is_empty() {
+                ui.open_promised(&e.files, e.modifiers.shift);
             }
         })
         .child(when(
@@ -1347,6 +1375,7 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                             json!(ui.preferences.chapters.get())
                         })
                         .prop("defaultZoom", move || json!(ui.preferences.zoom.get()))
+                        .prop("smoothWheel", || json!(!reduce_motion()))
                         .prop("wheelZoom", move || json!(ui.preferences.wheel_zoom.get()))
                         .prop("showLinkPreview", move || {
                             json!(ui.preferences.link_preview.get())
@@ -1374,6 +1403,32 @@ fn reader_content(tabs: Tabs, update: Updater) -> View {
                     .on_mouse_enter(move |_: &MouseEvent| ui.reveal.set(true))
             },
         ))
+        .child(when(dragging, move || {
+            view()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .w_full()
+                .h_full()
+                .pointer_events(PointerEvents::None)
+                .border_2()
+                .border_color(ACCENT)
+                .items_center()
+                .justify_center()
+                .child(
+                    view().bg(BAR).rounded(px(10.)).p(px(16.)).child(
+                        text(move || {
+                            if first_only.get() {
+                                t!("drop.first")
+                            } else {
+                                t!("drop.hint")
+                            }
+                        })
+                        .text_color(INK)
+                        .text_size(px(HEADING)),
+                    ),
+                )
+        }))
         .child(when(ui.tab_menu, move || tab_menu::menu(ui)))
         .child(tab_context::layer(ui))
         .child(when(ui.settings, move || settings::dialog(ui)))
